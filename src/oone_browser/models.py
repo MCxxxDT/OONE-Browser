@@ -15,10 +15,12 @@ WindowVisibilityState = Literal[
 ]
 OwnershipMode = Literal["managed", "external", "none"]
 ControlStatus = Literal["running", "paused", "aborted"]
-PaceMode = Literal["auto", "none"]
+PaceMode = Literal["auto", "brisk", "stealth", "none"]
 PauseBehavior = Literal["wait", "fail"]
 DialogPolicy = Literal["dismiss", "accept", "manual"]
 AfterTakeoverPolicy = Literal["handoff", "verify"]
+ConfirmationPolicy = Literal["ask_all", "by_risk", "allow_all"]
+RiskLevel = Literal["low", "medium", "high"]
 BrowserPreflightStatus = Literal[
     "ready",
     "launchable",
@@ -286,6 +288,7 @@ class RecipeStep(BaseModel):
     wait_for_anchor_seconds: float = 3.0
     pace: PaceMode = "auto"
     irreversible: bool = False
+    risk_level: RiskLevel | None = None
 
 
 class RecipeDefinition(BaseModel):

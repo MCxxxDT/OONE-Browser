@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from fnmatch import fnmatchcase
 import json
+import random
 import re
 import time
 from typing import Any
@@ -28,16 +29,19 @@ from pydantic import ValidationError
 from .actions import ActionExecutor
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.human_input import is_fast_mode
+from .core.pacing import gauss_delay
 from .core.redaction import redact_url
 from .core.transport import RawCdpSession
 from .core.window_host import ChromeWindowHost
 from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError
 from .models import (
+    ConfirmationPolicy,
     OwnershipMode,
     RecipeAnchor,
     RecipeDefinition,
     RecipeStep,
     RecipeStepOutcome,
+    RiskLevel,
     SnapshotElement,
     SnapshotPayload,
     WindowVisibilityState,
@@ -452,6 +456,47 @@ def _remaining_steps_summary(recipe: RecipeDefinition, from_index: int) -> list[
     ]
 
 
+_HIGH_RISK_STEP_KEYWORDS: tuple[str, ...] = (
+    "提交",
+    "付款",
+    "支付",
+    "下单",
+    "删除",
+    "清空",
+    "注销",
+    "发送",
+    "发布",
+    "submit",
+    "pay",
+    "checkout",
+    "purchase",
+    "delete",
+    "remove",
+    "confirm",
+    "send",
+    "publish",
+)
+
+
+def classify_step_risk(step: RecipeStep) -> tuple[RiskLevel, str]:
+    """Classify a recipe step into explicit `low` / `medium` / `high` risk tier with reason."""
+    if step.irreversible:
+        return "high", "marked_irreversible"
+    if step.risk_level is not None:
+        return step.risk_level, f"explicit_risk_{step.risk_level}"
+    hint_parts = [
+        str(step.label or ""),
+        str(step.anchor.name if step.anchor else ""),
+        str(step.anchor.name_contains if step.anchor else ""),
+    ]
+    joined = " ".join(hint_parts).lower()
+    if step.op in {"click", "key"} and any(tok in joined for tok in _HIGH_RISK_STEP_KEYWORDS):
+        return "high", "high_risk_action_keyword"
+    if step.op in {"click", "type", "key"}:
+        return "medium", f"state_mutating_{step.op}"
+    return "low", f"non_mutating_{step.op}"
+
+
 async def execute_recipe_on_session(
     session: RawCdpSession,
     store: ProfileStateStore,
@@ -463,6 +508,7 @@ async def execute_recipe_on_session(
     variables: Mapping[str, str] | None = None,
     start_step: int = 0,
     stop_before_irreversible: bool = True,
+    confirmation_policy: ConfirmationPolicy = "by_risk",
     skip_gates: bool = False,
     dry_run: bool = False,
     fast: bool | None = None,
@@ -600,13 +646,34 @@ async def execute_recipe_on_session(
     total_paced_wait = 0.0
     last_pacing: dict[str, Any] | None = None
     all_new_tabs: list[str] = []
+    eff_policy: ConfirmationPolicy = (
+        "allow_all" if (not stop_before_irreversible and confirmation_policy == "by_risk") else confirmation_policy
+    )
+    high_risk_auto_allowed = False
+    eff_fast_replay = is_fast_mode(fast)
+    jitter_rng = getattr(executor, "_rng", None) or random
 
     for idx in range(start_step, len(recipe.steps)):
         step = recipe.steps[idx]
         step_t0 = time.monotonic()
 
-        # Irreversible action guardrail (e.g. submit / send / pay / delete)
-        if step.irreversible and stop_before_irreversible:
+        # Controlled inter-step micro-jitter during non-fast replay so repeated runs never share robotic cadence.
+        if idx > start_step and not eff_fast_replay:
+            step_jitter = round(gauss_delay(0.12, 0.42, rng=jitter_rng), 3)
+            await asyncio.sleep(step_jitter)
+            total_paced_wait += step_jitter
+
+        # Tiered confirmation guardrail: ask_all | by_risk (default) | allow_all
+        step_risk, risk_reason = classify_step_risk(step)
+        needs_confirm = False
+        if eff_policy == "ask_all" and step_risk in {"medium", "high"}:
+            needs_confirm = True
+        elif eff_policy == "by_risk" and (step.irreversible or step_risk == "high"):
+            needs_confirm = True
+        elif eff_policy == "allow_all" and (step.irreversible or step_risk == "high"):
+            high_risk_auto_allowed = True
+
+        if needs_confirm:
             snap = await capture_ax_snapshot(
                 session,
                 interactive_only=True,
@@ -619,7 +686,10 @@ async def execute_recipe_on_session(
                 {
                     "recipe": recipe.name,
                     "status": "awaiting_confirmation",
-                    "stopped_before_irreversible": True,
+                    "confirmation_policy": eff_policy,
+                    "risk_level": step_risk,
+                    "risk_reason": risk_reason,
+                    "stopped_before_irreversible": bool(step.irreversible or step_risk == "high"),
                     "gates_skipped": bool(skip_gates),
                     "next_step_index": idx,
                     "completed_steps": len(outcomes),
@@ -880,6 +950,8 @@ async def execute_recipe_on_session(
             "recipe": recipe.name,
             "status": "completed",
             "zero_token_replay": True,
+            "confirmation_policy": eff_policy,
+            "high_risk_auto_allowed": high_risk_auto_allowed,
             "gates_skipped": bool(skip_gates),
             "start_step": start_step,
             "completed_steps": len(outcomes),

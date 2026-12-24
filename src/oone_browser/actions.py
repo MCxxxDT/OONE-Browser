@@ -138,10 +138,21 @@ class ActionExecutor:
         pace: PaceMode,
         fast: bool,
     ) -> float:
-        if pace == "none" or fast:
+        """Apply pacing policy:
+        - `none` / `brisk` / `fast`: 0s artificial inter-step wait (keeps micro-humanization inside actions);
+        - `auto`: skips artificial inter-step sleep when macro LLM thinking pause (>=1.5s) already occurred,
+          while still throttling rapid non-stop bursts;
+        - `stealth`: full burst throttle + soft rest + subtle reading-dwell cadence.
+        """
+        if pace in {"none", "brisk"} or fast:
             return 0.0
         state = store.load_state()
         now_ts = float(self._clock.now().timestamp())
+        elapsed = (
+            max(0.0, now_ts - float(state.pacing.last_action_at_utc))
+            if state.pacing.last_action_at_utc > 0.0
+            else 999.0
+        )
         wait_s = compute_burst_throttle_wait(
             now_ts,
             state.pacing.last_action_at_utc,
@@ -156,7 +167,21 @@ class ActionExecutor:
             fast_mode=fast,
             rng=self._rng,
         )
-        total_wait = round(wait_s + soft_rest, 3)
+        stealth_dwell = 0.0
+        if pace == "stealth":
+            r = self._rng or random
+            # Reading-scaled dwell when operating in explicit stealth mode.
+            snap = store.load_snapshot()
+            char_hint = len(snap.text) if snap is not None else 240
+            stealth_dwell = round(
+                min(4.5, calculate_reading_delay(char_hint, fast_mode=False, rng=r) * 0.45),
+                3,
+            )
+        elif pace == "auto" and elapsed >= 1.5:
+            # Macro Agent thinking gap already happened — avoid stacking artificial fixed sleep on top.
+            wait_s = 0.0 if wait_s < 0.8 else wait_s
+
+        total_wait = round(wait_s + soft_rest + stealth_dwell, 3)
         if total_wait > 0:
             await self._sleep_fn(total_wait)
         return total_wait

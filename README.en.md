@@ -22,14 +22,29 @@ Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a C
 
 ## Quick start
 
-Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/) (or `pipx`).
+
+### One-command install (recommended)
+
+```bash
+# CLI only
+uv tool install git+https://github.com/MCxxxDT/OONE-Browser.git
+
+# CLI + MCP server
+uv tool install "oone-browser[mcp] @ git+https://github.com/MCxxxDT/OONE-Browser.git"
+
+# Or with pipx
+pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
+```
+
+### Run from source
 
 ```bash
 git clone https://github.com/MCxxxDT/OONE-Browser.git
 cd OONE-Browser
 uv sync --extra mcp --group dev
 
-# Start or attach to your browser (single-instance, anti-multi-window)
+# Start or attach to your browser (single-instance per profile, anti-multi-window)
 uv run oone-browser start --url "https://example.com"
 
 # Compact semantic snapshot, then click by ref
@@ -51,7 +66,7 @@ uv run oone-browser resume
 uv run --extra mcp oone-browser mcp
 ```
 
-> Tip: to reuse your daily Chrome, enable local debugging at `chrome://inspect/#remote-debugging`, or launch a dedicated profile with `--remote-debugging-port=9222`. Attaching to an external browser never closes it on `stop`.
+> **Anti-detection best practice:** When operating your own accounts, **prefer attaching to your daily stock Chrome profile** (`chrome://inspect/#remote-debugging` or a dedicated shortcut with `--remote-debugging-port`) over a brand-new `--managed` profile, which has no browsing history or extensions. Close the remote-debugging port when finished to minimize localhost exposure. Attaching to an external browser never closes it on `stop`.
 
 The bundled Skill lives in `skills/oone-browser/` — symlink it into your coding agent's skills directory.
 

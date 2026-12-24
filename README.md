@@ -26,6 +26,25 @@
 
 ## 快速开始
 
+### 一条命令安装（推荐）
+
+需要 Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)（或 `pipx`）：
+
+```bash
+# CLI 一条命令安装
+uv tool install git+https://github.com/MCxxxDT/OONE-Browser.git
+
+# 如需同时启用 MCP Server：
+uv tool install "oone-browser[mcp] @ git+https://github.com/MCxxxDT/OONE-Browser.git"
+
+# 或使用 pipx：
+pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
+```
+
+> **风控最佳实践**：操作自有账号时，**优先 `attach` 接管你日常使用的原厂浏览器配置**（真实历史/Cookie/扩展环境最自然）；独立的 `--managed` 模式仅建议用于临时隔离任务。注意本机远程调试口（`127.0.0.1`）任务结束后应及时关闭，避免长期暴露本地调试端口。
+
+### 从源码开发运行
+
 ```powershell
 # 安装依赖与开发工具
 uv sync --group dev

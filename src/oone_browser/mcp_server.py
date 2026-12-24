@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 _MCP_TYPE_OVERRIDE_MAP: dict[str, Any] = {
     "bool": bool,
     "str_or_none": str | None,
+    "list_str": list[str],
+    "list_str_or_none": list[str] | None,
     "list_dict": list[dict[str, Any]],
     "dict_any": dict[str, Any],
     "dict_or_none": dict[str, Any] | None,

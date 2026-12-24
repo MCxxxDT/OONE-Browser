@@ -167,7 +167,7 @@ def bezier_mouse_path(
     *,
     rng: random.Random | None = None,
 ) -> list[tuple[float, float]]:
-    """Generate a smoothstep cubic Bezier mouse path ending strictly at `end`."""
+    """Generate a high-entropy smooth cubic Bezier mouse path (varied arc + occasional subtle overshoot) ending strictly at `end`."""
     r = rng or random
     sx, sy = float(start[0]), float(start[1])
     ex, ey = float(end[0]), float(end[1])
@@ -176,25 +176,45 @@ def bezier_mouse_path(
     if dist < 1.0:
         return [(round(ex, 1), round(ey, 1))]
 
-    n_steps = max(6, min(14, int(dist / 65.0) + 6)) if steps is None else max(2, int(steps))
+    n_steps = max(6, min(16, int(dist / 60.0) + r.randint(5, 8))) if steps is None else max(2, int(steps))
     nx, ny = -dy / dist, dx / dist
-    spread = min(72.0, max(6.0, dist * 0.14))
-    dev1 = r.uniform(-spread, spread)
-    dev2 = r.uniform(-spread * 0.75, spread * 0.75)
-    t1 = r.uniform(0.22, 0.42)
-    t2 = r.uniform(0.58, 0.82)
-    c1x, c1y = sx + dx * t1 + nx * dev1, sy + dy * t1 + ny * dev1
-    c2x, c2y = sx + dx * t2 + nx * dev2, sy + dy * t2 + ny * dev2
+    spread = min(84.0, max(6.0, dist * r.uniform(0.10, 0.20)))
+    # Randomly choose single-arc vs asymmetric S-curve so trajectories never share one signature shape.
+    sign1 = r.choice((-1.0, 1.0))
+    sign2 = sign1 if r.random() < 0.6 else -sign1
+    dev1 = sign1 * r.uniform(spread * 0.25, spread)
+    dev2 = sign2 * r.uniform(spread * 0.15, spread * 0.85)
+    t1 = r.uniform(0.18, 0.44)
+    t2 = r.uniform(0.56, 0.84)
+
+    # For longer natural moves (unconstrained steps), occasionally overshoot slightly then micro-correct back onto target.
+    do_overshoot = steps is None and dist >= 140.0 and r.random() < 0.25
+    if do_overshoot:
+        over_px = r.uniform(2.5, 8.5)
+        tx = ex + (dx / dist) * over_px + nx * r.uniform(-2.0, 2.0)
+        ty = ey + (dy / dist) * over_px + ny * r.uniform(-2.0, 2.0)
+    else:
+        tx, ty = ex, ey
+
+    c1x, c1y = sx + (tx - sx) * t1 + nx * dev1, sy + (ty - sy) * t1 + ny * dev1
+    c2x, c2y = sx + (tx - sx) * t2 + nx * dev2, sy + (ty - sy) * t2 + ny * dev2
 
     pts: list[tuple[float, float]] = []
     for i in range(1, n_steps + 1):
         u = i / n_steps
         t = u * u * (3.0 - 2.0 * u)
         mt = 1.0 - t
-        bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * ex
-        by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ey
+        bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * tx
+        by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ty
         pts.append((round(bx, 1), round(by, 1)))
-    pts[-1] = (round(ex, 1), round(ey, 1))
+
+    if do_overshoot:
+        mid_x = round((tx + ex) / 2.0, 1)
+        mid_y = round((ty + ey) / 2.0, 1)
+        pts.append((mid_x, mid_y))
+        pts.append((round(ex, 1), round(ey, 1)))
+    else:
+        pts[-1] = (round(ex, 1), round(ey, 1))
     return pts
 
 
@@ -207,15 +227,18 @@ def jitter_point_in_box(
     *,
     rng: random.Random | None = None,
 ) -> tuple[float, float]:
-    """Sample a Gaussian-distributed target inside the safe center zone around (x, y)."""
+    """Sample a skewed non-center human-like click point strictly within the safe interior of the box."""
     r = rng or random
     cx, cy = float(x), float(y)
     if width > 4.0 and height > 4.0:
         safe_ratio = max(0.05, min(0.4, float(ratio)))
         rx = float(width) * safe_ratio
         ry = float(height) * safe_ratio
-        ox = max(-rx, min(rx, r.gauss(0.0, rx / 2.2)))
-        oy = max(-ry, min(ry, r.gauss(0.0, ry / 2.2)))
+        # Asymmetric Beta-like off-center bias avoids robotic clustering dead-center on buttons.
+        skew_x = r.choice((-1.0, 1.0)) * r.uniform(0.12, 0.42) * rx
+        skew_y = r.choice((-1.0, 1.0)) * r.uniform(0.08, 0.34) * ry
+        ox = max(-rx, min(rx, skew_x + r.gauss(0.0, rx / 3.0)))
+        oy = max(-ry, min(ry, skew_y + r.gauss(0.0, ry / 3.0)))
         return (round(cx + ox, 1), round(cy + oy, 1))
     return (round(cx, 1), round(cy, 1))
 
@@ -475,19 +498,30 @@ class HumanInput:
                 await self.select_all_and_clear()
                 await self._pause(gauss_delay(0.025, 0.06, rng=self._rng))
 
+            prev_kind: str | None = None
+            punct_pause_chars = frozenset(",.?!;:，。？！；：")
             for kind, run in segment_text_runs(content):
                 await self._check_control()
+                # Subtle natural hesitation when switching between ASCII and CJK/IME runs.
+                if prev_kind is not None and prev_kind != kind:
+                    await self._pause(gauss_delay(0.035, 0.095, rng=self._rng))
+                prev_kind = kind
                 if kind == "newline":
                     mod = 8 if newline_mode == "shift-enter" else 0
                     await self.press_key("Enter", modifiers=mod, focus=False)
-                    await self._pause(gauss_delay(0.03, 0.08, rng=self._rng))
+                    await self._pause(gauss_delay(0.04, 0.11, rng=self._rng))
                     seg_count += 1
                     chars_since_breath += 1
                 elif kind == "ascii":
                     for ch in run:
                         await self._check_control()
                         await self.press_key(ch, focus=False)
-                        await self._pause(gauss_delay(0.018, 0.055, rng=self._rng))
+                        if ch in punct_pause_chars:
+                            await self._pause(gauss_delay(0.06, 0.17, rng=self._rng))
+                        elif ch == " ":
+                            await self._pause(gauss_delay(0.028, 0.075, rng=self._rng))
+                        else:
+                            await self._pause(gauss_delay(0.018, 0.058, rng=self._rng))
                         seg_count += 1
                         chars_since_breath += 1
                         if chars_since_breath >= next_breath_at:

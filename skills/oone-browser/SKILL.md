@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.8.0"
+  version: "0.9.0"
   owner: OONE
 ---
 
@@ -34,8 +34,9 @@ metadata:
    - 常规控件定位优先 `snapshot` + `--ref eN`（PowerShell 下写 `--ref e3` 或 `'@e3'`）；Windows PowerShell 传递含中文的多步 `batch` 或长文本时，优先用文件工具写 UTF-8 文件并传 `--steps-file` / `--text-file`，避免 PowerShell 管道编码截断。
    - 遇到 Canvas、验证码或排版核验再用 `screenshot`（二次核验优先 `--clip x,y,width,height --format jpeg --quality 85`，已滚动页面自动按当前视口坐标裁剪）。
    - 多步重复实机操作推荐派发**轻量执行档位子代理**（如 `Gemini Helium Medium` / `flash`）调用 `batch`，避免重思考模型在机械步骤上空耗等待时间。
-4. **遵守自然人机节拍与结果复核**：
-   - 保持默认 `--pace auto`，尊重 `meta.next_recommended_cooldown_seconds` 建议（工具在连续 10 步未休息时亦会自动插入温和换气停顿）；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
+4. **遵守自然人机节拍、文件/状态安全与结果复核**：
+   - 保持默认 `--pace auto`（需快速交互可选 `--pace brisk` 跳过步间人为停顿而保留动作内拟人微轨迹；强风控场景可选 `--pace stealth` 启用完整节拍与阅读停留），尊重 `meta.next_recommended_cooldown_seconds` 建议；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
+   - **文件、登录态与只读诊断**：文件上传使用 `upload`（纯 CDP 零注入），下载使用 `downloads`（隔离目录），登录态迁移使用 `state export/import`（本地 `0600` 落盘且绝不在 stdout 回显明文凭证），排查接口/报错使用 `logs`（零 `Runtime.enable`/`Console.enable` 脱敏诊断）。
    - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
 5. **零 DOM 注入原生覆盖层、一碰即停与零 Token 等待（绝不轻易断对话）**：
    - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；默认系统级排除出屏幕采集防止视觉模型自看误认；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制）。
@@ -87,18 +88,28 @@ oone-browser await-resume
 # 用户完成后（或直接点击浏览器底部悬浮胶囊上的「交回 Agent」）：
 oone-browser resume
 
-# 7. 高频固定流程 0 Token 配方回放与改版自愈（严禁用于非固定/探索性任务！）
+# 7. 高频固定流程 0 Token 配方录制、回放与改版自愈（严禁用于非固定/探索性任务！）
+oone-browser recipe record-start daily_export
+# ……执行常规拟人操作，输入自动参数化为 {{input_N}} 零明文落盘……
+oone-browser recipe record-stop
 oone-browser recipe list
 oone-browser recipe run daily_export --var date=2026-12-24 --dry-run
-oone-browser recipe run daily_export --var date=2026-12-24
+oone-browser recipe run daily_export --var date=2026-12-24 --confirm-policy by_risk
 # 若网页改版导致第 2 步锚点失效，修补单步后从该步续跑：
 oone-browser recipe patch daily_export --step 2 --anchor-json '{"role":"button","name":"导出报表"}'
 oone-browser recipe run daily_export --var date=2026-12-24 --start-step 2
 
-# 8. 零 LLM 消耗通用页面变化监听
+# 8. 文件上传下载、登录态安全导出导入与零注入只读日志
+oone-browser upload --file ./report.pdf --selector "input[type='file']"
+oone-browser downloads --action list
+oone-browser state export --out ./session_state.json
+oone-browser state import --file ./session_state.json
+oone-browser logs --status-min 400 --limit 30
+
+# 9. 零 LLM 消耗通用页面变化监听
 oone-browser watch --modes nav,title,dom_digest --debounce 1.5 --min-interval 5 --once
 
-# 9. 结束会话与关闭守护（外部浏览器绝不强杀）
+# 10. 结束会话与关闭守护（外部浏览器绝不强杀）
 oone-browser stop
 oone-browser daemon stop
 ```

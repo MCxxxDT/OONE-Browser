@@ -1,6 +1,6 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.8.0）
+# oone-browser CLI 与 MCP 全量参考手册（v0.9.0）
 
-> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **29 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
+> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **37 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
 ## 全局选项
 
@@ -63,7 +63,7 @@
 }
 ```
 
-## 全部 29 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
+## 全部 37 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
 
 ### 1. 会话与标签页管理（7 个）
 
@@ -77,26 +77,38 @@
 | `oone-browser tab <target_id>` | `browser_select_tab` | 绑定并激活指定标签页（不抢系统焦点，同步唤醒合成面） |
 | `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；严格核验页面提交状态，超时或落入错误页显式报 `ACTION_TIMEOUT` 绝不静默成功） |
 
-### 2. 页面感知与读取（3 个）
+### 2. 页面感知、读取与诊断（4 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
 | `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照，按真实视觉阅读顺序排列（截断时优先保留表单与提交控件防被长列表淹没），输出 `@eN` 控件列表与页面世代栅栏 |
 | `oone-browser read [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读并自动脱敏，免去为读正文/弹窗反复截屏 |
 | `oone-browser screenshot [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（滚动页 `--clip` 自动对齐当前视口；MCP 默认直出图片内容 + 元数据） |
+| `oone-browser logs [--listen-seconds 0] [--url-contains <str>] [--status-min 0] [--limit 50] [--no-resources]` | `browser_logs` | 零 `Runtime.enable` / 零 `Console.enable` 页面诊断：汇总脱敏网络响应/失败请求、隔离世界资源耗时与可见错误告警条 |
 
-### 3. 拟人交互与批处理（6 个）
+### 3. 拟人交互、文件传输与批处理（8 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser click [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--force] [--pace auto\|none]` | `browser_click` | 拟人贝塞尔点击（带页面世代栅栏、视口边缘夹紧、禁用态拦截 `ELEMENT_DISABLED` 与遮挡命中检测 `ELEMENT_OCCLUDED`；PowerShell 下写 `e1` 或 `'@e1'`） |
-| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|none]` | `browser_type` | 拟人中英混排逐字输入与长文本换气停顿（拦截禁用输入框，附带零明文回显的长度变更 `verification` 核验） |
-| `oone-browser key --key <name> [--modifiers ctrl,shift,alt,meta] [--pace auto\|none]` | `browser_key` | 发送原生键盘按键或组合快捷键 |
-| `oone-browser scroll --dy <px> [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器，返回真实观测位移 `actual_delta_y`、`moved` 与 `at_top`/`at_bottom` 边界） |
+| `oone-browser click [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--force] [--pace auto\|brisk\|stealth\|none]` | `browser_click` | 拟人非对称贝塞尔曲线点击（含轻度过冲回正、非中心偏态落点、页面世代栅栏、禁用拦截 `ELEMENT_DISABLED` 与遮挡检测 `ELEMENT_OCCLUDED`；PowerShell 下写 `e1` 或 `'@e1'`） |
+| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|brisk\|stealth\|none]` | `browser_type` | 拟人中英混排逐字输入（含标点与中英切换微停顿、长文换气停顿、禁用拦截与零明文回显的长度变更 `verification` 核验） |
+| `oone-browser key --key <name> [--modifiers ctrl,shift,alt,meta] [--pace auto\|brisk\|stealth\|none]` | `browser_key` | 发送原生键盘按键或组合快捷键 |
+| `oone-browser scroll --dy <px> [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|brisk\|stealth\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器，返回真实观测位移 `actual_delta_y`、`moved` 与 `at_top`/`at_bottom` 边界） |
 | `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--continue-on-error]` | `browser_batch` | 单进程单连接批执行，支持批内语义 `match`、`wait_text`、`assert_text` 与 `read`，遇接管/过期/断言失败立即撤单 |
 | `oone-browser wait [--seconds N \| --reading-chars N \| --cooldown] [--dry-run]` | `browser_wait` | 自然阅读停顿、显式等待或节拍冷却 |
+| `oone-browser upload --file <path> [--file <path2> ...] [--ref eN] [--selector <css>]` | `browser_upload` | 纯裸 CDP（`DOM.setFileInputFiles`）本地文件上传，支持 `@eN` 定位或 CSS 选择器，全程零 `Runtime.enable` |
+| `oone-browser downloads [--action list\|wait\|configure] [--timeout 30]` | `browser_downloads` | 查看隔离下载目录、配置静默下载路径或等待当前下载落盘完成（均在用户数据区内按 profile 隔离） |
 
-### 4. 人工接管控制门（4 个）
+> 节拍档位 `--pace` 说明：`auto`（默认，自然感知宏观间隔，连发时温和防突发）、`brisk`（零步间额外停顿但保留动作内拟人微轨迹，适合交互提速）、`stealth`（全套防风控突发限流 + 温和休息 + 拟人驻留）、`none`（跳过全部拟人节拍）。
+
+### 4. 登录态与会话数据迁移（2 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser state export --out <path> [--no-cookies] [--no-storage] [--url <url>]` | `browser_state_export` | 将 Cookie 与 `localStorage`/`sessionStorage` 导出为本机 `0600` 权限 JSON 文件；命令行仅回显条数与域名摘要，**零明文凭证泄露** |
+| `oone-browser state import --file <path> [--no-cookies] [--no-storage]` | `browser_state_import` | 从本地 JSON 恢复 Cookie 与 Web Storage，全程零明文回显 |
+
+### 5. 人工接管控制门（4 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
@@ -105,7 +117,7 @@
 | `oone-browser abort [--reason <text>]` | `browser_abort` | 彻底终止当前 profile 的 Agent 任务 |
 | `oone-browser await-resume [--timeout 600]` | `browser_await_resume` | 零 LLM Token 静默等待用户交回并返回最新页面状态 |
 
-### 5. 原生零 DOM 注入覆盖层（3 个）
+### 6. 原生零 DOM 注入覆盖层（3 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
@@ -113,7 +125,7 @@
 | `oone-browser overlay status` | `browser_overlay_status` | 查看覆盖层运行状态、平台能力及探活诊断信息（`probe_error`） |
 | `oone-browser overlay stop` | `browser_overlay_stop` | 停止原生覆盖层（不关闭浏览器，强杀前校验进程身份） |
 
-### 6. Stage 3 固定流程 0 Token 配方（6 个）
+### 7. Stage 3 固定流程 0 Token 配方与语义录制（9 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
@@ -122,7 +134,10 @@
 | `oone-browser recipe show <name>` | `browser_recipe_show` | 查看指定配方的完整定义 |
 | `oone-browser recipe delete <name>` | `browser_recipe_delete` | 删除指定配方 |
 | `oone-browser recipe patch <name> --step <idx> [--anchor-json <json>] [--label <str>] [--text-template <str>] [--url-pattern <str>]` | `browser_recipe_patch_step` | 单步自愈修补改版后的配方步骤并自增版本号 |
-| `oone-browser recipe run <name> [--var K=V] [--vars-json <json>] [--start-step 0] [--after-takeover handoff\|verify] [--allow-irreversible] [--skip-gates] [--dry-run]` | `browser_recipe_run` | 0 Token 拟人回放固定流程（默认保留全部门禁与不可逆确认，人工接管后默认交回 AI 复核） |
+| `oone-browser recipe run <name> [--var K=V] [--vars-json <json>] [--start-step 0] [--after-takeover handoff\|verify] [--confirm-policy by_risk\|ask_all\|allow_all] [--allow-irreversible] [--skip-gates] [--dry-run]` | `browser_recipe_run` | 0 Token 拟人回放固定流程（支持低/中/高三级风险分级确认，默认 `by_risk` 在高危或不可逆步骤前自动停手，人工接管后默认交回 AI 复核） |
+| `oone-browser recipe record-start <name> [--url-pattern <pat>] [--description <text>]` | `browser_recipe_record_start` | 开启语义配方录制（零 `Runtime.enable`，捕获后续动作的语义 AX 锚点；输入文本自动参数化为 `{{input_N}}` 绝不落盘明文，自动识别高危步骤） |
+| `oone-browser recipe record-status` | `browser_recipe_record_status` | 查看当前正在录制的配方草稿状态与已捕获步数 |
+| `oone-browser recipe record-stop [--no-save] [--discard]` | `browser_recipe_record_stop` | 停止录制并校验/落盘生成标准 Stage 3 配方（可仅返回 JSON 草稿或丢弃） |
 
 ## CLI 专属命令（不注册为 MCP 工具）
 

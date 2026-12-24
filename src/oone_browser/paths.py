@@ -78,6 +78,9 @@ class BrowserPaths:
     def screenshots_dir(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "screenshots"
 
+    def downloads_dir(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / "downloads"
+
     def state_db_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "state.db"
 
@@ -92,6 +95,9 @@ class BrowserPaths:
 
     def overlay_info_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "overlay.json"
+
+    def recording_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / "recording.json"
 
     @property
     def bin_dir(self) -> Path:
@@ -118,6 +124,7 @@ class BrowserPaths:
             pdir,
             self.chrome_profile_dir(profile),
             self.screenshots_dir(profile),
+            self.downloads_dir(profile),
         ):
             directory.mkdir(parents=True, exist_ok=True)
         return pdir

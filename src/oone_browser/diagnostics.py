@@ -1,0 +1,236 @@
+"""Zero-Runtime.enable read-only network & page diagnostic log summary collector.
+
+Strictly upholds `FORBIDDEN_CDP_METHODS` (never calls `Runtime.enable`, `Console.enable`,
+`Log.enable`, or `Debugger.enable`) and redacts all URLs, headers, and visible alert text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import json
+from typing import Any
+
+from .core.clock import Clock, DEFAULT_CLOCK
+from .core.redaction import redact_text, redact_url
+from .core.transport import RawCdpSession
+from .errors import InvalidArgsError
+
+_PAGE_DIAGNOSTICS_JS = r"""
+(() => {
+  const navEntries = (performance && performance.getEntriesByType)
+    ? performance.getEntriesByType('navigation').slice(0, 2).map((e) => ({
+        name: String(e.name || ''),
+        type: String(e.type || ''),
+        status: Number(e.responseStatus || 0),
+        duration_ms: Math.round(Number(e.duration || 0)),
+        dom_interactive_ms: Math.round(Number(e.domInteractive || 0))
+      }))
+    : [];
+  const resEntries = (performance && performance.getEntriesByType)
+    ? performance.getEntriesByType('resource').slice(-80).map((e) => ({
+        url: String(e.name || ''),
+        initiator: String(e.initiatorType || ''),
+        status: Number(e.responseStatus || 0),
+        transfer_bytes: Number(e.transferSize || 0),
+        duration_ms: Math.round(Number(e.duration || 0))
+      }))
+    : [];
+  const alerts = [];
+  const alertEls = document.querySelectorAll('[role="alert"], [role="alertdialog"], .error, .alert-danger');
+  for (let i = 0; i < Math.min(alertEls.length, 20); i++) {
+    const el = alertEls[i];
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+    const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) alerts.push(txt.slice(0, 160));
+  }
+  return JSON.stringify({
+    kind: 'oone_page_diagnostics',
+    ready_state: String(document.readyState || ''),
+    navigation: navEntries,
+    resources: resEntries,
+    visible_alerts: alerts
+  });
+})()
+"""
+
+
+def _parse_network_event(ev: dict[str, Any]) -> dict[str, Any] | None:
+    method = str(ev.get("method") or "")
+    params = ev.get("params") if isinstance(ev.get("params"), dict) else {}
+    req_id = str(params.get("requestId") or "")
+
+    if method == "Network.responseReceived":
+        resp = params.get("response") if isinstance(params.get("response"), dict) else {}
+        return {
+            "kind": "response",
+            "request_id": req_id,
+            "url": redact_url(str(resp.get("url") or "")),
+            "status": int(resp.get("status") or 0),
+            "status_text": redact_text(str(resp.get("statusText") or ""))[:60],
+            "mime_type": str(resp.get("mimeType") or ""),
+            "resource_type": str(params.get("type") or ""),
+        }
+    if method == "Network.loadingFailed":
+        return {
+            "kind": "failed",
+            "request_id": req_id,
+            "url": "",
+            "status": 0,
+            "error_text": redact_text(str(params.get("errorText") or ""))[:120],
+            "canceled": bool(params.get("canceled")),
+            "blocked_reason": str(params.get("blockedReason") or ""),
+            "resource_type": str(params.get("type") or ""),
+        }
+    if method == "Network.requestWillBeSent":
+        req = params.get("request") if isinstance(params.get("request"), dict) else {}
+        return {
+            "kind": "request",
+            "request_id": req_id,
+            "method": str(req.get("method") or "GET"),
+            "url": redact_url(str(req.get("url") or "")),
+            "resource_type": str(params.get("type") or ""),
+        }
+    return None
+
+
+async def collect_page_logs(
+    session: RawCdpSession,
+    *,
+    listen_seconds: float = 0.0,
+    url_contains: str = "",
+    status_min: int = 0,
+    limit: int = 50,
+    include_resources: bool = True,
+    timeout: float = 5.0,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Collect redacted network events, failed requests, resource timings, and visible error banners."""
+    if limit <= 0 or limit > 500:
+        raise InvalidArgsError(f"limit must be between 1 and 500, got {limit}")
+    if listen_seconds < 0 or listen_seconds > 60:
+        raise InvalidArgsError(f"listen_seconds must be between 0 and 60, got {listen_seconds}")
+
+    clk = clock or DEFAULT_CLOCK
+    filter_sub = str(url_contains or "").strip().lower()
+    min_status = max(0, int(status_min))
+
+    req_urls: dict[str, str] = {}
+    network_events: list[dict[str, Any]] = []
+    failed_requests: list[dict[str, Any]] = []
+
+    def _ingest_raw(ev: dict[str, Any]) -> None:
+        parsed = _parse_network_event(ev)
+        if parsed is None:
+            return
+        rid = parsed.get("request_id") or ""
+        if parsed["kind"] == "request":
+            if rid and parsed.get("url"):
+                req_urls[rid] = str(parsed["url"])
+            return
+        if parsed["kind"] == "failed":
+            if not parsed.get("url") and rid in req_urls:
+                parsed["url"] = req_urls[rid]
+            if filter_sub and filter_sub not in str(parsed.get("url") or "").lower():
+                return
+            failed_requests.append(parsed)
+            return
+        # response
+        if filter_sub and filter_sub not in str(parsed.get("url") or "").lower():
+            return
+        if min_status > 0 and int(parsed.get("status") or 0) < min_status:
+            return
+        network_events.append(parsed)
+
+    # 1. Include any already-buffered session network events from this warm session.
+    for buffered_ev in session.events:
+        _ingest_raw(buffered_ev)
+
+    # 2. Optionally retain Network.enable (never Runtime/Console/Log.enable!) for a bounded window.
+    if listen_seconds > 0:
+        queue, unsubscribe = session.subscribe_events(maxsize=512)
+        await session.retain_network_domain()
+        deadline = float(clk.monotonic()) + float(listen_seconds)
+        wall_elapsed = 0.0
+        try:
+            while float(clk.monotonic()) < deadline and wall_elapsed < float(listen_seconds):
+                step = min(0.2, max(0.05, float(listen_seconds) - wall_elapsed))
+                before_mono = float(clk.monotonic())
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=step)
+                except TimeoutError:
+                    if float(clk.monotonic()) <= before_mono:
+                        wall_elapsed += step
+                    continue
+                _ingest_raw(ev)
+        finally:
+            unsubscribe()
+            with suppress(Exception):
+                await session.release_network_domain()
+
+    # 3. Capture instant isolated-world performance resources & visible alert banners.
+    perf_resources: list[dict[str, Any]] = []
+    visible_alerts: list[str] = []
+    navigation_timing: list[dict[str, Any]] = []
+    if include_resources:
+        with suppress(Exception):
+            raw = await session.evaluate_isolated(
+                _PAGE_DIAGNOSTICS_JS,
+                await_promise=False,
+                timeout=min(3.0, timeout),
+            )
+            if isinstance(raw, str) and raw.startswith("{"):
+                diag = json.loads(raw)
+                if isinstance(diag, dict) and diag.get("kind") == "oone_page_diagnostics":
+                    for item in diag.get("navigation") or ():
+                        if isinstance(item, dict):
+                            navigation_timing.append(
+                                {
+                                    "url": redact_url(str(item.get("name") or "")),
+                                    "type": str(item.get("type") or ""),
+                                    "status": int(item.get("status") or 0),
+                                    "duration_ms": int(item.get("duration_ms") or 0),
+                                    "dom_interactive_ms": int(item.get("dom_interactive_ms") or 0),
+                                }
+                            )
+                    for item in diag.get("resources") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        u = redact_url(str(item.get("url") or ""))
+                        st = int(item.get("status") or 0)
+                        if filter_sub and filter_sub not in u.lower():
+                            continue
+                        if min_status > 0 and st < min_status:
+                            continue
+                        perf_resources.append(
+                            {
+                                "url": u,
+                                "initiator": str(item.get("initiator") or ""),
+                                "status": st,
+                                "transfer_bytes": int(item.get("transfer_bytes") or 0),
+                                "duration_ms": int(item.get("duration_ms") or 0),
+                            }
+                        )
+                    for al in diag.get("visible_alerts") or ():
+                        txt = redact_text(str(al or "").strip())
+                        if txt:
+                            visible_alerts.append(txt[:160])
+
+    truncated = len(network_events) > limit or len(perf_resources) > limit or len(failed_requests) > limit
+    return {
+        "zero_runtime_enable": True,
+        "console_capture_note": "Console.enable/Log.enable/Runtime.enable are strictly blocked by anti-detection guardrails; surfacing HTTP/network failures, performance resources, and visible alert banners.",
+        "network_events": network_events[-limit:],
+        "failed_requests": failed_requests[-limit:],
+        "performance_resources": perf_resources[-limit:],
+        "navigation_timing": navigation_timing,
+        "visible_alerts": visible_alerts[:20],
+        "counts": {
+            "network_events": len(network_events),
+            "failed_requests": len(failed_requests),
+            "performance_resources": len(perf_resources),
+            "visible_alerts": len(visible_alerts),
+        },
+        "truncated": truncated,
+    }

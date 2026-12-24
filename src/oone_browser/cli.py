@@ -113,16 +113,32 @@ def build_parser() -> argparse.ArgumentParser:
     for arg_spec in COMMAND_BY_CLI_PATH[("overlay", "start")].cli_args:
         arg_spec.register(p_overlay)
 
-    # 3. `recipe <save|list|show|delete|patch|run>` subcommands auto-registered from COMMAND_SPECS.
+    # 3. `recipe` and `state` two-segment subcommand groups auto-registered from COMMAND_SPECS.
     p_recipe = sub.add_parser(
         "recipe",
         parents=[sub_common],
-        help="Manage and replay Stage 3 zero-Token fixed-workflow recipes (strict explicit opt-in)",
+        help="Manage, record, and replay Stage 3 zero-Token fixed-workflow recipes (strict explicit opt-in)",
     )
     recipe_sub = p_recipe.add_subparsers(dest="recipe_action", required=True)
     for spec in COMMAND_SPECS:
         if len(spec.cli_path) == 2 and spec.cli_path[0] == "recipe":
             sub_p = recipe_sub.add_parser(
+                spec.cli_path[1],
+                parents=[sub_common],
+                help=spec.cli_help or spec.description,
+            )
+            for arg_spec in spec.cli_args:
+                arg_spec.register(sub_p)
+
+    p_state = sub.add_parser(
+        "state",
+        parents=[sub_common],
+        help="Export or import browser cookies and Web Storage securely via 0600 local files",
+    )
+    state_sub = p_state.add_subparsers(dest="state_action", required=True)
+    for spec in COMMAND_SPECS:
+        if len(spec.cli_path) == 2 and spec.cli_path[0] == "state":
+            sub_p = state_sub.add_parser(
                 spec.cli_path[1],
                 parents=[sub_common],
                 help=spec.cli_help or spec.description,
@@ -298,6 +314,8 @@ def _resolve_cli_spec_path(args: argparse.Namespace) -> tuple[str, ...]:
         return ("overlay", str(args.overlay_action))
     if cmd == "recipe":
         return ("recipe", str(args.recipe_action))
+    if cmd == "state":
+        return ("state", str(args.state_action))
     return (cmd,)
 
 

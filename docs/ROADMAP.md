@@ -57,11 +57,17 @@
 - [x] **覆盖层探活可观测诊断与三平台 CI 稳定化（`v0.7.1`）**：为覆盖层本机 UDP 探活补齐窗口内重试与结构化故障诊断（不再静默吞掉权限/超时等底层异常且绝不泄露令牌）；三平台 CI 切换 `macos-15-intel` 并加入并发去重与手动触发，避免 GitHub ARM64 托管机排队超时取消。
 - [x] **架构瘦身与命令注册表单一事实源（`v0.7.2`，回应 Issue #7）**：新增轻量级 `command_registry.py` 单一事实源统一驱动 CLI 解析分发、MCP 29 个工具动态注册、守护进程白名单、幂等集合与弹窗策略集合；将 338 行配方回放引擎独立拆为 `recipe_runner.py`；抽取 `actions.py` 公共目标解析与守卫执行层；清理约 190 行真死代码与冗余 CI 示例副本，并全量补齐 Skill 命令参考手册（29 个统一命令 + 3 个 CLI 专属命令）。
 
-### Stage 7（v0.8.0 — 已落地第一阶段交互准确度升级，持续演进）
+### Stage 7（v0.8.0 — 已完成并验证）交互准确度三件套
 - [x] **快照视觉阅读顺序与表单防淹没（`v0.8.0`）**：`snapshot` 统一按真实视觉阅读顺序（12px 水平行带自上而下、从左到右）编排 `@eN` 编号，截断至 `max_elements` 时优先保护表单输入与提交控件不被长列表/导航链接淹没。
 - [x] **点击禁用拦截、遮挡命中检测与动作结果回读核验（`v0.8.0`）**：`click` 前置拦截快照/实时 DOM 禁用态（`ELEMENT_DISABLED`）与弹窗/蒙层遮挡（`ELEMENT_OCCLUDED`，支持显式 `--force` 覆盖）；`type` 拦截禁用框并附带零明文回显的长度变更核验；`scroll` 返回真实观测滚动位移与触顶/触底边界；`navigate` 提交超时或落入浏览器错误页显式返回 `ACTION_TIMEOUT` 绝不静默成功。
-- [ ] **文件与会话状态能力（下一阶段）**：通用文件上传/下载支持，以及 Cookie / Web Storage 安全导入导出。
-- [ ] **只读观测增强与架构边界收口（下一阶段）**：浏览器 Console / 网络请求摘要采集（零主世界注入）、`window_host` 与 `platform/` 双向延迟导入整理，以及 Linux 原生 Wayland/X11 状态提示条完善。
+
+### Stage 8（v0.9.0 — 已完成并验证）文件/状态/只读日志、风控行为分布补强、配方录制与公开评测（Issue #9–#12, #14）
+- [x] **分发门面与一条命令安装（Issue #9）**：补齐 GitHub 简介、8 个主题标签、Wheel 打包验证与中英文首页 `uv tool install` / `pipx` 一条命令安装指引。
+- [x] **文件上传下载、Cookie/存储导入导出与零注入只读日志（Issue #10）**：新增 `upload`（纯 CDP `DOM.setFileInputFiles`）、`downloads`（隔离下载目录配置/等待/列表）、`state export|import`（`0600` 落盘且零 stdout 明文泄露）与 `logs`（零 `Runtime.enable`/`Console.enable`/`Log.enable` 的脱敏网络/资源/可见错误告警摘要），全部通过命令注册表自动同步至 CLI/MCP/Daemon（共 37 个统一命令）。
+- [x] **风控行为分布补强与双节拍档位（Issue #14）**：点击改为自然非中心偏态散布，贝塞尔轨迹增加形态熵与长距轻微过冲修正，打字增加标点与中英切换停顿，配方回放增加受控时序抖动；`--pace` 升级为 `auto | brisk | stealth | none`（`brisk` 零步间人为等待仅保留动作内微观拟人，`stealth` 启用阅读停留）；托管实例优先随机高回环端口；文档明确推荐优先接管日常浏览器。
+- [x] **语义配方录制与风险分级确认策略（Issue #11）**：新增 `recipe record-start|record-status|record-stop` 自动捕获语义 AX 锚点、自动将输入参数化为 `{{input_N}}`（零明文落盘）并标记高危步骤；`recipe run` 新增 `--confirm-policy ask_all|by_risk|allow_all`（默认 `by_risk` 拦截高危/不可逆步骤）。
+- [x] **公开可复现五指标评测套件（Issue #12）**：新增 `benchmarks/run_benchmark.py` 与 `benchmarks/README.md`，支持一键跑出防风控/准确性/灵敏性/Token 成本/速度五项可复现指标。
+- [ ] **后续演进**：30 秒实机演示 GIF 与 PyPI 正式发包（#9）、`window_host`/`platform` 边界整合与 Windows 真机回归（#7 第 5 项）、Linux 原生状态提示条。
 
 ---
 

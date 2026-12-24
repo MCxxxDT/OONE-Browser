@@ -32,19 +32,19 @@ from fake_cdp import FakeCdpBrowser, FakeCdpHub
 
 
 def test_command_registry_single_source_of_truth_parity() -> None:
-    """All 29 service commands stay 1:1 aligned across registry, service, daemon, CLI, and MCP catalog."""
-    assert len(COMMAND_SPECS) == 29
-    assert len(COMMAND_BY_METHOD) == 29
-    assert len(COMMAND_BY_CLI_PATH) == 29
-    assert len(COMMAND_BY_MCP_NAME) == 29
+    """All 37 service commands stay 1:1 aligned across registry, service, daemon, CLI, and MCP catalog."""
+    assert len(COMMAND_SPECS) == 37
+    assert len(COMMAND_BY_METHOD) == 37
+    assert len(COMMAND_BY_CLI_PATH) == 37
+    assert len(COMMAND_BY_MCP_NAME) == 37
 
     # Daemon dispatchable set derives directly from registry.
     assert ProfileDaemonServer._DISPATCHABLE_METHODS == DAEMON_DISPATCHABLE_METHODS
-    assert len(DAEMON_DISPATCHABLE_METHODS) == 29
+    assert len(DAEMON_DISPATCHABLE_METHODS) == 37
 
     # Safety allowlists remain strictly intact.
     assert IDEMPOTENT_DAEMON_METHODS == frozenset(
-        {"status", "tabs", "overlay_status", "recipe_list", "recipe_show"}
+        {"status", "tabs", "overlay_status", "recipe_list", "recipe_show", "recipe_record_status", "logs"}
     )
     assert DIALOG_POLICY_METHODS == frozenset(
         {
@@ -58,10 +58,11 @@ def test_command_registry_single_source_of_truth_parity() -> None:
             "scroll",
             "batch",
             "recipe_run",
+            "upload",
         }
     )
     assert AGENT_CONTROL_COMMANDS == frozenset(
-        {"navigate", "snapshot", "read", "screenshot", "click", "type", "key", "scroll", "batch"}
+        {"navigate", "snapshot", "read", "screenshot", "click", "type", "key", "scroll", "batch", "upload"}
     )
 
     # Every registered command maps to a real BrowserService method and valid MCP parameter names.
@@ -77,7 +78,7 @@ def test_command_registry_single_source_of_truth_parity() -> None:
     # MCP static catalog matches registry 1:1.
     catalog_names = [item["name"] for item in get_tool_definitions()]
     assert catalog_names == [spec.mcp_name for spec in COMMAND_SPECS]
-    assert len(MCP_TOOL_CATALOG) == 29
+    assert len(MCP_TOOL_CATALOG) == 37
 
     # CLI parser accepts representative forms across top-level, overlay, recipe, and CLI-only commands.
     parser = build_parser()
@@ -109,7 +110,7 @@ def test_command_registry_import_stays_zero_heavy_deps() -> None:
         timeout=15,
     )
     info = json.loads(cp.stdout.strip())
-    assert info["count"] == 29
+    assert info["count"] == 37
     assert info["service"] is False
     assert info["httpx"] is False
     assert info["websockets"] is False

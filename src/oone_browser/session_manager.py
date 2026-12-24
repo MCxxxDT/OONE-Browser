@@ -488,21 +488,20 @@ class SessionManager:
         return find_free_loopback_port()
 
     async def _pick_managed_port(self, state: ProfileState) -> int:
-        candidates: list[int] = []
+        # 1. Reuse existing managed profile port if it is free.
         if state.ownership == "managed" and state.cdp_port > 0:
-            candidates.append(state.cdp_port)
-        if DEFAULT_MANAGED_PORT not in candidates:
-            candidates.append(DEFAULT_MANAGED_PORT)
-        for port in candidates:
-            if not await self._query_listening_pids(port):
-                return port
+            if not await self._query_listening_pids(state.cdp_port):
+                return state.cdp_port
+        # 2. Prefer an unpredictable high free loopback port over well-known fixed ports (9222/9335).
         allocated = self._allocate_free_port()
-        if allocated is None:
-            raise BrowserConnectionError(
-                "Could not allocate a free local loopback port for managed browser.",
-                code=ErrorCode.PORT_CONFLICT,
-            )
-        return allocated
+        if allocated is not None and not await self._query_listening_pids(allocated):
+            return allocated
+        if not await self._query_listening_pids(DEFAULT_MANAGED_PORT):
+            return DEFAULT_MANAGED_PORT
+        raise BrowserConnectionError(
+            "Could not allocate a free local loopback port for managed browser.",
+            code=ErrorCode.PORT_CONFLICT,
+        )
 
     async def start(
         self,

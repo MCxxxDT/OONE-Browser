@@ -18,7 +18,14 @@ from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_mapping, redact_text
 from .core.transport import CdpWebSocket
 from .core.window_host import ChromeWindowHost, listening_pids_on_port
+from .diagnostics import collect_page_logs
 from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .file_transfer import (
+    configure_download_directory,
+    list_profile_downloads,
+    upload_files_on_session,
+    wait_for_download_on_session,
+)
 from .hooks import (
     ActionEvent,
     CompositeEventObserver,
@@ -35,6 +42,7 @@ from .models import (
     BatchStep,
     CommandMeta,
     CommandResponse,
+    ConfirmationPolicy,
     DialogPolicy,
     ErrorPayload,
     OwnershipMode,
@@ -49,11 +57,19 @@ from .overlay import OverlayManager, is_auto_overlay_enabled
 from .page_read import read_page_text
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo
+from .recipe_recorder import (
+    append_recorded_step,
+    get_recording_status,
+    is_recording_active,
+    start_recipe_recording,
+    stop_recipe_recording,
+)
 from .recipe_runner import run_recipe_workflow
 from .recipes import RecipeStore
 from .screenshot import ImageFormat, capture_screenshot
 from .session_manager import DEFAULT_USER_PROBE_PORTS, SessionManager, read_sanitized_page_info
-from .snapshot import capture_ax_snapshot, serialize_snapshot_output
+from .session_state_io import export_session_state, import_session_state
+from .snapshot import capture_ax_snapshot, normalize_ref_token, serialize_snapshot_output
 from .state_store import CrossProcessFileLock, ProfileStateStore
 from .watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
 
@@ -806,6 +822,39 @@ class BrowserService:
             port=port,
         )
 
+    def _maybe_record_action(
+        self,
+        profile: str,
+        store: ProfileStateStore,
+        *,
+        op: str,
+        ref: str | None = None,
+        clear_first: bool = False,
+        newline_mode: str = "shift-enter",
+        key: str | None = None,
+        modifiers: str | list[str] | None = None,
+        delta_y: float | None = None,
+    ) -> None:
+        if not is_recording_active(self._paths, profile):
+            return
+        matched_el = None
+        if ref is not None:
+            snap = store.load_snapshot()
+            if snap is not None:
+                norm = normalize_ref_token(ref)
+                matched_el = next((el for el in snap.elements if el.ref == norm), None)
+        append_recorded_step(
+            self._paths,
+            profile,
+            op=op,
+            element=matched_el,
+            clear_first=clear_first,
+            newline_mode=newline_mode,
+            key=key,
+            modifiers=modifiers,
+            delta_y=delta_y,
+        )
+
     async def _run_attached_action(
         self,
         *,
@@ -819,6 +868,7 @@ class BrowserService:
         action_fn: Callable[[Any, ProfileStateStore, WindowVisibilityState, OwnershipMode, ActionExecutor], Awaitable[tuple[dict[str, Any], float, dict[str, Any]]]],
         pre_validate: Callable[[], None] | None = None,
         include_page_count: bool = False,
+        record_meta: dict[str, Any] | None = None,
     ) -> CommandResponse:
         async def _op():
             if pre_validate is not None:
@@ -834,6 +884,8 @@ class BrowserService:
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await action_fn(session, store, vis, own, executor)
+                if record_meta is not None:
+                    self._maybe_record_action(profile, store, **record_meta)
                 if include_page_count:
                     page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
                     data["page_tab_count"] = page_count
@@ -890,6 +942,7 @@ class BrowserService:
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
             pre_validate=_validate_click_args,
+            record_meta={"op": "click", "ref": ref},
             action_fn=lambda session, store, vis, own, executor: executor.click(
                 session,
                 store,
@@ -939,6 +992,7 @@ class BrowserService:
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
+            record_meta={"op": "type", "ref": ref, "clear_first": clear_first, "newline_mode": newline_mode},
             action_fn=lambda session, store, vis, own, executor: executor.type_text(
                 session,
                 store,
@@ -981,6 +1035,7 @@ class BrowserService:
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
+            record_meta={"op": "key", "key": key, "modifiers": modifiers},
             action_fn=lambda session, store, vis, own, executor: executor.press_key(
                 session,
                 store,
@@ -1022,6 +1077,7 @@ class BrowserService:
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
             include_page_count=True,
+            record_meta={"op": "scroll", "ref": ref, "delta_y": delta_y},
             action_fn=lambda session, store, vis, own, executor: executor.scroll(
                 session,
                 store,
@@ -1291,6 +1347,262 @@ class BrowserService:
 
         return await self._run_command(command="recipe", profile=profile, use_lock=False, fn=_op)
 
+    async def upload(
+        self,
+        files: list[str],
+        *,
+        ref: str | None = None,
+        selector: str | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Upload one or more local files into a page `<input type='file'>` via pure CDP."""
+        async def _op():
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="upload")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                dialog_policy=dialog_policy,
+            ) as (store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await upload_files_on_session(
+                    session,
+                    store,
+                    files=list(files),
+                    ref=ref,
+                    selector=selector,
+                )
+                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="upload",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def downloads(
+        self,
+        *,
+        action: Literal["list", "wait", "configure"] = "list",
+        timeout: float = 30.0,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        """List profile downloads, configure download dir, or wait for a browser download to finish."""
+        if action == "list":
+            async def _op_list():
+                return list_profile_downloads(self._paths, profile), "unknown", "none", 0.0, None
+
+            return await self._run_command(command="downloads", profile=profile, use_lock=False, fn=_op_list)
+
+        async def _op():
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (_store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                if action == "configure":
+                    dl_dir = await configure_download_directory(session, self._paths, profile)
+                    data = {"configured": True, "download_dir": str(dl_dir)}
+                else:
+                    data = await wait_for_download_on_session(
+                        session,
+                        self._paths,
+                        profile,
+                        timeout=timeout,
+                        clock=self._clock,
+                    )
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(command="downloads", profile=profile, use_lock=False, fn=_op)
+
+    async def state_export(
+        self,
+        out_path: str,
+        *,
+        include_cookies: bool = True,
+        include_storage: bool = True,
+        urls: list[str] | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        """Export cookies & Web Storage to a 0600 JSON file (returns redacted summary only)."""
+        async def _op():
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (_store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await export_session_state(
+                    session,
+                    out_path=out_path,
+                    include_cookies=include_cookies,
+                    include_storage=include_storage,
+                    urls=urls,
+                    clock=self._clock,
+                )
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(command="state", profile=profile, use_lock=False, fn=_op)
+
+    async def state_import(
+        self,
+        file_path: str,
+        *,
+        include_cookies: bool = True,
+        include_storage: bool = True,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        """Import cookies & Web Storage from a JSON file without echoing secrets."""
+        async def _op():
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (_store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await import_session_state(
+                    session,
+                    file_path=file_path,
+                    include_cookies=include_cookies,
+                    include_storage=include_storage,
+                )
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(command="state", profile=profile, use_lock=True, fn=_op)
+
+    async def logs(
+        self,
+        *,
+        listen_seconds: float = 0.0,
+        url_contains: str = "",
+        status_min: int = 0,
+        limit: int = 50,
+        include_resources: bool = True,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        """Read redacted network events, failed requests, resource timings, and visible error banners (zero Runtime.enable)."""
+        async def _op():
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (_store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await collect_page_logs(
+                    session,
+                    listen_seconds=listen_seconds,
+                    url_contains=url_contains,
+                    status_min=status_min,
+                    limit=limit,
+                    include_resources=include_resources,
+                    clock=self._clock,
+                )
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(command="logs", profile=profile, use_lock=False, fn=_op)
+
+    async def recipe_record_start(
+        self,
+        name: str,
+        *,
+        url_pattern: str | None = None,
+        description: str = "",
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        """Start semantic recipe recording from the current page URL and visible AX preconditions."""
+        async def _op():
+            start_url = ""
+            pre_elements = []
+            vis: WindowVisibilityState = "unknown"
+            own: OwnershipMode = "none"
+            try:
+                async with self._sessions.attached_session(
+                    profile=profile,
+                    cdp_http=cdp_http,
+                    port=port,
+                ) as (store, _state, host, session, attached_own):
+                    own = attached_own
+                    vis = await host.async_get_window_visibility_state(session=session)
+                    info = await read_sanitized_page_info(session)
+                    start_url = str(info.get("url") or "")
+                    snap = await capture_ax_snapshot(
+                        session,
+                        interactive_only=True,
+                        page_tab_count=len(await session.get_page_targets()),
+                        clock=self._clock,
+                    )
+                    store.save_snapshot(snap)
+                    pre_elements = list(snap.elements)
+            except OoneBrowserError:
+                if not url_pattern:
+                    raise
+            data = start_recipe_recording(
+                self._paths,
+                profile,
+                name=name,
+                start_url=start_url,
+                precondition_elements=pre_elements,
+                url_pattern=url_pattern,
+                description=description,
+                clock=self._clock,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="recipe", profile=profile, use_lock=False, fn=_op)
+
+    async def recipe_record_status(self, *, profile: str = "default") -> CommandResponse:
+        """Inspect active semantic recipe recording status for this profile."""
+        async def _op():
+            return get_recording_status(self._paths, profile), "unknown", "none", 0.0, None
+
+        return await self._run_command(command="recipe", profile=profile, use_lock=False, fn=_op)
+
+    async def recipe_record_stop(
+        self,
+        *,
+        save: bool = True,
+        discard: bool = False,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Finish semantic recipe recording and validate/save the generated RecipeDefinition."""
+        async def _op():
+            data = stop_recipe_recording(
+                self._paths,
+                self._recipes,
+                profile,
+                save=save,
+                discard=discard,
+            )
+            return data, "unknown", "none", 0.0, None
+
+        return await self._run_command(command="recipe", profile=profile, use_lock=False, fn=_op)
+
     async def recipe_run(
         self,
         name: str,
@@ -1299,6 +1611,7 @@ class BrowserService:
         start_step: int = 0,
         after_takeover: AfterTakeoverPolicy = "handoff",
         stop_before_irreversible: bool = True,
+        confirmation_policy: ConfirmationPolicy = "by_risk",
         skip_gates: bool = False,
         dry_run: bool = False,
         fast: bool | None = None,
@@ -1317,6 +1630,7 @@ class BrowserService:
             start_step=start_step,
             after_takeover=after_takeover,
             stop_before_irreversible=stop_before_irreversible,
+            confirmation_policy=confirmation_policy,
             skip_gates=skip_gates,
             dry_run=dry_run,
             fast=fast,

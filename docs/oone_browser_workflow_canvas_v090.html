@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OONE Browser v0.9.0 全景交互架构画布</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #11182c;
+    --card: #16203a;
+    --border: #253459;
+    --text: #e6edf8;
+    --muted: #93a4c4;
+    --accent: #38bdf8;
+    --shared: #10b981;
+    --core: #3b82f6;
+    --entry: #8b5cf6;
+    --store: #06b6d4;
+    --diverge: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .topbar { height: 54px; display: flex; align-items: center; gap: 10px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); z-index: 20; position: relative; }
+  .brand { font-weight: 700; font-size: 15px; color: #fff; white-space: nowrap; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,.16); color: var(--accent); border: 1px solid rgba(56,189,248,.35); }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; flex: 1; }
+  .tab { border: 1px solid var(--border); background: transparent; color: var(--muted); padding: 6px 11px; border-radius: 8px; cursor: pointer; font-size: 12px; white-space: nowrap; transition: .15s; }
+  .tab.active { background: rgba(56,189,248,.18); color: #fff; border-color: var(--accent); }
+  .actions { display: flex; align-items: center; gap: 6px; }
+  .btn { border: 1px solid var(--border); background: #182342; color: var(--text); padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 12px; white-space: nowrap; }
+  .btn:hover { border-color: var(--accent); color: #fff; }
+  .search { background: #0d1426; border: 1px solid var(--border); color: var(--text); border-radius: 7px; padding: 5px 9px; font-size: 12px; width: 155px; }
+  .main { display: flex; height: calc(100% - 54px); position: relative; }
+  .stage-wrap { flex: 1; position: relative; overflow: hidden; cursor: grab; background-image: radial-gradient(rgba(148,163,184,.16) 1px, transparent 1px); background-size: 24px 24px; }
+  .stage-wrap.dragging { cursor: grabbing; }
+  .banner { position: absolute; left: 16px; top: 12px; right: 16px; pointer-events: none; display: flex; justify-content: space-between; align-items: center; gap: 12px; z-index: 5; }
+  .desc-pill { pointer-events: auto; background: rgba(17,24,44,.9); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; font-size: 12px; color: var(--muted); max-width: 780px; backdrop-filter: blur(8px); }
+  .legend { pointer-events: auto; display: flex; gap: 10px; background: rgba(17,24,44,.9); border: 1px solid var(--border); border-radius: 10px; padding: 7px 11px; font-size: 11px; color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  #viewport { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  svg.edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+  .lane-hdr { position: absolute; top: 34px; width: 260px; text-align: center; font-size: 12px; font-weight: 600; color: var(--muted); background: rgba(22,32,58,.75); border: 1px dashed var(--border); padding: 5px 8px; border-radius: 8px; }
+  .node { position: absolute; width: 260px; height: 136px; background: var(--card); border: 1.5px solid var(--border); border-radius: 12px; padding: 11px 13px; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.32); transition: border-color .15s, box-shadow .15s; user-select: none; display: flex; flex-direction: column; justify-content: space-between; }
+  .node:hover, .node.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.28), 0 10px 26px rgba(0,0,0,.42); }
+  .node.dim { opacity: .22; }
+  .node.kind-shared { border-top: 3px solid var(--shared); }
+  .node.kind-core { border-top: 3px solid var(--core); }
+  .node.kind-entry { border-top: 3px solid var(--entry); }
+  .node.kind-store { border-top: 3px solid var(--store); }
+  .node.kind-diverge { border-top: 3px solid var(--diverge); }
+  .node-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .node-title { font-size: 13.5px; font-weight: 700; color: #f8fafc; }
+  .node-tag { font-size: 10px; padding: 2px 6px; border-radius: 999px; background: rgba(255,255,255,.08); color: var(--muted); white-space: nowrap; }
+  .kind-shared .node-tag { background: rgba(16,185,129,.16); color: #6ee7b7; }
+  .kind-diverge .node-tag { background: rgba(245,158,11,.18); color: #fcd34d; }
+  .node-sub { font-size: 11px; color: var(--accent); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-sum { font-size: 11.5px; color: var(--muted); line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .drawer { width: 370px; background: var(--panel); border-left: 1px solid var(--border); padding: 16px; overflow-y: auto; }
+  .drawer h3 { margin: 0 0 6px; font-size: 16px; }
+  .kv { margin: 12px 0; padding: 10px 12px; background: #0e1629; border: 1px solid var(--border); border-radius: 9px; }
+  .kv-label { font-size: 11px; color: var(--accent); font-weight: 600; margin-bottom: 4px; }
+  .kv-val { font-size: 12.5px; color: var(--text); line-height: 1.55; word-break: break-word; }
+  .code-ref { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; color: #a5f3fc; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(4,8,18,.72); display: none; align-items: center; justify-content: center; z-index: 50; }
+  .modal-bg.open { display: flex; }
+  .modal { width: min(920px, 92vw); max-height: 84vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; box-shadow: 0 24px 60px rgba(0,0,0,.6); }
+  .modal-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; line-height: 1.45; }
+  th { background: #16203a; color: #cbd5e1; }
+  .score-bar { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 5px; }
+  .score-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #10b981); }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">OONE Browser 架构画布</div>
+  <span class="badge">v0.9.0 · 零交叉验收</span>
+  <div class="tabs" id="tabs"></div>
+  <div class="actions">
+    <input class="search" id="search" placeholder="搜索节点/源码..." />
+    <button class="btn" onclick="openModal('shared')">共享与分叉表</button>
+    <button class="btn" onclick="openModal('locks')">锁与优先级矩阵</button>
+    <button class="btn" onclick="openModal('score')">冷血打分与闭环</button>
+    <button class="btn" onclick="resetView()">重置视角</button>
+  </div>
+</div>
+
+<div class="main">
+  <div class="stage-wrap" id="stageWrap">
+    <div class="banner">
+      <div class="desc-pill" id="viewDesc"></div>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--entry)"></i>入口</span>
+        <span><i class="dot" style="background:var(--shared)"></i>SSOT 共享/守卫</span>
+        <span><i class="dot" style="background:var(--core)"></i>核心执行</span>
+        <span><i class="dot" style="background:var(--store)"></i>协议/端侧底座</span>
+        <span><i class="dot" style="background:var(--diverge)"></i>残余分叉</span>
+      </div>
+    </div>
+    <div id="viewport"></div>
+  </div>
+  <aside class="drawer" id="drawer">
+    <h3>点击任意节点查看详情</h3>
+    <div class="kv">
+      <div class="kv-label">引擎属性声明</div>
+      <div class="kv-val" id="aiNote"></div>
+    </div>
+    <div class="kv">
+      <div class="kv-label">操作说明</div>
+      <div class="kv-val">左键拖动画布平移，滚轮缩放，拖动卡片可微调位置，点击卡片查看人话业务说明、门禁互斥锁、数据读写范围与精确源码行号。</div>
+    </div>
+  </aside>
+</div>
+
+<div class="modal-bg" id="modalBg" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h3 id="modalTitle" style="margin:0"></h3>
+      <button class="btn" onclick="closeModal()">关闭</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<script>
+const DATA = {"version": "v0.9.0", "ai_note": "本引擎自身零内置大模型调用（100% 确定性原生 CDP 引擎，供上层多模态 Coding Agent 通过 CLI/MCP 驱动）。", "views": [{"id": "overview", "name": "1. 全局总览与 37 命令单一事实源", "lanes": ["外部入口层", "统一注册与门面层", "核心业务执行层", "协议与持久化底座"], "description": "v0.9.0 全景主图：全部 37 个统一服务命令收敛至 command_registry.py（784 行）单一事实源，自动驱动 cli.py（532 行）、mcp_server.py（235 行）与 daemon.py；零内置大模型调用（纯确定性原生 CDP 工具引擎）。", "nodes": [{"id": "ov_cli", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "CLI 命令行入口", "subtitle": "cli.py（532 行，懒加载）", "tag": "入口", "kind": "entry", "summary": "面向 Coding Agent 与终端用户的统一 JSON 命令行入口；从命令注册表自动生成 37 个子命令（含 state/recipe/overlay 命令组）并透明转发守护进程。", "gates": "解析失败返回 INVALID_ARGS（退出码 2）；守护发出后超时严禁非幂等本地重跑。", "data_rw": "只读 daemon.json 发现守护，不直接写业务状态。", "entry_via": "oone-browser <subcommand>", "source": "src/oone_browser/cli.py#L82-L137"}, {"id": "ov_daemon", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "常驻轻量守护进程", "subtitle": "daemon.py（UDS 短路径 / 回环 Bearer）", "tag": "共享底座", "kind": "shared", "summary": "按 profile 隔离的常驻 RPC 服务，复用浏览器热连接并消除重复建连开销；37 个可分发白名单直接取自命令注册表。", "gates": "32 字节 Bearer 鉴权 + 请求 ID 幂等去重缓存 + 空闲自动退出。", "data_rw": "读写 <profile>/daemon.json 与 UDS 套接字（超 96 字节自动缩短至临时目录）。", "entry_via": "oone-browser daemon start|status|stop", "source": "src/oone_browser/daemon.py#L276-L321"}, {"id": "ov_mcp", "x": 60, "y": 490, "col": 0, "row": 2, "w": 260, "h": 136, "title": "MCP 动态桥接层", "subtitle": "mcp_server.py（235 行，37 工具自动生成）", "tag": "入口", "kind": "entry", "summary": "由命令注册表与核心服务签名动态合成全部 37 个 FastMCP/MCPServer 工具；支持列表参数映射，截屏默认直出图片内容与元数据。", "gates": "启动前严格区分依赖未安装与版本不兼容两类报错。", "data_rw": "复用常驻热连接服务实例，截屏直读刚生成的图片文件。", "entry_via": "uv run --extra mcp oone-browser mcp", "source": "src/oone_browser/mcp_server.py#L123-L188"}, {"id": "ov_reg", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "命令注册表单一事实源", "subtitle": "command_registry.py（784 行，零重依赖）", "tag": "SSOT 共享", "kind": "shared", "summary": "集中声明全部 37 个服务命令的 CLI 参数、MCP 参数映射、守护白名单、幂等集合、弹窗策略集合与控制门集合。", "gates": "严禁引入 httpx/websockets/mcp/service 等重模块，确保冷启零额外开销。", "data_rw": "纯内存只读声明表，无磁盘读写。", "entry_via": "被 cli.py / mcp_server.py / daemon.py / service.py 共同引用", "source": "src/oone_browser/command_registry.py#L81-L131"}, {"id": "ov_svc", "x": 390, "y": 490, "col": 1, "row": 2, "w": 260, "h": 136, "title": "统一业务门面", "subtitle": "service.py（1775 行，单一执行入口）", "tag": "SSOT 共享", "kind": "shared", "summary": "收敛 37 个统一命令（含上传/下载/状态导出导入/诊断日志/语义录制）与 watch，统筹互斥锁、接管等待、录制钩子与脱敏响应。", "gates": "有状态写操作强制持 profile 文件锁与控制门检查；异常统一脱敏封装。", "data_rw": "协调 state.db、快照缓存、下载区、录制草稿与覆盖层 UDP 通知。", "entry_via": "CLI / MCP / Daemon 三端唯一业务调用目标", "source": "src/oone_browser/service.py#L77-L122"}, {"id": "ov_sess", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "会话与随机端口管理", "subtitle": "session_manager.py（单实例 + 随机高口）", "tag": "核心执行", "kind": "core", "summary": "负责已有调试端口探测、受控浏览器拉起（默认随机空闲高回环端口避免固定 9335 指纹）、标签切换与断连自愈。", "gates": "同 profile 已有活进程冲突拦截 PORT_CONFLICT；导航提交超时/错误页报 ACTION_TIMEOUT。", "data_rw": "读写 state.db 的连接地址、绑定标签与托管进程 PID。", "entry_via": "由 BrowserService 全部浏览器命令调用", "source": "src/oone_browser/session_manager.py#L339-L384"}, {"id": "ov_act", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "拟人交互与准确度探针", "subtitle": "actions.py（798 行）+ action_probes.py（320 行）", "tag": "核心执行", "kind": "core", "summary": "封装点击/输入/按键/滚动的目标夹紧、禁用/遮挡检测、输入长度无明文回读、真实滚动观测、四档节拍及文件/状态/诊断模块调用。", "gates": "旧快照触发 STALE_TARGET；禁用/遮挡触发 ELEMENT_DISABLED/ELEMENT_OCCLUDED。", "data_rw": "读最新快照、更新持久化光标、节拍计数与抑制租约。", "entry_via": "BrowserService.click/type_text/press_key/scroll/batch/upload", "source": "src/oone_browser/actions.py#L258-L313"}, {"id": "ov_rec", "x": 720, "y": 490, "col": 2, "row": 2, "w": 260, "h": 136, "title": "配方录制与回放引擎", "subtitle": "recipe_runner.py（376 行）+ recipe_recorder.py（306 行）", "tag": "核心执行", "kind": "core", "summary": "涵盖语义配方录制（输入自动参数化 {{input_N}} 零明文落盘）、低/中/高三级风险确认策略与接管后四重不变性复核。", "gates": "默认 --confirm-policy by_risk 在高危/不可逆步停手；交回默认 handoff 给上层 Agent。", "data_rw": "读写 recipes/<name>.json 与 profile 录制草稿文件。", "entry_via": "BrowserService.recipe_run / recipe_record_*", "source": "src/oone_browser/recipe_runner.py#L38-L93"}, {"id": "ov_cdp", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "零注入裸 CDP 传输", "subtitle": "core/transport.py（958 行）", "tag": "协议底座", "kind": "store", "summary": "原生 WebSocket CDP 会话，硬阻断 Runtime/Console/Log/Debugger.enable；隔离世界执行探针，内置原生 JS 弹窗即时防线。", "gates": "FORBIDDEN_CDP_METHODS 零妥协；默认禁止降级主世界（allow_main_world_fallback=False）。", "data_rw": "零网页 DOM 注入、零磁盘写入；维护当前 WebSocket 会话与事件订阅。", "entry_via": "由全仓浏览器能力统一复用", "source": "src/oone_browser/core/transport.py#L768-L818"}, {"id": "ov_store", "x": 1050, "y": 490, "col": 3, "row": 2, "w": 260, "h": 136, "title": "隔离状态库与文件锁", "subtitle": "state_store.py + paths.py", "tag": "持久化底座", "kind": "store", "summary": "程序目录 100% 只读；所有状态库、快照、截图、隔离下载区、录制草稿与文件锁统一落盘至系统用户数据区。", "gates": "路径段防穿越校验 + 跨进程文件锁（默认 60s 超时）+ 0600 隐私文件权限。", "data_rw": "读写 <data_root>/profiles/<profile>/state.db、downloads/ 与 action.lock。", "entry_via": "全局所有状态与互斥操作共享", "source": "src/oone_browser/state_store.py#L143-L188"}], "edges": [{"from": "ov_cli", "to": "ov_daemon", "label": "优先热转发"}, {"from": "ov_cli", "to": "ov_reg", "label": "生成 37 命令"}, {"from": "ov_daemon", "to": "ov_reg", "label": "读取白名单"}, {"from": "ov_mcp", "to": "ov_reg", "label": "生成 37 工具"}, {"from": "ov_mcp", "to": "ov_svc", "label": "直调暖会话"}, {"from": "ov_reg", "to": "ov_svc", "label": "统一路由契约"}, {"from": "ov_svc", "to": "ov_sess", "label": "获取会话"}, {"from": "ov_svc", "to": "ov_act", "label": "交互/文件/诊断"}, {"from": "ov_svc", "to": "ov_rec", "label": "录制/回放"}, {"from": "ov_sess", "to": "ov_cdp", "label": "裸 CDP"}, {"from": "ov_act", "to": "ov_cdp", "label": "拟人键鼠/探针"}, {"from": "ov_act", "to": "ov_store", "label": "节拍/租约/下载"}, {"from": "ov_rec", "to": "ov_store", "label": "草稿/快照"}]}, {"id": "platform", "name": "2. 跨平台底座与防风控覆盖层拓扑", "lanes": ["跨平台系统适配", "进程宿主与防误杀", "原生覆盖层编排", "多端覆盖层后端"], "description": "Windows / macOS / Linux 三端原生系统适配、防多窗查活、强杀前 PID 身份验身与零 DOM 注入覆盖层协议（推荐优先接管日常浏览器以保留真实指纹）。", "nodes": [{"id": "pl_factory", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "跨平台适配工厂", "subtitle": "platform/__init__.py", "tag": "SSOT 共享", "kind": "shared", "summary": "按操作系统自动路由至 Windows / macOS / Linux 原生适配器，向核心层屏蔽平台差异。", "gates": "非 Windows 平台严禁触发 Win32 专属导入（三平台 CI 持续验证）。", "data_rw": "纯进程只读探测，无写入。", "entry_via": "get_platform_adapter()", "source": "src/oone_browser/platform/__init__.py#L22-L44"}, {"id": "pl_win", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "Windows / macOS / Linux 适配器", "subtitle": "platform/{windows,macos,linux}.py", "tag": "残余分叉 D1", "kind": "diverge", "summary": "实现三端进程命令行扫描、窗口计数、置前与默认守护传输选择；残余债 D1（Issue #7 第 5 项）：边界整合与真机回归待排。", "gates": "Windows 用原生 GetExtendedTcpTable 零子进程探测；Linux/macOS 默认 UDS。", "data_rw": "只读系统进程表与窗口状态。", "entry_via": "由 ChromeWindowHost 与 Daemon 调用", "source": "src/oone_browser/platform/base.py#L93-L131"}, {"id": "pl_host", "x": 390, "y": 90, "col": 1, "row": 0, "w": 260, "h": 136, "title": "浏览器宿主与防多窗", "subtitle": "core/window_host.py", "tag": "核心执行", "kind": "core", "summary": "自动发现原版 Chrome/Edge/Brave/Arc，构造无 automation 标志的防风控启动参数；全新托管窗口默认分配随机空闲高回环端口。", "gates": "零注入驱动原厂浏览器；同 profile 防多窗冲突硬拦截 PORT_CONFLICT。", "data_rw": "管理托管浏览器子进程与独立 chrome-profile 目录。", "entry_via": "SessionManager.start / stop / show", "source": "src/oone_browser/core/window_host.py#L353-L388"}, {"id": "pl_pid", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "杀进程前跨平台验身", "subtitle": "core/window_host.py", "tag": "安全守卫", "kind": "shared", "summary": "stop 与 overlay stop 强杀持久化 PID 前，核对进程名与命令行是否仍归属目标 profile 目录或覆盖层参数。", "gates": "不匹配则跳过强杀并在响应中透明上报 skipped_unverified_pids，杜绝 PID 复用误杀。", "data_rw": "只读系统进程身份信息。", "entry_via": "verify_pid_matches_browser_profile / verify_pid_matches_overlay", "source": "src/oone_browser/core/window_host.py#L608-L653"}, {"id": "pl_ovmgr", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "覆盖层生命周期管理", "subtitle": "overlay/manager.py", "tag": "SSOT 共享", "kind": "shared", "summary": "统一管理各 profile 的原生覆盖层启停、实时光标流推送、动作标签与活跃租约（空闲 4 秒自动隐身、15 分钟自动退出）。", "gates": "单测环境或显式禁用变量下自动关闭，绝不阻塞核心自动化。", "data_rw": "读写 <profile>/overlay.json，状态异常透出 probe_error。", "entry_via": "BrowserService.overlay_start/status/stop", "source": "src/oone_browser/overlay/manager.py#L61-L111"}, {"id": "pl_ovproto", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "UDP 探活与诊断协议", "subtitle": "overlay/protocol.py", "tag": "SSOT 共享", "kind": "shared", "summary": "负责高分屏 CSS→物理坐标无硬编码映射、活跃可见租约、双击 Esc 急停检测及带令牌认证的本机回环 UDP 通信。", "gates": "窗口内自动重试并返回结构化 probe_error（绝不静默吞错、绝不泄露令牌）。", "data_rw": "原子读写 0600 权限 overlay.json，回环 UDP <0.1ms 非阻塞通知。", "entry_via": "probe_overlay_udp / ping_overlay_udp / stop_overlay_udp", "source": "src/oone_browser/overlay/protocol.py#L259-L314"}, {"id": "pl_ovwin", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "Windows 原生覆盖层", "subtitle": "overlay/windows_overlay.py", "tag": "端侧实现", "kind": "store", "summary": "Win32 + GDI+ 双层分层透明窗：1.5px 冰川蓝/香槟金发丝微光边、38px 液态玻璃灵动岛胶囊、物理点击一碰即停。", "gates": "全部 ctypes.WINFUNCTYPE 定义加 win32 平台守卫；默认 WDA_EXCLUDEFROMCAPTURE 防视觉模型自看。", "data_rw": "独立伴生进程，零网页 DOM 注入。", "entry_via": "WindowsWin32OverlayBackend.launch", "source": "src/oone_browser/overlay/windows_overlay.py#L32-L62"}, {"id": "pl_ovmac", "x": 1050, "y": 290, "col": 3, "row": 1, "w": 260, "h": 136, "title": "macOS / Linux 后端", "subtitle": "macos_overlay.swift + linux_backend.py", "tag": "端侧实现", "kind": "store", "summary": "macOS 按源码 SHA-256 编译缓存原生 AppKit/CoreGraphics 伴生窗（sharingType=.none 防自看）；Linux 无头/桌面优雅降级。", "gates": "macOS 缺 swiftc 或 Linux 环境均平稳降级返回能力说明，绝不抛异常崩溃。", "data_rw": "macOS 编译产物缓存于 <data_root>/bin/。", "entry_via": "MacOSAppKitOverlayBackend / LinuxNoopOverlayBackend", "source": "src/oone_browser/overlay/macos_backend.py#L30-L70"}], "edges": [{"from": "pl_factory", "to": "pl_win", "label": "平台路由"}, {"from": "pl_factory", "to": "pl_host", "label": "窗口/进程能力"}, {"from": "pl_win", "to": "pl_pid", "label": "身份读取"}, {"from": "pl_host", "to": "pl_ovmgr", "label": "同步目标 PID"}, {"from": "pl_pid", "to": "pl_ovproto", "label": "强杀前验身"}, {"from": "pl_ovmgr", "to": "pl_ovproto", "label": "UDP 遥测/探活"}, {"from": "pl_ovmgr", "to": "pl_ovwin", "label": "Windows 启动"}, {"from": "pl_ovproto", "to": "pl_ovmac", "label": "macOS/Linux 启动"}]}, {"id": "interaction", "name": "3. 感知、准确度校验与拟人双节拍主链", "lanes": ["页面感知层", "批处理编排层", "准确度探针与守卫层", "拟人分布与弹窗防线"], "description": "v0.8.0+v0.9.0 完整交互闭环：视觉阅读顺序快照（表单防淹没） → 单轮批处理 → 禁用/遮挡/长度/滚动回读探针 → 四档节拍与非中心偏态高熵轨迹。", "nodes": [{"id": "in_snap", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "视觉阅读顺序紧凑快照", "subtitle": "snapshot.py（12px 行带 + 表单防淹没）", "tag": "核心执行", "kind": "core", "summary": "按真实视觉阅读顺序（12px 水平行带自上而下、从左到右）分配 @eN；截断时优先保留表单与提交控件不被长列表淹没。", "gates": "零 Runtime.enable / DOM.enable / Accessibility.enable；自动脱敏敏感文案。", "data_rw": "将最新快照与包围盒持久化至 state.db 供 --ref 校验。", "entry_via": "BrowserService.snapshot", "source": "src/oone_browser/snapshot.py#L387-L432"}, {"id": "in_read", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "毫秒级可见文本速读", "subtitle": "page_read.py（替代反复截屏）", "tag": "核心执行", "kind": "core", "summary": "在隔离世界无重排遍历可见文本，支持视口局部区域或整页读取，同时提供动态等待文本与确定性断言能力。", "gates": "严格隔离世界执行，自动脱敏 URL 与隐私凭证，零截屏视觉 Token 消耗。", "data_rw": "纯只读网页可见文本，不修改任何页面状态。", "entry_via": "BrowserService.read / batch(read|wait_text|assert_text)", "source": "src/oone_browser/page_read.py#L232-L277"}, {"id": "in_shot", "x": 60, "y": 490, "col": 0, "row": 2, "w": 260, "h": 136, "title": "按需视觉截屏", "subtitle": "screenshot.py（滚动对齐 + 遮挡重试）", "tag": "核心执行", "kind": "core", "summary": "支持视口、局部裁剪与整页截屏；已滚动页面裁剪自动叠加当前滚动偏移，遇标签未唤醒超时自动激活重试一次。", "gates": "保留最近截图滚动清理策略，避免长期运行撑爆磁盘。", "data_rw": "写入 <profile>/screenshots/，MCP 层同步直出图片内容。", "entry_via": "BrowserService.screenshot / browser_screenshot", "source": "src/oone_browser/screenshot.py#L157-L202"}, {"id": "in_batch", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "单轮多步批处理", "subtitle": "batch.py（残余分叉 D3：独立 op 链）", "tag": "残余分叉 D3", "kind": "diverge", "summary": "单进程单连接连续执行点击/输入/滚动/速读/等待/断言；内置语义 match 匹配器，一轮完成弹窗内点击闭环。", "gates": "遇人工接管、页面过期或 assert_text 失败立即 NACK 撤单清空剩余队列。", "data_rw": "复用同一文件锁与热连接，逐步汇总结果与新开标签。", "entry_via": "BrowserService.batch", "source": "src/oone_browser/batch.py#L133-L183"}, {"id": "in_box", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "目标解析与视口夹紧", "subtitle": "actions.py（页面世代栅栏）", "tag": "SSOT 共享", "kind": "shared", "summary": "click / type_text / scroll 共享同一前置方法：参数互斥校验、页面世代栅栏核对、半露控件视口边缘夹紧。", "gates": "目标页面已跳转、缩放或大幅滚动时立刻抛 STALE_TARGET 拒绝盲点。", "data_rw": "只读 state.db 最新快照与实时页面视口。", "entry_via": "ActionExecutor._resolve_target_box", "source": "src/oone_browser/actions.py#L210-L255"}, {"id": "in_probe", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "交互准确度回读探针", "subtitle": "action_probes.py（320 行，v0.8.0 新增）", "tag": "安全守卫", "kind": "shared", "summary": "点击前隔离世界穿透 Shadow DOM 校验禁用态与遮挡；输入前后核验文本长度变更（零明文回显）；滚动前后观测真实位移与触底边界。", "gates": "拦截 ELEMENT_DISABLED / ELEMENT_OCCLUDED（显式 --force 可覆盖）；绝不回传输入明文。", "data_rw": "100% 隔离世界只读探针，零持久化 DOM 注入。", "entry_via": "probe_click_target / probe_active_input_state / probe_scroll_state", "source": "src/oone_browser/action_probes.py#L244-L289"}, {"id": "in_guard", "x": 720, "y": 490, "col": 2, "row": 2, "w": 260, "h": 136, "title": "统一动作守卫与四档节拍", "subtitle": "actions.py（auto/brisk/stealth/none）", "tag": "SSOT 共享", "kind": "shared", "summary": "包裹控制门双检、四档拟人节拍（auto 宏观间隔感知、brisk 零步间等待保微观拟人、stealth 全套限流+阅读停留）与跨进程抑制租约。", "gates": "每步前后校验控制门，人工一碰即停毫秒级中断；输入明文永不回显日志。", "data_rw": "写入持久化光标、节拍计数与抑制租约（释放后保留静默尾窗）。", "entry_via": "ActionExecutor._execute_guarded_action / _apply_pre_pace", "source": "src/oone_browser/actions.py#L134-L189"}, {"id": "in_hi", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "高熵拟人键鼠分布", "subtitle": "core/human_input.py（v0.9.0 升级）", "tag": "底层能力", "kind": "store", "summary": "非对称单弧/S 曲线贝塞尔轨迹 + 长距 25% 轻度过冲回正、安全内圈 25% 非中心偏态落点、标点及中英切换微停顿与正弦滚轮。", "gates": "重复同点无抖动自动告警；点击点严格落在控件内圈防圆角误点且 90% 非正中。", "data_rw": "向覆盖层流式推送光标轨迹点，无磁盘写操作。", "entry_via": "bezier_mouse_path / jitter_point_in_box / HumanInput", "source": "src/oone_browser/core/human_input.py#L163-L218"}, {"id": "in_dlg", "x": 1050, "y": 490, "col": 3, "row": 2, "w": 260, "h": 136, "title": "原生 JS 弹窗即时防线", "subtitle": "core/transport.py", "tag": "安全守卫", "kind": "store", "summary": "命令期间引用计数监听 Page.javascriptDialogOpening，按 --dialog-policy 毫秒级自动取消/确认或快速报错，终结 32 秒卡死。", "gates": "默认 dismiss 并脱敏上报弹窗文案；manual 模式立刻中断挂起命令返回 JS_DIALOG_OPEN。", "data_rw": "仅在当前响应 meta.dialogs_handled 中回传脱敏记录。", "entry_via": "RawCdpSession._on_js_dialog_opening", "source": "src/oone_browser/core/transport.py#L346-L391"}], "edges": [{"from": "in_snap", "to": "in_batch", "label": "提供 @eN 锚点"}, {"from": "in_read", "to": "in_batch", "label": "批内速读/断言"}, {"from": "in_shot", "to": "in_batch", "label": "批内按需截屏"}, {"from": "in_batch", "to": "in_box", "label": "目标解析"}, {"from": "in_batch", "to": "in_probe", "label": "前置/回读校验"}, {"from": "in_batch", "to": "in_guard", "label": "受控执行"}, {"from": "in_box", "to": "in_probe", "label": "命中检查"}, {"from": "in_probe", "to": "in_guard", "label": "校验通过"}, {"from": "in_box", "to": "in_hi", "label": "安全内圈盒"}, {"from": "in_probe", "to": "in_hi", "label": "准入派发"}, {"from": "in_guard", "to": "in_hi", "label": "四档节拍输入"}, {"from": "in_guard", "to": "in_dlg", "label": "弹窗策略护航"}]}, {"id": "recipe", "name": "4. 0 Token 配方录制、分级确认与接管主链", "lanes": ["录制与风险分级", "独立回放与自愈", "人工接管与等待层", "恢复后安全裁决层"], "description": "v0.9.0 配方完整闭环：零明文语义录制（自动 {{input_N}}） → 严格网址守卫与低/中/高三级确认 → 控抖 0 Token 回放 → 接管零 Token 等待与四重不变性裁决。", "nodes": [{"id": "rc_rec", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "语义配方录制器", "subtitle": "recipe_recorder.py（306 行，v0.9.0 新增）", "tag": "核心执行", "kind": "core", "summary": "零 Runtime.enable 边操作边录制：捕获点击/输入/按键/滚动的语义 AX 锚点，输入文本自动参数化为 {{input_N}} 绝不落盘明文。", "gates": "自动识别提交/支付/删除等高危标签标为 high 风险与不可逆；支持丢弃或预览草稿。", "data_rw": "读写 <profile>/recording.json，结束校验后保存至 recipes/<name>.json。", "entry_via": "recipe record-start / record-status / record-stop", "source": "src/oone_browser/recipe_recorder.py#L159-L214"}, {"id": "rc_store", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "网址守卫与风险分级", "subtitle": "recipes.py（ask_all / by_risk / allow_all）", "tag": "安全守卫", "kind": "shared", "summary": "严格协议+主机+路径段边界校验封堵仿冒域；v0.9.0 新增 classify_step_risk 对每步划分 low/medium/high 风险等级。", "gates": "默认 --confirm-policy by_risk 在高危/不可逆步前停手确认；ask_all 每步写操作前停手。", "data_rw": "读写 <data_root>/recipes/<name>.json。", "entry_via": "RecipeStore / url_matches_pattern / classify_step_risk", "source": "src/oone_browser/recipes.py#L481-L526"}, {"id": "rc_exec", "x": 60, "y": 490, "col": 0, "row": 2, "w": 260, "h": 136, "title": "语义锚点与控抖回放", "subtitle": "recipes.py（零盲点像素 + 时序抖动）", "tag": "核心执行", "kind": "core", "summary": "每步实时在紧凑无障碍树按角色/文案/序号定位；非 fast 模式下注入受控步间抖动防止机械等间隔周期指纹。", "gates": "续跑默认保留前置网址与锚点门禁；缺失、歧义或禁用立即停手附带最新快照。", "data_rw": "零明文回显模板变量，屏外锚点自动平滑滚动入视口。", "entry_via": "execute_recipe_on_session", "source": "src/oone_browser/recipes.py#L500-L550"}, {"id": "rc_runner", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "独立配方回放引擎", "subtitle": "recipe_runner.py（376 行）", "tag": "SSOT 共享", "kind": "shared", "summary": "独立统筹配方回放循环、三级确认策略透传、文件锁与覆盖层租约、暂停捕获与解锁等待、接管后状态比对。", "gates": "暂停瞬间释放文件锁与 CDP 连接，不阻塞人工操作。", "data_rw": "读写 profile 锁、控制门状态与最新快照。", "entry_via": "BrowserService.recipe_run -> run_recipe_workflow", "source": "src/oone_browser/recipe_runner.py#L38-L83"}, {"id": "rc_patch", "x": 390, "y": 490, "col": 1, "row": 2, "w": 260, "h": 136, "title": "单步改版自愈修补", "subtitle": "service.py + recipes.py", "tag": "核心执行", "kind": "core", "summary": "页面改版导致某步锚点失效时，上层 Agent 依据报错附带的最新快照调用 recipe patch 仅修补单步并自增版本，再从中断步续跑。", "gates": "修补后的配方继续受严格网址、风险分级与锚点门禁保护。", "data_rw": "原子覆盖写回 recipes/<name>.json。", "entry_via": "oone-browser recipe patch <name> --step N", "source": "src/oone_browser/recipes.py#L410-L450"}, {"id": "rc_gate", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "人工接管控制门", "subtitle": "hooks.py（fail-closed 守卫）", "tag": "安全守卫", "kind": "shared", "summary": "物理点击页面（一碰即停）、前台双击 Esc 急停、胶囊点击接管或 CLI pause 命令均写入暂停状态，异常按拒绝放行处理。", "gates": "paused/aborted 立刻阻断后续所有写动作，返回结构化中断位置与剩余步骤。", "data_rw": "读写 state.db control_status 与控制原因。", "entry_via": "StateStoreControlGate / enforce_control_gate", "source": "src/oone_browser/hooks.py#L93-L128"}, {"id": "rc_wait", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "零 Token 静默等待", "subtitle": "service.py（不持锁挂起不断对话）", "tag": "核心执行", "kind": "core", "summary": "挂起期间彻底释放互斥锁与连接，仅低频轮询恢复信号并维持覆盖层等待态；用户点「交回 Agent」立即唤醒原对话。", "gates": "等待超时安全返回 still_paused，绝不误继续执行。", "data_rw": "只读 state.db 恢复信号与唤醒后的页面摘要。", "entry_via": "BrowserService._wait_until_resumed_unlocked", "source": "src/oone_browser/service.py#L180-L225"}, {"id": "rc_snap", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "交回后新鲜快照采集", "subtitle": "recipe_runner.py（重新核实页面）", "tag": "安全守卫", "kind": "core", "summary": "用户交回控制权后，重新加锁采集当前标签页、网址、标题、窗口数与全新紧凑快照，客观比对人工操作期间页面是否变化。", "gates": "若浏览器已被人工切页或关窗，安全兜底为需要上层 Agent 重审。", "data_rw": "更新 state.db 最新快照并输出前后页面对比。", "entry_via": "run_recipe_workflow 恢复分支", "source": "src/oone_browser/recipe_runner.py#L200-L240"}, {"id": "rc_inv", "x": 1050, "y": 290, "col": 3, "row": 1, "w": 260, "h": 136, "title": "四重不变性裁决", "subtitle": "recipes.py（默认 handoff 绝不盲跑）", "tag": "安全守卫", "kind": "shared", "summary": "默认 --after-takeover handoff 必定将差异、已完成与剩余步骤、最新快照交回上层 Agent；仅显式 verify 且四重不变性全成立才续跑。", "gates": "四重不变性任意一条不成立即自动降级为 handoff 并说明降级原因。", "data_rw": "纯只读比对，零点击风险。", "entry_via": "check_takeover_invariance", "source": "src/oone_browser/recipes.py#L278-L323"}], "edges": [{"from": "rc_rec", "to": "rc_store", "label": "校验落盘"}, {"from": "rc_store", "to": "rc_runner", "label": "规则与风险级"}, {"from": "rc_exec", "to": "rc_runner", "label": "步进结果/中断"}, {"from": "rc_exec", "to": "rc_patch", "label": "改版触发自愈"}, {"from": "rc_runner", "to": "rc_gate", "label": "暂停捕获"}, {"from": "rc_runner", "to": "rc_wait", "label": "释放锁静默等"}, {"from": "rc_patch", "to": "rc_wait", "label": "修补后续跑"}, {"from": "rc_gate", "to": "rc_wait", "label": "控制门挂起"}, {"from": "rc_gate", "to": "rc_snap", "label": "接管恢复核验"}, {"from": "rc_wait", "to": "rc_snap", "label": "交回唤醒"}, {"from": "rc_snap", "to": "rc_inv", "label": "前后页比对"}]}, {"id": "io_diag", "name": "5. 文件传输、登录态迁移与零注入诊断链", "lanes": ["统一命令入口", "v0.9.0 独立功能模块", "协议禁令与脱敏防线", "隔离落盘与评测基准"], "description": "v0.9.0 新增三项核心独立模块（严格践行 1 功能 = 1 后端文件）与公开可复现 5 指标评测套件，全链保持零 Runtime.enable 与零明文凭证回显。", "nodes": [{"id": "io_cmd", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "统一注册表路由", "subtitle": "command_registry.py（新增 8 命令）", "tag": "SSOT 共享", "kind": "shared", "summary": "将 upload、downloads、state export/import、logs 与 recipe record-* 统一纳入命令注册表，三端一次声明自动生效。", "gates": "CLI/MCP/守护白名单零分叉；logs 与 record-status 标记为幂等只读。", "data_rw": "纯内存契约声明。", "entry_via": "COMMAND_SPECS（37 统一命令）", "source": "src/oone_browser/command_registry.py#L636-L691"}, {"id": "io_svc", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "门面编排与锁控制", "subtitle": "service.py（v0.9.0 扩展）", "tag": "SSOT 共享", "kind": "shared", "summary": "为文件上传套用控制门与文件锁，为登录态导出/导入和下载等待协调热会话，为只读日志提供无副作用诊断入口。", "gates": "所有返回均经统一 JSON 信封封装与敏感字段脱敏。", "data_rw": "复用现有 profile 会话与路径隔离根。", "entry_via": "BrowserService.upload / downloads / state_* / logs", "source": "src/oone_browser/service.py#L1350-L1405"}, {"id": "io_file", "x": 390, "y": 90, "col": 1, "row": 0, "w": 260, "h": 136, "title": "纯 CDP 文件上传下载", "subtitle": "file_transfer.py（291 行，v0.9.0 新增）", "tag": "核心执行", "kind": "core", "summary": "支持 --ref 或 CSS 选择器通过纯 CDP DOM.setFileInputFiles 上传本地文件；通过 Browser.setDownloadBehavior 配置并等待/列出下载。", "gates": "上传前核验文件存在且为常规文件；遵循页面世代栅栏防错传，零 Runtime.enable。", "data_rw": "下载统一隔离落盘在 <profile>/downloads/，绝不污染程序目录。", "entry_via": "upload_files_on_session / wait_for_download_on_session", "source": "src/oone_browser/file_transfer.py#L38-L93"}, {"id": "io_state", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "登录态 0600 导出导入", "subtitle": "session_state_io.py（237 行，v0.9.0 新增）", "tag": "安全守卫", "kind": "core", "summary": "通过 Network.getCookies/setCookies 与隔离世界读写 Web Storage；导出文件按 0600 权限落盘，stdout 仅回显数量与域名列表。", "gates": "严禁在 CLI/MCP 响应中回显任何 Cookie 值或 Storage 凭证内容。", "data_rw": "读写用户指定的本地加密/受保护 JSON 文件。", "entry_via": "export_session_state / import_session_state", "source": "src/oone_browser/session_state_io.py#L81-L136"}, {"id": "io_logs", "x": 390, "y": 490, "col": 1, "row": 2, "w": 260, "h": 136, "title": "零注入只读页面诊断", "subtitle": "diagnostics.py（236 行，v0.9.0 新增）", "tag": "安全守卫", "kind": "core", "summary": "汇总 Network.enable 响应与失败请求、隔离世界 performance 资源耗时及可见 [role=alert] 报错条；明确告知因防风控禁令不含控制台钩子。", "gates": "严守 FORBIDDEN_CDP_METHODS（零 Runtime/Console/Log.enable）；所有网址与告警文案强制脱敏。", "data_rw": "纯只读诊断，不修改页面或磁盘状态。", "entry_via": "collect_page_logs", "source": "src/oone_browser/diagnostics.py#L98-L153"}, {"id": "io_cdp", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "CDP 协议禁令硬门禁", "subtitle": "core/transport.py（FORBIDDEN_CDP_METHODS）", "tag": "安全守卫", "kind": "shared", "summary": "底层传输层硬编码阻断 Runtime.enable、Console.enable、Log.enable、Debugger.enable，新功能哪怕误调用也会被即刻拦截。", "gates": "任何模块无法绕过协议防线，单测与五指标基准持续审计验证。", "data_rw": "纯协议发送前拦截。", "entry_via": "RawCdpSession.send / FORBIDDEN_CDP_METHODS", "source": "src/oone_browser/core/transport.py#L28-L63"}, {"id": "io_redact", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "全局敏感信息脱敏", "subtitle": "core/redaction.py", "tag": "安全守卫", "kind": "shared", "summary": "对日志网址、查询参数、告警文本与上传/导入错误详情执行统一脱敏，防止令牌与密钥随报错回流模型上下文。", "gates": "所有外部可见输出均需经脱敏清洗。", "data_rw": "纯内存转换。", "entry_via": "redact_url / redact_text / redact_mapping", "source": "src/oone_browser/core/redaction.py#L124-L159"}, {"id": "io_paths", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "隔离下载区与 0600 落盘", "subtitle": "paths.py（downloads_dir / recording_path）", "tag": "持久化底座", "kind": "store", "summary": "v0.9.0 新增按 profile 隔离的下载目录与配方录制草稿路径，保持程序安装目录 100% 只读。", "gates": "严防路径穿越并自动创建用户数据目录。", "data_rw": "管理 <data_root>/profiles/<profile>/downloads/ 等子目录。", "entry_via": "BrowserPaths.downloads_dir / recording_path", "source": "src/oone_browser/paths.py#L81-L106"}, {"id": "io_bench", "x": 1050, "y": 490, "col": 3, "row": 2, "w": 260, "h": 136, "title": "五指标公开评测套件", "subtitle": "benchmarks/run_benchmark.py（v0.9.0 新增）", "tag": "质量防伪", "kind": "store", "summary": "100% 本地离线可复现评测防风控、准确性、灵敏性、Token 成本与速度五项硬指标，输出 Markdown 表格或 JSON 供持续追踪。", "gates": "优雅释放服务与临时句柄（修复 Windows 退出竞态）；零商业站爬取、零绕过验证码。", "data_rw": "仅在系统临时目录运行并自动清理。", "entry_via": "uv run python benchmarks/run_benchmark.py --offline", "source": "benchmarks/run_benchmark.py#L222-L262"}], "edges": [{"from": "io_cmd", "to": "io_svc", "label": "统一路由"}, {"from": "io_svc", "to": "io_file", "label": "上传/下载"}, {"from": "io_svc", "to": "io_state", "label": "状态导出导入"}, {"from": "io_svc", "to": "io_logs", "label": "只读诊断"}, {"from": "io_file", "to": "io_cdp", "label": "DOM/Browser 协议"}, {"from": "io_state", "to": "io_cdp", "label": "Network/隔离世界"}, {"from": "io_state", "to": "io_redact", "label": "零明文摘要"}, {"from": "io_logs", "to": "io_redact", "label": "网址/告警脱敏"}, {"from": "io_cdp", "to": "io_paths", "label": "隔离落盘"}, {"from": "io_redact", "to": "io_paths", "label": "0600 安全保存"}, {"from": "io_redact", "to": "io_bench", "label": "五指标回归审计"}]}, {"id": "state_watch", "name": "6. 状态持久化、锁边界与零 LLM 监听主链", "lanes": ["目录与数据真相源", "并发互斥与状态库", "变化监听引擎", "脱敏与外部回调"], "description": "展示只读程序目录保证、跨进程互斥锁、SQLite WAL 状态与零 LLM 消耗变化监听防自触发闭环，并如实标出残余分散状态债 D2。", "nodes": [{"id": "sw_paths", "x": 60, "y": 90, "col": 0, "row": 0, "w": 260, "h": 136, "title": "只读安装目录与路径隔离", "subtitle": "paths.py（按 profile 隔离）", "tag": "SSOT 共享", "kind": "shared", "summary": "将所有运行态状态库、快照、截图、下载区、录制草稿、守护信息与托管浏览器配置统一落盘到系统用户数据区，程序目录 100% 只读。", "gates": "严格拦截 .. 与非法字符防止路径穿越；完整兼容含空格路径。", "data_rw": "管理 <data_root>/profiles/<profile>/ 与 recipes/ 目录结构。", "entry_via": "BrowserPaths / OONE_BROWSER_DATA_DIR", "source": "src/oone_browser/paths.py#L49-L99"}, {"id": "sw_truth", "x": 60, "y": 290, "col": 0, "row": 1, "w": 260, "h": 136, "title": "多端状态元数据面", "subtitle": "daemon.json + overlay.json + 暖会话", "tag": "残余分叉 D2", "kind": "diverge", "summary": "残余债 D2：当前状态分散在 state.db、daemon.json、overlay.json 与内存暖会话 4 处，跨端协调需靠原子写与探活兜底。", "gates": "POSIX 文件强制 0600 权限；token 匹配校验防止误删新实例元数据。", "data_rw": "分别由 daemon.py、overlay/protocol.py 与 session_manager.py 读写。", "entry_via": "后续版本可评估统一只读健康聚合视图", "source": "src/oone_browser/overlay/protocol.py#L197-L225"}, {"id": "sw_lock", "x": 390, "y": 90, "col": 1, "row": 0, "w": 260, "h": 136, "title": "跨进程文件互斥锁", "subtitle": "state_store.py", "tag": "安全守卫", "kind": "shared", "summary": "基于操作系统文件锁确保同一 profile 同一时刻只有一个有状态命令驱动浏览器，避免并发抢光标与并发打字错乱。", "gates": "默认 60 秒超时返回 LOCK_TIMEOUT（退出码 14）；人工暂停等待前必定先释放锁。", "data_rw": "锁定 <profile>/action.lock。", "entry_via": "CrossProcessFileLock.acquire()", "source": "src/oone_browser/state_store.py#L58-L103"}, {"id": "sw_db", "x": 390, "y": 290, "col": 1, "row": 1, "w": 260, "h": 136, "title": "SQLite WAL 状态库", "subtitle": "state_store.py（单一事务写入）", "tag": "持久化底座", "kind": "store", "summary": "以 WAL 模式持久化连接元数据、光标坐标、节拍历史、控制门状态、最新快照与跨进程抑制租约，支持前向平滑迁移。", "gates": "短事务提交并显式关闭连接防句柄泄漏。", "data_rw": "读写 <profile>/state.db。", "entry_via": "ProfileStateStore", "source": "src/oone_browser/state_store.py#L143-L193"}, {"id": "sw_watch", "x": 720, "y": 90, "col": 2, "row": 0, "w": 260, "h": 136, "title": "零 LLM 通用变化监听", "subtitle": "watcher.py（CLI 专属流式能力）", "tag": "核心执行", "kind": "core", "summary": "无大模型消耗监听导航、标题、DOM 摘要与通用网络响应变化，带防抖合并与最小间隔限频，不持有 action.lock。", "gates": "仅 CLI 暴露（流式常驻进程与请求-响应式 MCP 模型不同）；每轮检查控制门。", "data_rw": "只读订阅 CDP 事件与 state.db 抑制租约，绝不写页面。", "entry_via": "oone-browser watch --modes nav,title,dom_digest", "source": "src/oone_browser/watcher.py#L142-L192"}, {"id": "sw_supp", "x": 720, "y": 290, "col": 2, "row": 1, "w": 260, "h": 136, "title": "跨进程防自触发抑制", "subtitle": "state_store.py + watcher.py", "tag": "安全守卫", "kind": "shared", "summary": "Agent 执行点击/输入/滚动或外部回调执行期间自动持有抑制租约并保留 2 秒静默尾窗，监听器自动跳过自身动作引起的页面变化并重建基线。", "gates": "带 TTL 自动过期防崩溃死锁；彻底避免 Agent 自己触发自己形成死循环。", "data_rw": "读写 state.db suppression_leases 与 suppressed_until_utc。", "entry_via": "acquire_suppression_lease / is_suppressed_now", "source": "src/oone_browser/state_store.py#L361-L401"}, {"id": "sw_redact", "x": 1050, "y": 90, "col": 3, "row": 0, "w": 260, "h": 136, "title": "全局敏感信息脱敏", "subtitle": "core/redaction.py", "tag": "安全守卫", "kind": "shared", "summary": "对所有返回的网址、标题、快照文本、速读正文与异常详情执行统一脱敏，遮蔽令牌、密钥、密码查询参数与高危凭证。", "gates": "所有出口强制经过脱敏层；输入明文与认证令牌永不落盘日志。", "data_rw": "纯内存转换，无副作用。", "entry_via": "redact_url / redact_text / redact_mapping", "source": "src/oone_browser/core/redaction.py#L124-L159"}, {"id": "sw_cb", "x": 1050, "y": 290, "col": 3, "row": 1, "w": 260, "h": 136, "title": "NDJSON 与外部回调触发", "subtitle": "watcher.py（按需唤醒上层 Agent）", "tag": "出口能力", "kind": "store", "summary": "检测到真实外部变化后输出结构化 NDJSON 事件，或拉起外部命令（带超时保护与回调期自抑制）按需唤醒单轮 AI 处理。", "gates": "回调执行有界超时（默认 120s），且默认开启回调期抑制防重入风暴。", "data_rw": "流式写 stdout 或执行外部子进程。", "entry_via": "run_external_callback", "source": "src/oone_browser/watcher.py#L95-L135"}], "edges": [{"from": "sw_paths", "to": "sw_lock", "label": "定位锁文件"}, {"from": "sw_paths", "to": "sw_db", "label": "定位状态库"}, {"from": "sw_truth", "to": "sw_db", "label": "元信息关联"}, {"from": "sw_lock", "to": "sw_watch", "label": "非阻塞协同"}, {"from": "sw_db", "to": "sw_supp", "label": "租约读写"}, {"from": "sw_watch", "to": "sw_supp", "label": "防自触发"}, {"from": "sw_watch", "to": "sw_redact", "label": "事件脱敏"}, {"from": "sw_supp", "to": "sw_cb", "label": "回调期抑制"}]}], "shared_table": [{"id": "S1", "type": "共享单一事实源", "name": "统一命令注册表（37 命令）", "path": "src/oone_browser/command_registry.py", "status": "已升级（v0.9.0）", "note": "37 个服务命令的 CLI 参数、MCP 工具目录/动态注册、守护白名单、幂等集合、弹窗支持集合与控制门集合唯一真源。"}, {"id": "S2", "type": "共享单一事实源", "name": "统一动作守卫与准确度探针", "path": "src/oone_browser/actions.py + action_probes.py", "status": "已升级（v0.8–v0.9）", "note": "点击/输入/按键/滚动共用目标夹紧、禁用/遮挡检测、无明文回读、四档节拍（auto/brisk/stealth/none）与抑制租约。"}, {"id": "S3", "type": "共享单一事实源", "name": "独立配方回放与语义录制", "path": "src/oone_browser/recipe_runner.py + recipe_recorder.py", "status": "已升级（v0.9.0）", "note": "1 功能 = 1 后端文件：零明文自动参数化录制、低/中/高三级风险确认与接管四重不变性裁决。"}, {"id": "S4", "type": "共享单一事实源", "name": "文件传输 / 登录态迁移 / 零注入诊断", "path": "src/oone_browser/{file_transfer,session_state_io,diagnostics}.py", "status": "已独立（v0.9.0）", "note": "三大新能力严格按独立后端文件解耦，严守 FORBIDDEN_CDP_METHODS 与 0600 零明文凭证回显红线。"}, {"id": "S5", "type": "共享单一事实源", "name": "跨平台进程验身与覆盖层探活", "path": "src/oone_browser/core/window_host.py + overlay/protocol.py", "status": "已加固（v0.7.1）", "note": "强杀前核验 PID 身份，UDP 探活补齐窗口内重试与结构化 probe_error（零令牌泄露）。"}, {"id": "D1", "type": "残余技术债", "name": "平台适配层与窗口宿主双向延迟导入", "path": "src/oone_browser/platform/ ↔ core/window_host.py", "status": "保留待排（Issue #7 #5）", "note": "三端适配器查活骨架相似且反向导入宿主端口探测，需在 Windows/macOS 真机回归窗口期统一收口。"}, {"id": "D2", "type": "残余技术债", "name": "四处分散运行态元数据", "path": "state.db / daemon.json / overlay.json / 内存暖会话", "status": "保留待排（已加固）", "note": "短路径 UDS、0600 权限与 probe_error 已兜底，长期可评估统一只读健康视图。"}, {"id": "D3", "type": "残余技术债", "name": "批处理内部操作分发独立于命令注册表", "path": "src/oone_browser/batch.py", "status": "有意保留（语义有别）", "note": "批内支持 match/wait_text/assert_text 等批专属语法，独立维护保持可读性。"}], "lock_matrix": [{"op": "click / type / key / scroll / batch / upload / recipe run", "lock": "持有 profile action.lock（默认 60s）", "gate": "执行前+节拍后+动作中均校验控制门", "suppression": "持有跨进程抑制租约 + 2s 静默尾窗", "priority": "人工一碰即停/双击 Esc 最高优先级，秒级抢占并释放锁"}, {"op": "navigate / snapshot / read / screenshot / downloads(wait) / state *", "lock": "持有 profile action.lock", "gate": "页面读写受控门保护，支持 --on-pause wait 释放锁静默等待", "suppression": "纯读操作不延长时间窗口", "priority": "遇 JS 弹窗默认毫秒级自动 dismiss，manual 立即中断报错"}, {"op": "status / tabs / logs / overlay status / recipe list|show|record-status", "lock": "无锁纯只读", "gate": "不触发控制门阻断（随时可诊断）", "suppression": "无", "priority": "守护回包不确定时唯一允许自动本地回退的幂等只读集合"}, {"op": "pause / resume / abort / await-resume", "lock": "无锁立即生效（绝不被长任务饿死）", "gate": "直接改写控制门状态并广播覆盖层", "suppression": "无", "priority": "最高控制优先级，确保人工随时能停手与唤醒"}, {"op": "watch（CLI 专属零 LLM 监听）", "lock": "永不持 action.lock", "gate": "每轮检查控制门与抑制租约", "suppression": "主动避让抑制租约与回调期抑制，自动重建基线", "priority": "最低被动观察优先级，绝不干扰主任务与人工操作"}], "scorecard": {"versions": [{"ver": "v0.7.0–v0.7.2", "focus": "清零社区 Issue #1–#6、三平台 CI 稳定化、落地命令注册表单一事实源与核心模块瘦身（73 项单测）"}, {"ver": "v0.8.0", "focus": "交互准确度三件套：快照视觉阅读顺序与表单防淹没、禁用/遮挡命中检测、无明文长度回读、真实滚动观测与导航错误页拦截（78 项单测，Issue #1–#6 由社区验证关闭）"}, {"ver": "v0.9.0", "focus": "合并 PR #13 公开五指标对比；补齐文件上传下载、0600 登录态迁移、零 Runtime.enable 只读日志、四档拟人节拍与高熵行为分布、零明文语义配方录制、三级风险确认策略与离线五指标评测套件（37 统一命令，84/84 全绿）"}], "dimensions": [{"name": "架构清晰度与单一事实源", "score": 92, "basis": "37 个统一命令全部收口至单一注册表，v0.9.0 五大新模块全部严格按「1 功能 = 1 后端文件」解耦；扣分项为 D1（#7 第 5 项平台与宿主边界）与 D2（4 处元数据）尚未完全收敛。"}, {"name": "防风控与安全门禁严密性", "score": 95, "basis": "零 Runtime/Console/Log/Debugger.enable、默认禁止主世界降级、非中心偏态落点（87%，100/100 唯一）与高熵过冲轨迹、随机高回环端口、0600 零明文状态导入导出、三级风险分级确认与零明文录制全部落地；扣分项为尚未在第三方强风控靶站跑长周期实机统计。"}, {"name": "跨平台与自动化验证深度", "score": 88, "basis": "84 项离线测试与五指标基准套件全绿并覆盖 Ubuntu/macOS 15/Windows 三平台 CI；如实扣分：macOS 物理机 Swift 覆盖层长时间视觉长跑、Windows 实机 #7 边界回归及 Linux 原生状态提示条仍未完成。"}, {"name": "文档、评测与生态易用性", "score": 91, "basis": "中英文首页、一条命令安装、公开五指标对比与可复现离线评测脚本、37+3 全量命令手册已齐备；如实扣分：30 秒实机演示 GIF 与 PyPI 正式发包（#9 剩余项）尚待人工完成。"}]}};
+let currentViewId = DATA.views[0].id;
+let selectedNodeId = null;
+let scale = 0.92;
+let panX = 24;
+let panY = 58;
+let draggingStage = false;
+let dragStart = { x: 0, y: 0 };
+let nodeOffsets = {};
+
+const tabsEl = document.getElementById('tabs');
+const viewportEl = document.getElementById('viewport');
+const stageWrap = document.getElementById('stageWrap');
+const drawerEl = document.getElementById('drawer');
+const descEl = document.getElementById('viewDesc');
+const searchEl = document.getElementById('search');
+document.getElementById('aiNote').textContent = DATA.ai_note;
+
+function applyTransform() {
+  viewportEl.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+}
+
+function resetView() {
+  scale = 0.92;
+  panX = 24;
+  panY = 58;
+  nodeOffsets = {};
+  renderCurrentView();
+  applyTransform();
+}
+
+function getPos(n) {
+  const off = nodeOffsets[n.id] || { dx: 0, dy: 0 };
+  return { x: n.x + off.dx, y: n.y + off.dy, w: n.w, h: n.h, col: n.col, row: n.row };
+}
+
+function edgePathD(n1, n2) {
+  const p1 = getPos(n1);
+  const p2 = getPos(n2);
+  if (p1.col === p2.col) {
+    const x1 = p1.x + p1.w / 2;
+    const x2 = p2.x + p2.w / 2;
+    const y1 = p2.row > p1.row ? p1.y + p1.h : p1.y;
+    const y2 = p2.row > p1.row ? p2.y : p2.y + p2.h;
+    return { d: `M ${x1} ${y1} L ${x2} ${y2}`, mx: (x1 + x2) / 2, my: (y1 + y2) / 2 };
+  }
+  const goRight = p2.col > p1.col;
+  const x1 = goRight ? p1.x + p1.w : p1.x;
+  const y1 = p1.y + p1.h / 2;
+  const x2 = goRight ? p2.x : p2.x + p2.w;
+  const y2 = p2.y + p2.h / 2;
+  if (p1.row === p2.row) {
+    return { d: `M ${x1} ${y1} L ${x2} ${y2}`, mx: (x1 + x2) / 2, my: y1 - 8 };
+  }
+  const cx = (x1 + x2) / 2;
+  return { d: `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`, mx: cx, my: (y1 + y2) / 2 - 6 };
+}
+
+function renderTabs() {
+  tabsEl.innerHTML = '';
+  for (const v of DATA.views) {
+    const btn = document.createElement('button');
+    btn.className = 'tab' + (v.id === currentViewId ? ' active' : '');
+    btn.textContent = v.name;
+    btn.onclick = () => { currentViewId = v.id; selectedNodeId = null; renderTabs(); renderCurrentView(); };
+    tabsEl.appendChild(btn);
+  }
+}
+
+function renderDrawer(n) {
+  if (!n) return;
+  drawerEl.innerHTML = `
+    <h3>${n.title}</h3>
+    <div style="font-size:12px;color:var(--accent);margin-bottom:10px">${n.subtitle} · ${n.tag}</div>
+    <div class="kv"><div class="kv-label">人话业务说明</div><div class="kv-val">${n.summary}</div></div>
+    <div class="kv"><div class="kv-label">触发条件 / 安全门禁 / 互斥锁</div><div class="kv-val">${n.gates}</div></div>
+    <div class="kv"><div class="kv-label">数据与状态读写范围</div><div class="kv-val">${n.data_rw}</div></div>
+    <div class="kv"><div class="kv-label">对应底座入口</div><div class="kv-val code-ref">${n.entry_via}</div></div>
+    <div class="kv"><div class="kv-label">精确源码路径与行号（v0.9.0 真源）</div><div class="kv-val code-ref">${n.source}</div></div>
+  `;
+}
+
+function renderCurrentView() {
+  const view = DATA.views.find(v => v.id === currentViewId);
+  descEl.textContent = view.description;
+  const kw = searchEl.value.trim().toLowerCase();
+  viewportEl.innerHTML = '';
+
+  const colXs = [60, 390, 720, 1050];
+  view.lanes.forEach((lane, idx) => {
+    const hdr = document.createElement('div');
+    hdr.className = 'lane-hdr';
+    hdr.style.left = colXs[idx] + 'px';
+    hdr.textContent = lane;
+    viewportEl.appendChild(hdr);
+  });
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'edges');
+  svg.setAttribute('width', '1450');
+  svg.setAttribute('height', '760');
+  const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+  defs.innerHTML = `<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#476699"/></marker>`;
+  svg.appendChild(defs);
+
+  const byId = Object.fromEntries(view.nodes.map(n => [n.id, n]));
+  for (const e of view.edges) {
+    const g = edgePathD(byId[e.from], byId[e.to]);
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', g.d);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', '#476699');
+    path.setAttribute('stroke-width', '1.8');
+    path.setAttribute('marker-end', 'url(#arrow)');
+    svg.appendChild(path);
+    if (e.label) {
+      const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      txt.setAttribute('x', g.mx);
+      txt.setAttribute('y', g.my);
+      txt.setAttribute('text-anchor', 'middle');
+      txt.setAttribute('fill', '#93a4c4');
+      txt.setAttribute('font-size', '10.5');
+      txt.textContent = e.label;
+      svg.appendChild(txt);
+    }
+  }
+  viewportEl.appendChild(svg);
+
+  for (const n of view.nodes) {
+    const pos = getPos(n);
+    const card = document.createElement('div');
+    const matched = !kw || [n.title, n.subtitle, n.summary, n.source, n.entry_via, n.tag].join(' ').toLowerCase().includes(kw);
+    card.className = `node kind-${n.kind}${n.id === selectedNodeId ? ' selected' : ''}${matched ? '' : ' dim'}`;
+    card.style.left = pos.x + 'px';
+    card.style.top = pos.y + 'px';
+    card.innerHTML = `
+      <div>
+        <div class="node-top"><span class="node-title">${n.title}</span><span class="node-tag">${n.tag}</span></div>
+        <div class="node-sub">${n.subtitle}</div>
+      </div>
+      <div class="node-sum">${n.summary}</div>
+    `;
+    let draggingCard = false;
+    let moved = false;
+    let sx = 0, sy = 0, origDx = 0, origDy = 0;
+    card.onmousedown = (ev) => {
+      ev.stopPropagation();
+      draggingCard = true;
+      moved = false;
+      sx = ev.clientX; sy = ev.clientY;
+      const cur = nodeOffsets[n.id] || { dx: 0, dy: 0 };
+      origDx = cur.dx; origDy = cur.dy;
+      const onMove = (me) => {
+        if (!draggingCard) return;
+        const ddx = (me.clientX - sx) / scale;
+        const ddy = (me.clientY - sy) / scale;
+        if (Math.hypot(ddx, ddy) > 3) moved = true;
+        nodeOffsets[n.id] = { dx: origDx + ddx, dy: origDy + ddy };
+        renderCurrentView();
+      };
+      const onUp = () => {
+        draggingCard = false;
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (!moved) {
+          selectedNodeId = n.id;
+          renderCurrentView();
+          renderDrawer(n);
+        }
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
+    viewportEl.appendChild(card);
+  }
+}
+
+stageWrap.onmousedown = (ev) => {
+  draggingStage = true;
+  stageWrap.classList.add('dragging');
+  dragStart = { x: ev.clientX - panX, y: ev.clientY - panY };
+};
+window.addEventListener('mousemove', (ev) => {
+  if (!draggingStage) return;
+  panX = ev.clientX - dragStart.x;
+  panY = ev.clientY - dragStart.y;
+  applyTransform();
+});
+window.addEventListener('mouseup', () => {
+  draggingStage = false;
+  stageWrap.classList.remove('dragging');
+});
+stageWrap.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  const delta = ev.deltaY < 0 ? 1.08 : 0.92;
+  scale = Math.max(0.45, Math.min(1.8, scale * delta));
+  applyTransform();
+}, { passive: false });
+searchEl.addEventListener('input', renderCurrentView);
+
+function openModal(kind) {
+  const titleEl = document.getElementById('modalTitle');
+  const bodyEl = document.getElementById('modalBody');
+  if (kind === 'shared') {
+    titleEl.textContent = '共享能力与残余分叉总表（v0.9.0 真源）';
+    bodyEl.innerHTML = `<table><thead><tr><th>编号</th><th>类别</th><th>能力/分叉项</th><th>源码位置</th><th>状态</th><th>说明</th></tr></thead><tbody>` +
+      DATA.shared_table.map(r => `<tr><td><b>${r.id}</b></td><td>${r.type}</td><td>${r.name}</td><td class="code-ref">${r.path}</td><td>${r.status}</td><td>${r.note}</td></tr>`).join('') +
+      `</tbody></table>`;
+  } else if (kind === 'locks') {
+    titleEl.textContent = '并发优先级与锁真相矩阵';
+    bodyEl.innerHTML = `<table><thead><tr><th>操作类别</th><th>文件互斥锁</th><th>人工接管门禁</th><th>自触发抑制</th><th>并发优先级与抢占规则</th></tr></thead><tbody>` +
+      DATA.lock_matrix.map(r => `<tr><td><b>${r.op}</b></td><td>${r.lock}</td><td>${r.gate}</td><td>${r.suppression}</td><td>${r.priority}</td></tr>`).join('') +
+      `</tbody></table>`;
+  } else {
+    titleEl.textContent = '版本闭环对照与四维冷血打分（零虚报）';
+    const vers = DATA.scorecard.versions.map(v => `<li><b>${v.ver}</b>：${v.focus}</li>`).join('');
+    const dims = DATA.scorecard.dimensions.map(d => `
+      <div class="kv">
+        <div style="display:flex;justify-content:space-between;font-weight:700;font-size:13px"><span>${d.name}</span><span style="color:var(--accent)">${d.score} / 100</span></div>
+        <div class="score-bar"><div class="score-fill" style="width:${d.score}%"></div></div>
+        <div class="kv-val" style="margin-top:6px;color:var(--muted)">${d.basis}</div>
+      </div>`).join('');
+    bodyEl.innerHTML = `<div class="kv"><div class="kv-label">近期版本演进闭环</div><ul style="margin:6px 0 0 18px;padding:0;line-height:1.6;font-size:12.5px">${vers}</ul></div>${dims}`;
+  }
+  document.getElementById('modalBg').classList.add('open');
+}
+function closeModal() { document.getElementById('modalBg').classList.remove('open'); }
+
+renderTabs();
+renderCurrentView();
+applyTransform();
+renderDrawer(DATA.views[0].nodes[3]);
+</script>
+</body>
+</html>
