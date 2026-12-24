@@ -12,13 +12,13 @@
   - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
   - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
 - **省 Token、提速、高准度三合一**：
-  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 输出超紧凑 `@eN` 控件列表与精准包围盒，配合 `click --ref @eN` / `type --ref @eN` 解决密集控件点偏并大幅节省视觉 Token；
-  - `batch`：单进程单连接连续执行多步表单操作，支持同批内动态引用 `@eN`，减少多轮对话往返；
-  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），显著降低 CLI 冷启开销并消除 Windows 控制台闪现；
+  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与零重排并行扫描输出超紧凑 `@eN` 控件列表与精准包围盒，附带页面世代栅栏（标签/网址摘要/视口/滚动）防过时坐标误点，配合 `click --ref @eN` / `type --ref @eN` 解决密集控件点偏并大幅节省视觉 Token；
+  - `batch`：单进程单连接连续执行多步表单操作，支持同批内动态引用 `@eN`，中途遇人工接管或页面变更立即撤单清空剩余队列；
+  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），支持浏览器热连接复用与断连自愈，并采用 Windows 零子进程原生端口探测，显著降低步间延迟并消除控制台闪现；
   - `recipe`：高频固定流程 0 Token 语义配方回放（严格显式调用 + 前置网址/锚点门禁防误用于非固定任务 + 改版自动停手附带最新快照交回 AI 自愈 + 人工接管交回默认转交 AI 复核绝不盲跑旧计划）。
-- **原生零 DOM 注入覆盖层、一碰即停与零 Token 无缝等待**：
-  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件；
-  - 物理鼠标点击浏览器页面（一碰即停）或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。
+- **原生零 DOM 注入覆盖层、防自看隐身、一碰即停、前台双击 `Esc` 急停与零 Token 无缝等待**：
+  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认系统级排除出屏幕采集流防止视觉模型自看误认，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件；
+  - 物理鼠标点击浏览器页面（一碰即停）、前台受控窗口内 0.8 秒双击 `Esc` 急停或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。
 - **程序目录 100% 只读**：所有运行态状态库（SQLite WAL）、截图与独立浏览器配置目录统一落盘至系统用户数据区（Windows 为 `%LOCALAPPDATA%\oone-browser\`，macOS 为 `~/Library/Application Support/oone-browser/`，Linux 为 `~/.local/share/oone-browser/`，均可通过 `--data-dir` 或 `OONE_BROWSER_DATA_DIR` 覆盖）。
 
 ## 快速开始
@@ -121,4 +121,4 @@ uv run pytest -q -s
 
 Copyright (c) 2026 MCxxxDT & OONE Contributors. All Rights Reserved.
 
-本项目为**非开源私有项目**，仅限作者本人及受邀协作成员个人非商业自用与内部研发协作，**严禁未经书面许可的商业使用、公开再分发或转售**。完整条款见 [LICENSE](LICENSE)。
+本项目采用**公开源码、仅限个人学习与非商业自用许可（Personal Non-Commercial Use Only）**，**严禁任何形式的商业使用、收费服务/SaaS 封装、企业生产部署或转售**。完整条款见 [LICENSE](LICENSE)。

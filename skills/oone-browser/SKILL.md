@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   owner: OONE
 ---
 
@@ -37,8 +37,8 @@ metadata:
    - 保持默认 `--pace auto`，尊重 `meta.next_recommended_cooldown_seconds` 建议（工具在连续 10 步未休息时亦会自动插入温和换气停顿）；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
    - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
 5. **零 DOM 注入原生覆盖层、一碰即停与零 Token 等待（绝不轻易断对话）**：
-   - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制）。
-   - 用户直接点击浏览器页面（一碰即停）或点底部 `接管` 按钮时，工具 100ms 内平滑停手并进入零 Token 静默挂起等待；点底部 `交回 Agent` 按钮即可唤醒原对话继续执行。
+   - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；默认系统级排除出屏幕采集防止视觉模型自看误认；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制）。
+   - 用户直接点击浏览器页面（一碰即停）、在受控浏览器前台 0.8 秒内双击 `Esc` 急停或点底部 `接管` 按钮时，工具平滑停手并进入零 Token 静默挂起等待；点底部 `交回 Agent` 按钮即可唤醒原对话继续执行。
    - 遇到**登录、扫码、二次认证、人机校验、支付/资金确认或高风险提交**时，立即停手，调用 `oone-browser show` 置前、执行 `oone-browser pause --reason "manual_step"`，告知用户需完成的操作并执行 `oone-browser await-resume` 静默等待（零 Token 消耗、不断对话）。
    - **一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**
 6. **高频固定流程配方（`recipe`）严格白名单纪律（严禁误用于不固定任务！）**：

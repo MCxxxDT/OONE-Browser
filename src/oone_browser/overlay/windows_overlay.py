@@ -34,7 +34,9 @@ from ..paths import BrowserPaths
 from ..platform.windows import enum_win32_primary_browser_hwnds
 from ..state_store import ProfileStateStore
 from .protocol import (
+    DoubleEscapeDetector,
     css_to_physical_viewport_offset,
+    is_overlay_capture_excluded,
     ping_overlay_udp,
     remove_overlay_info,
     write_overlay_info,
@@ -46,6 +48,8 @@ _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_NOACTIVATE = 0x08000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_VK_ESCAPE = 0x1B
 
 _SW_HIDE = 0
 _SW_SHOWNOACTIVATE = 4
@@ -276,6 +280,13 @@ class _Win32GdiPlusApi:
         u.ReleaseCapture.restype = wintypes.BOOL
         u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         u.GetCursorPos.restype = wintypes.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        if hasattr(u, "SetWindowDisplayAffinity"):
+            u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u.SetWindowDisplayAffinity.restype = wintypes.BOOL
         if hasattr(u, "GetDpiForWindow"):
             u.GetDpiForWindow.argtypes = [wintypes.HWND]
             u.GetDpiForWindow.restype = wintypes.UINT
@@ -476,6 +487,7 @@ class WindowsOverlayApp:
         target_pids: list[int],
         token: str,
         auto_takeover_on_click: bool = True,
+        exclude_from_capture: bool = True,
     ) -> None:
         self._paths = paths
         self._profile = profile
@@ -483,6 +495,9 @@ class WindowsOverlayApp:
         self._target_pids: set[int] = {int(p) for p in target_pids if int(p) > 0}
         self._token = token
         self._auto_takeover_on_click = bool(auto_takeover_on_click)
+        self._exclude_from_capture = bool(exclude_from_capture)
+        self._capture_excluded_applied: bool = False
+        self._esc_detector = DoubleEscapeDetector(window_seconds=0.8)
         self._store = ProfileStateStore(paths.state_db_path(profile), profile=profile)
 
         self._api = _Win32GdiPlusApi()
@@ -1141,7 +1156,23 @@ class WindowsOverlayApp:
 
             fl, ft, fw, fh = frame_rect
             self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, geom_changed=geom_changed, udp_dirty=udp_dirty)
+            # Lightweight foreground-only double-Esc emergency stop (no global keyboard hook).
+            if self._control_status == "running":
+                fg_hwnd = int(self._api.user32.GetForegroundWindow() or 0)
+                if fg_hwnd == chrome_hwnd and (time.monotonic() - self._last_resume_mono) >= 0.4:
+                    esc_down = bool(self._api.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
+                    if self._esc_detector.feed(esc_down, time.monotonic()):
+                        self._control_status = "paused"
+                        self._action_label = "已由您接管（双击 Esc 暂停）"
+                        self._store.set_control_status("paused", reason="user_double_esc")
+                        self._redraw_glow()
+                        self._redraw_pill()
+                else:
+                    self._esc_detector.reset()
+            else:
+                self._esc_detector.reset()
         else:
+            self._esc_detector.reset()
             if self._target_visible:
                 self._target_visible = False
                 self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
@@ -1214,6 +1245,19 @@ class WindowsOverlayApp:
         if not self._glow_hwnd or not self._pill_hwnd:
             return 2
 
+        # Exclude native overlay windows from OS screen-capture streams by default (prevents VLM self-capture).
+        if self._exclude_from_capture and hasattr(self._api.user32, "SetWindowDisplayAffinity"):
+            ok_glow = False
+            ok_pill = False
+            with suppress(Exception):
+                ok_glow = bool(
+                    self._api.user32.SetWindowDisplayAffinity(self._glow_hwnd, _WDA_EXCLUDEFROMCAPTURE)
+                )
+                ok_pill = bool(
+                    self._api.user32.SetWindowDisplayAffinity(self._pill_hwnd, _WDA_EXCLUDEFROMCAPTURE)
+                )
+            self._capture_excluded_applied = ok_glow and ok_pill
+
         # Bind loopback UDP socket for instant telemetry
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp_sock.bind(("127.0.0.1", 0))
@@ -1240,6 +1284,8 @@ class WindowsOverlayApp:
                 "cdp_port": self._cdp_port,
                 "token": self._token,
                 "click_to_takeover": bool(self._mouse_hook),
+                "capture_excluded": bool(self._capture_excluded_applied),
+                "double_esc_takeover": True,
             },
         )
 
@@ -1289,6 +1335,8 @@ class WindowsWin32OverlayBackend:
             "supported": os.name == "nt",
             "zero_dom_injection": True,
             "click_to_takeover": os.name == "nt",
+            "double_esc_takeover": os.name == "nt",
+            "capture_excluded_default": True,
             "zero_permission_pill_buttons": True,
         }
 
@@ -1323,6 +1371,8 @@ class WindowsWin32OverlayBackend:
         ]
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")
+        if not is_overlay_capture_excluded():
+            cmd.append("--allow-capture")
 
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -1359,6 +1409,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-pids", default="")
     parser.add_argument("--token", required=True)
     parser.add_argument("--no-click-takeover", action="store_true")
+    parser.add_argument("--allow-capture", action="store_true")
     args = parser.parse_args(argv)
 
     pids = [int(p.strip()) for p in str(args.target_pids).split(",") if p.strip().isdigit()]
@@ -1370,6 +1421,7 @@ def _main(argv: list[str] | None = None) -> int:
         target_pids=pids,
         token=args.token,
         auto_takeover_on_click=not bool(args.no_click_takeover),
+        exclude_from_capture=not bool(args.allow_capture),
     )
     return app.run()
 

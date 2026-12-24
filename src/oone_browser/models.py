@@ -155,8 +155,11 @@ class SnapshotPayload(BaseModel):
     snapshot_id: str
     target_id: str
     url: str = ""
+    url_fingerprint: str = ""
     title: str = ""
     viewport: ViewportMetrics = Field(default_factory=ViewportMetrics)
+    scroll_x: float = 0.0
+    scroll_y: float = 0.0
     element_count: int = 0
     offscreen_count: int = 0
     truncated: bool = False

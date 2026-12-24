@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 import json
 from pathlib import Path
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_text, redact_url
-from .core.transport import CdpWebSocket, RawCdpSession, discover_cdp_version
+from .core.transport import (
+    CdpWebSocket,
+    RawCdpSession,
+    discover_cdp_version,
+    is_stale_target_session_error,
+)
 from .core.window_host import (
     ChromeWindowHost,
     find_free_loopback_port,
@@ -47,11 +55,67 @@ _PAGE_META_JS = """
   url: location.href || '',
   title: document.title || '',
   dpr: window.devicePixelRatio || 1,
-  ready_state: document.readyState || ''
+  ready_state: document.readyState || '',
+  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
+  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
+  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
+}))()
+"""
+
+_PAGE_FENCE_JS = """
+(() => JSON.stringify({
+  url: location.href || '',
+  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
+  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
+  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
 }))()
 """
 
 _DPR_JS = "(() => JSON.stringify({dpr: Number(window.devicePixelRatio || 1)}))()"
+
+
+def build_url_fingerprint(url: str) -> str:
+    """Return a sanitized origin + path + fragment fingerprint for stale-snapshot detection."""
+    clean = redact_url(str(url or "").strip())
+    if not clean:
+        return ""
+    try:
+        sp = urlsplit(clean)
+        path = (sp.path or "/").rstrip("/") or "/"
+        frag = f"#{sp.fragment}" if sp.fragment else ""
+        if sp.scheme and sp.netloc:
+            return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{frag}"
+    except Exception:
+        pass
+    return clean.rstrip("/").lower()
+
+
+async def read_page_fence(
+    session: RawCdpSession,
+    *,
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Read a lightweight live page-state fence (URL fingerprint, viewport, scroll) without Runtime.enable."""
+    if not session.is_connected or not session.sid:
+        return {}
+    with suppress(Exception):
+        raw = await session.evaluate_isolated(_PAGE_FENCE_JS, await_promise=False, timeout=timeout)
+        if isinstance(raw, str) and raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                raw_url = str(parsed.get("url") or "")
+                return {
+                    "target_id": str(session.tab_id or ""),
+                    "url": redact_url(raw_url),
+                    "url_fingerprint": build_url_fingerprint(raw_url),
+                    "scroll_x": float(parsed.get("scroll_x") or 0.0),
+                    "scroll_y": float(parsed.get("scroll_y") or 0.0),
+                    "viewport_w": float(parsed.get("viewport_w") or 0.0),
+                    "viewport_h": float(parsed.get("viewport_h") or 0.0),
+                }
+    return {}
 
 
 def _normalize_url_for_compare(url: str) -> str:
@@ -177,18 +241,27 @@ async def read_sanitized_page_info(
     *,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Read sanitized URL, title, and viewport without enabling Runtime."""
-    parsed = await _read_raw_page_meta(session, timeout=timeout)
+    """Read sanitized URL, title, viewport, and scroll position without enabling Runtime."""
+    parsed, viewport = await asyncio.gather(
+        _read_raw_page_meta(session, timeout=timeout),
+        read_viewport_metrics(session, timeout=timeout, include_dpr=False),
+    )
     url = str(parsed.get("url") or "")
     title = str(parsed.get("title") or "")
     dpr = float(parsed.get("dpr") or 1.0)
-    viewport = await read_viewport_metrics(session, timeout=timeout, include_dpr=False)
     if dpr > 0:
         viewport.device_scale_factor = dpr
+    if viewport.width <= 0 and float(parsed.get("viewport_w") or 0) > 0:
+        viewport.width = float(parsed["viewport_w"])
+    if viewport.height <= 0 and float(parsed.get("viewport_h") or 0) > 0:
+        viewport.height = float(parsed["viewport_h"])
     return {
         "url": redact_url(url),
+        "url_fingerprint": build_url_fingerprint(url),
         "title": redact_text(title),
         "viewport": viewport.model_dump(),
+        "scroll_x": float(parsed.get("scroll_x") or 0.0),
+        "scroll_y": float(parsed.get("scroll_y") or 0.0),
     }
 
 
@@ -213,6 +286,14 @@ def _normalize_cdp_http(cdp_http: str | None, port: int | None) -> tuple[str | N
     return None, None
 
 
+@dataclass(slots=True)
+class _WarmSessionEntry:
+    cdp_http: str
+    cdp_port: int
+    session: RawCdpSession
+    last_used_mono: float
+
+
 class SessionManager:
     """Manages Scheme A browser resolution (reuse -> attach user port -> launch managed)."""
 
@@ -229,15 +310,23 @@ class SessionManager:
         profile_processes_fn: Callable[[Path], list[ProfileProcessInfo]] | None = None,
         probe_ports: Sequence[int] = DEFAULT_USER_PROBE_PORTS,
         command_timeout: float = 20.0,
+        keep_warm_sessions: bool = False,
     ) -> None:
         self._paths = paths
         self._clock: Clock = clock or DEFAULT_CLOCK
         self._ws_factory = ws_factory
-        self._http_client = http_client
+        self._owns_http_client = http_client is None and bool(keep_warm_sessions)
+        self._http_client = (
+            http_client
+            if http_client is not None
+            else (httpx.AsyncClient(trust_env=False, timeout=4.0) if keep_warm_sessions else None)
+        )
         self._window_host_factory = window_host_factory
         self._listening_pids_fn = listening_pids_fn
         self._free_port_fn = free_port_fn
         self._profile_processes_fn = profile_processes_fn
+        self._keep_warm_sessions = bool(keep_warm_sessions)
+        self._warm_sessions: dict[str, _WarmSessionEntry] = {}
         self._probe_ports: tuple[int, ...] = tuple(int(p) for p in probe_ports if int(p) > 0)
         self._command_timeout = float(command_timeout)
 
@@ -707,6 +796,141 @@ class SessionManager:
             raise
         return store, state, host, session, ownership
 
+    async def invalidate_warm_session(self, profile: str) -> None:
+        """Close and evict any cached warm CDP session for `profile`."""
+        entry = self._warm_sessions.pop(profile, None)
+        if entry is not None:
+            with suppress(Exception):
+                await entry.session.close()
+
+    async def close_warm_sessions(self) -> None:
+        """Close all cached warm CDP sessions and owned HTTP client cleanly."""
+        for profile in list(self._warm_sessions.keys()):
+            await self.invalidate_warm_session(profile)
+        if self._owns_http_client and self._http_client is not None:
+            with suppress(Exception):
+                await self._http_client.aclose()
+            self._http_client = None
+
+    def _is_warm_session_healthy(self, session: RawCdpSession) -> bool:
+        if not session.is_connected or not session.sid:
+            return False
+        reader = getattr(session, "_reader_task", None)
+        if reader is not None and reader.done():
+            return False
+        return True
+
+    @asynccontextmanager
+    async def attached_session(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
+        """Acquire a warm reusable CDP session (when enabled) with automatic self-healing on disconnect."""
+        if not self._keep_warm_sessions:
+            opened = await self.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            session = opened[3]
+            try:
+                yield opened
+            finally:
+                await session.close()
+            return
+
+        store = self.make_store(profile)
+        state = store.load_state()
+        explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
+        desired_http = explicit_http or state.cdp_http
+        desired_port = explicit_port or state.cdp_port
+
+        entry = self._warm_sessions.get(profile)
+        warm_session: RawCdpSession | None = None
+        if (
+            entry is not None
+            and desired_http
+            and entry.cdp_http == desired_http
+            and entry.cdp_port == desired_port
+            and self._is_warm_session_healthy(entry.session)
+        ):
+            warm_session = entry.session
+            preferred = state.active_target_id if state.cdp_port == desired_port else None
+            if preferred and warm_session.tab_id != preferred:
+                try:
+                    await warm_session.attach_target_id(preferred)
+                except Exception:
+                    await self.invalidate_warm_session(profile)
+                    warm_session = None
+
+        if warm_session is not None:
+            ownership: OwnershipMode = (
+                state.ownership
+                if state.cdp_port == desired_port and state.ownership != "none"
+                else "external"
+            )
+            host = self.make_window_host(
+                profile=profile,
+                cdp_http=desired_http,
+                owned_pids=state.owned_pids if ownership == "managed" else (),
+                launched_by_host=(ownership == "managed"),
+            )
+            if warm_session.cursor_pos is None and state.cursor_x is not None and state.cursor_y is not None:
+                warm_session.cursor_pos = (float(state.cursor_x), float(state.cursor_y))
+            try:
+                yield (store, state, host, warm_session, ownership)
+            except Exception as exc:
+                if (
+                    isinstance(exc, BrowserConnectionError)
+                    or is_stale_target_session_error(exc)
+                    or not self._is_warm_session_healthy(warm_session)
+                ):
+                    await self.invalidate_warm_session(profile)
+                raise
+            else:
+                if self._is_warm_session_healthy(warm_session):
+                    entry_cur = self._warm_sessions.get(profile)
+                    if entry_cur is not None and entry_cur.session is warm_session:
+                        entry_cur.last_used_mono = time.monotonic()
+                else:
+                    await self.invalidate_warm_session(profile)
+            return
+
+        if entry is not None:
+            await self.invalidate_warm_session(profile)
+
+        store, state, host, fresh_session, ownership = await self.open_attached_session(
+            profile=profile,
+            cdp_http=cdp_http,
+            port=port,
+        )
+        self._warm_sessions[profile] = _WarmSessionEntry(
+            cdp_http=fresh_session.cdp_http,
+            cdp_port=host.cdp_port,
+            session=fresh_session,
+            last_used_mono=time.monotonic(),
+        )
+        try:
+            yield (store, state, host, fresh_session, ownership)
+        except Exception as exc:
+            if (
+                isinstance(exc, BrowserConnectionError)
+                or is_stale_target_session_error(exc)
+                or not self._is_warm_session_healthy(fresh_session)
+            ):
+                await self.invalidate_warm_session(profile)
+            raise
+        else:
+            if self._is_warm_session_healthy(fresh_session):
+                entry_cur = self._warm_sessions.get(profile)
+                if entry_cur is not None and entry_cur.session is fresh_session:
+                    entry_cur.last_used_mono = time.monotonic()
+            else:
+                await self.invalidate_warm_session(profile)
+
     async def status(
         self,
         *,
@@ -847,6 +1071,7 @@ class SessionManager:
         target_port = explicit_port or state.cdp_port
 
         if not target_http or target_port <= 0:
+            await self.invalidate_warm_session(profile)
             store.clear_session()
             return (
                 {"closed": False, "detached": True, "reason": "not_running", "terminated_pids": []},
@@ -882,6 +1107,7 @@ class SessionManager:
                 with suppress(Exception):
                     await session.close()
 
+        await self.invalidate_warm_session(profile)
         store.clear_session()
         return (
             {

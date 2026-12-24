@@ -199,14 +199,37 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = r"""
   const INCLUDE_OFFSCREEN = __INCLUDE_OFFSCREEN__;
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-  const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-  const isVisible = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const st = window.getComputedStyle(el);
-    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
-    const op = parseFloat(st.opacity || '1');
-    if (!Number.isNaN(op) && op < 0.05) return false;
-    return true;
+  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+  const fastText = (el) => {
+    // Avoid el.innerText inside large loops because it forces full synchronous layout reflow.
+    if (!el) return '';
+    if (el.childElementCount === 0) {
+      return String(el.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    const parts = [];
+    const stack = [el];
+    let budget = 64;
+    while (stack.length > 0 && budget > 0) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const s = String(node.nodeValue || '').trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node !== el) {
+        if (SKIP_TEXT_TAGS.has(node.tagName) || node.hidden || node.getAttribute('aria-hidden') === 'true') {
+          continue;
+        }
+      }
+      budget--;
+      const kids = node.childNodes;
+      for (let k = kids.length - 1; k >= 0; k--) {
+        stack.push(kids[k]);
+      }
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
   };
   const inVp = (rc) => rc.right > 0 && rc.bottom > 0 && rc.left < vw && rc.top < vh;
   const isTopmost = (el, rc) => {
@@ -234,9 +257,13 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = r"""
     if (rc.width < 16 || rc.height < 14) continue;
     if (rc.width > vw * 0.96 && rc.height > vh * 0.72) continue;
     if (!INCLUDE_OFFSCREEN && !inVp(rc)) continue;
-    if (!isVisible(el)) continue;
 
+    // Single computed-style read per candidate element (never double-read).
     const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+    const op = parseFloat(st.opacity || '1');
+    if (!Number.isNaN(op) && op < 0.05) continue;
+
     const cursor = st.cursor || '';
     const roleAttr = (el.getAttribute('role') || '').toLowerCase();
     const isCE = el.getAttribute('contenteditable') === 'true' || el.isContentEditable;
@@ -248,18 +275,19 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = r"""
       (tabIdx !== null && tabIdx !== '-1') ||
       el.hasAttribute('onclick');
 
-    const txt = cleanText(el.innerText);
-    if (!txt) continue;
-
-    // 1. Capture visible list/card containers (for enriching AX links with salary/meta OR capturing Vue chat rows)
-    if (
+    const isCardCandidate =
       (el.tagName === 'LI' || el.tagName === 'ARTICLE' || (cursor === 'pointer' && el.tagName === 'DIV')) &&
       rc.width >= 110 &&
       rc.height >= 36 &&
-      rc.height <= 280 &&
-      txt.length >= 4 &&
-      txt.length <= 220
-    ) {
+      rc.height <= 280;
+
+    if (!hasInteractiveHint && !isCardCandidate) continue;
+
+    const txt = fastText(el);
+    if (!txt) continue;
+
+    // 1. Capture visible list/card containers (enriches AX links with card summary or captures SPA list items)
+    if (isCardCandidate && txt.length >= 4 && txt.length <= 220 && cards.length < 90) {
       if (isTopmost(el, rc)) {
         cards.push({
           x: Math.round(rc.left * 10) / 10,
@@ -270,7 +298,7 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = r"""
           clickable: hasInteractiveHint,
         });
       }
-      if (cards.length >= 90) continue;
+      if (cards.length >= 90 && !hasInteractiveHint) continue;
     }
 
     if (!hasInteractiveHint) continue;
@@ -351,21 +379,29 @@ async def capture_ax_snapshot(
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
 
     clk = clock or DEFAULT_CLOCK
-    page_info = await read_sanitized_page_info(session, timeout=min(4.0, timeout))
+    # Run independent read-only probes concurrently over the single CDP WebSocket.
+    page_info, frame_ids, (dom_clickables, dom_cards) = await asyncio.gather(
+        read_sanitized_page_info(session, timeout=min(4.0, timeout)),
+        session.get_all_frame_ids(timeout=min(3.0, timeout)),
+        _collect_dom_clickable_supplement(
+            session,
+            include_offscreen=include_offscreen,
+            timeout=min(2.5, timeout),
+        ),
+    )
     vp = page_info.get("viewport") or {}
     vp_w = float(vp.get("width") or 0.0)
     vp_h = float(vp.get("height") or 0.0)
 
-    # Collect AX nodes across main frame and any same-target child frames cleanly.
+    # Collect AX nodes across main frame and any same-target child frames concurrently.
     raw_entries: list[tuple[str, dict[str, Any]]] = []
-    frame_ids = await session.get_all_frame_ids(timeout=min(3.0, timeout))
     if not frame_ids:
         res = await session.send("Accessibility.getFullAXTree", {}, session_id=session.sid, timeout=timeout)
         for node in res.get("nodes") or ():
             if isinstance(node, dict):
                 raw_entries.append(("", node))
     else:
-        for idx, fid in enumerate(frame_ids):
+        async def _fetch_frame_ax(idx: int, fid: str) -> tuple[str, list[dict[str, Any]]]:
             params: dict[str, Any] = {} if idx == 0 else {"frameId": fid}
             try:
                 res = await session.send(
@@ -374,13 +410,18 @@ async def capture_ax_snapshot(
                     session_id=session.sid,
                     timeout=min(4.0, timeout),
                 )
+                return fid, [n for n in (res.get("nodes") or ()) if isinstance(n, dict)]
             except Exception:
                 if idx == 0:
                     raise
-                continue
-            for node in res.get("nodes") or ():
-                if isinstance(node, dict):
-                    raw_entries.append((fid, node))
+                return fid, []
+
+        frame_results = await asyncio.gather(
+            *[_fetch_frame_ax(idx, fid) for idx, fid in enumerate(frame_ids)]
+        )
+        for fid, nodes in frame_results:
+            for node in nodes:
+                raw_entries.append((fid, node))
 
     candidates: list[dict[str, Any]] = []
     seen_backend_ids: set[int] = set()
@@ -441,7 +482,7 @@ async def capture_ax_snapshot(
 
     # Cap backend DOM lookups before resolving geometry so giant DOMs remain fast.
     lookup_cap = min(len(candidates), max_elements * 2 + 40)
-    sem = asyncio.Semaphore(16)
+    sem = asyncio.Semaphore(32)
     bounds_list = await asyncio.gather(
         *[
             _resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout))
@@ -478,15 +519,7 @@ async def capture_ax_snapshot(
             )
         )
 
-    # Read-only isolated-world supplement: catch Vue/React `cursor:pointer` controls & card metadata
-    # (e.g. chat list rows, filter pills, job salary/experience tags) without main-world JS or DOM mutation.
-    dom_clickables, dom_cards = await _collect_dom_clickable_supplement(
-        session,
-        include_offscreen=include_offscreen,
-        timeout=min(2.5, timeout),
-    )
-
-    # 1. Enrich AX link/button elements that sit inside a richer card (e.g., job title link + salary/tags).
+    # 1. Enrich AX link/button elements that sit inside a richer card container with summary metadata.
     parsed_cards: list[tuple[dict[str, Any], ElementBounds]] = []
     for card in dom_cards:
         try:
@@ -506,7 +539,7 @@ async def capture_ax_snapshot(
         except Exception:
             continue
 
-    # Match innermost containing card to AX links lacking salary/meta descriptions.
+    # Match innermost containing card to AX links/buttons lacking summary descriptions.
     parsed_cards.sort(key=lambda pair: pair[1].width * pair[1].height)
     enriched_card_indices: set[int] = set()
     for el in elements:
@@ -575,7 +608,7 @@ async def capture_ax_snapshot(
             )
         )
 
-    # 3. Append clickable list/chat cards that had NO AX link/button inside them (e.g. Vue chat rows!).
+    # 3. Append clickable list/card items that had NO AX link/button inside them (common in SPA frameworks).
     for c_idx, (card, cb) in enumerate(parsed_cards):
         if len(elements) >= max_elements:
             truncated = True
@@ -610,7 +643,10 @@ async def capture_ax_snapshot(
 
     now_utc = ensure_utc(clk.now()).isoformat()
     url_clean = redact_url(str(page_info.get("url") or ""))
+    url_fp = str(page_info.get("url_fingerprint") or "")
     title_clean = redact_text(str(page_info.get("title") or ""))
+    scroll_x = float(page_info.get("scroll_x") or 0.0)
+    scroll_y = float(page_info.get("scroll_y") or 0.0)
     compact_text = _format_compact_snapshot(
         url=url_clean,
         title=title_clean,
@@ -625,8 +661,11 @@ async def capture_ax_snapshot(
         snapshot_id=f"snap_{uuid4().hex[:10]}",
         target_id=str(session.tab_id or ""),
         url=url_clean,
+        url_fingerprint=url_fp,
         title=title_clean,
         viewport=page_info["viewport"],
+        scroll_x=scroll_x,
+        scroll_y=scroll_y,
         element_count=len(elements),
         offscreen_count=offscreen_count,
         truncated=truncated,
@@ -656,13 +695,91 @@ def normalize_ref_token(ref: str) -> str:
     return clean
 
 
+def verify_snapshot_freshness(
+    snap: SnapshotPayload,
+    *,
+    active_target_id: str | None,
+    live_fence: dict[str, Any] | None = None,
+    ref: str = "",
+    scroll_tolerance_px: float = 48.0,
+    viewport_tolerance_px: float = 40.0,
+) -> None:
+    """Guard against clicking stale `@eN` bounds after tab switch, navigation, resize, or scroll."""
+    if active_target_id and snap.target_id and snap.target_id != active_target_id:
+        raise TargetNotFoundError(
+            f"Cached snapshot ({snap.snapshot_id}) belongs to a different tab; run `oone-browser snapshot` again.",
+            code=ErrorCode.STALE_TARGET,
+            details={
+                "ref": ref,
+                "reason": "tab_changed",
+                "snapshot_target_id": snap.target_id,
+                "active_target_id": active_target_id,
+            },
+        )
+    if not live_fence:
+        return
+
+    live_fp = str(live_fence.get("url_fingerprint") or "")
+    snap_fp = str(snap.url_fingerprint or "")
+    if live_fp and snap_fp and live_fp != snap_fp:
+        raise TargetNotFoundError(
+            f"Page URL changed since snapshot {snap.snapshot_id}; run `oone-browser snapshot` before acting on {ref or 'cached ref'}.",
+            code=ErrorCode.STALE_TARGET,
+            details={
+                "ref": ref,
+                "reason": "url_changed",
+                "snapshot_url": snap.url,
+                "live_url": str(live_fence.get("url") or ""),
+            },
+        )
+
+    live_vw = float(live_fence.get("viewport_w") or 0.0)
+    live_vh = float(live_fence.get("viewport_h") or 0.0)
+    if (
+        live_vw > 0
+        and live_vh > 0
+        and snap.viewport.width > 0
+        and snap.viewport.height > 0
+        and (
+            abs(live_vw - snap.viewport.width) > viewport_tolerance_px
+            or abs(live_vh - snap.viewport.height) > viewport_tolerance_px
+        )
+    ):
+        raise TargetNotFoundError(
+            f"Viewport resized since snapshot {snap.snapshot_id}; run `oone-browser snapshot` again.",
+            code=ErrorCode.STALE_TARGET,
+            details={
+                "ref": ref,
+                "reason": "viewport_resized",
+                "snapshot_viewport": [snap.viewport.width, snap.viewport.height],
+                "live_viewport": [live_vw, live_vh],
+            },
+        )
+
+    if live_vw > 0 and live_vh > 0:
+        live_sx = float(live_fence.get("scroll_x") or 0.0)
+        live_sy = float(live_fence.get("scroll_y") or 0.0)
+        if abs(live_sx - snap.scroll_x) > scroll_tolerance_px or abs(live_sy - snap.scroll_y) > scroll_tolerance_px:
+            raise TargetNotFoundError(
+                f"Page scrolled since snapshot {snap.snapshot_id}; run `oone-browser snapshot` to refresh coordinates.",
+                code=ErrorCode.STALE_TARGET,
+                details={
+                    "ref": ref,
+                    "reason": "page_scrolled",
+                    "snapshot_scroll": [snap.scroll_x, snap.scroll_y],
+                    "live_scroll": [live_sx, live_sy],
+                },
+            )
+
+
 def resolve_ref_target(
     store: ProfileStateStore,
     ref: str,
     *,
     active_target_id: str | None,
+    live_fence: dict[str, Any] | None = None,
 ) -> SnapshotElement:
-    """Resolve `@eN` against the profile's latest cached AX snapshot, guarding against stale tabs."""
+    """Resolve `@eN` against the profile's latest cached AX snapshot, guarding against stale pages."""
     norm_ref = normalize_ref_token(ref)
     snap = store.load_snapshot()
     if snap is None or not snap.elements:
@@ -670,12 +787,12 @@ def resolve_ref_target(
             f"No cached snapshot available to resolve {norm_ref}. Run `oone-browser snapshot` first.",
             details={"ref": norm_ref},
         )
-    if active_target_id and snap.target_id and snap.target_id != active_target_id:
-        raise TargetNotFoundError(
-            f"Cached snapshot ({snap.snapshot_id}) belongs to a different tab; run `oone-browser snapshot` again.",
-            code=ErrorCode.STALE_TARGET,
-            details={"ref": norm_ref, "snapshot_target_id": snap.target_id, "active_target_id": active_target_id},
-        )
+    verify_snapshot_freshness(
+        snap,
+        active_target_id=active_target_id,
+        live_fence=live_fence,
+        ref=norm_ref,
+    )
     for elem in snap.elements:
         if elem.ref == norm_ref:
             return elem

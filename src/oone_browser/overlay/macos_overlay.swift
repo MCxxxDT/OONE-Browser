@@ -21,6 +21,7 @@ struct OverlayConfig {
     var infoPath: String = ""
     var token: String = ""
     var autoTakeoverOnClick: Bool = true
+    var excludeFromCapture: Bool = true
 }
 
 func parseArgs() -> OverlayConfig {
@@ -52,6 +53,8 @@ func parseArgs() -> OverlayConfig {
             cfg.token = next; i += 2
         case "--no-click-takeover":
             cfg.autoTakeoverOnClick = false; i += 1
+        case "--allow-capture":
+            cfg.excludeFromCapture = false; i += 1
         default:
             i += 1
         }
@@ -75,6 +78,7 @@ final class OverlayRuntimeState {
     var targetPids: Set<Int32> = []
     var pulsePhase: CGFloat = 0
     var lastResumeMonotonic: TimeInterval = 0
+    var lastEscPressMonotonic: TimeInterval = 0
     var globalClickMonitorActive: Bool = false
 }
 
@@ -402,6 +406,7 @@ final class MacOverlayCoordinator: NSObject {
         glowWindow.backgroundColor = .clear
         glowWindow.hasShadow = false
         glowWindow.ignoresMouseEvents = true
+        glowWindow.sharingType = config.excludeFromCapture ? .none : .readOnly
         glowWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         glowView = GlowOverlayView(frame: glowWindow.contentView!.bounds)
         glowView.autoresizingMask = [.width, .height]
@@ -418,6 +423,7 @@ final class MacOverlayCoordinator: NSObject {
         pillWindow.backgroundColor = .clear
         pillWindow.hasShadow = true
         pillWindow.hidesOnDeactivate = false
+        pillWindow.sharingType = config.excludeFromCapture ? .none : .readOnly
         pillWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         pillView = ControlPillView(frame: pillWindow.contentView!.bounds)
         pillView.autoresizingMask = [.width, .height]
@@ -498,6 +504,32 @@ final class MacOverlayCoordinator: NSObject {
             }
         }
         state.globalClickMonitorActive = (monitor != nil)
+        // Optional foreground-only double-Esc emergency stop (0.8s window; silently no-ops without permission).
+        _ = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self = self else { return }
+            guard event.keyCode == 53, !event.isARepeat else { return }
+            guard self.state.controlStatus == "running", self.state.targetVisible else {
+                self.state.lastEscPressMonotonic = 0
+                return
+            }
+            guard let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  self.state.targetPids.contains(frontPid) else {
+                self.state.lastEscPressMonotonic = 0
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.state.lastResumeMonotonic < 0.4 { return }
+            if self.state.lastEscPressMonotonic > 0 && (now - self.state.lastEscPressMonotonic) <= 0.8 {
+                self.state.lastEscPressMonotonic = 0
+                self.state.controlStatus = "paused"
+                self.state.actionLabel = "已由您接管（双击 Esc 暂停）"
+                self.invokeControlBridge(action: "pause", reason: "user_double_esc")
+                self.glowView.needsDisplay = true
+                self.pillView.needsDisplay = true
+            } else {
+                self.state.lastEscPressMonotonic = now
+            }
+        }
     }
 
     private func setupUdpServer() {
@@ -559,6 +591,8 @@ final class MacOverlayCoordinator: NSObject {
                     "control_status": state.controlStatus,
                     "target_visible": state.targetVisible,
                     "click_to_takeover": state.globalClickMonitorActive,
+                    "capture_excluded": config.excludeFromCapture,
+                    "double_esc_takeover": state.globalClickMonitorActive,
                 ],
             ]
             if let out = try? JSONSerialization.data(withJSONObject: reply) {
@@ -622,6 +656,8 @@ final class MacOverlayCoordinator: NSObject {
             "cdp_port": config.cdpPort,
             "token": config.token,
             "click_to_takeover": config.autoTakeoverOnClick,
+            "capture_excluded": config.excludeFromCapture,
+            "double_esc_takeover": true,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload) {
             let url = URL(fileURLWithPath: config.infoPath)

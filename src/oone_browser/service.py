@@ -83,6 +83,7 @@ class BrowserService:
         auto_overlay: bool | None = None,
         lock_timeout: float = 60.0,
         quiet_tail_seconds: float = 2.0,
+        keep_warm_sessions: bool = False,
     ) -> None:
         self._paths = paths or BrowserPaths()
         self._clock: Clock = clock or DEFAULT_CLOCK
@@ -107,7 +108,12 @@ class BrowserService:
             free_port_fn=free_port_fn,
             profile_processes_fn=profile_processes_fn,
             probe_ports=probe_ports,
+            keep_warm_sessions=keep_warm_sessions,
         )
+
+    async def close(self) -> None:
+        """Close any cached warm CDP sessions and pooled HTTP connections."""
+        await self._sessions.close_warm_sessions()
 
     @property
     def paths(self) -> BrowserPaths:
@@ -615,14 +621,15 @@ class BrowserService:
         async def _op():
             store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(store), profile=profile, command="snapshot")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
-                vis = await host.async_get_window_visibility_state(session=session)
-                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+            ) as (store, _state, host, session, own):
+                vis, (page_count, win_count) = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                )
                 payload = await capture_ax_snapshot(
                     session,
                     interactive_only=interactive_only,
@@ -638,8 +645,6 @@ class BrowserService:
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
                 return data, vis, own, 0.0, None
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="snapshot",
@@ -670,14 +675,15 @@ class BrowserService:
         async def _op():
             store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(store), profile=profile, command="screenshot")
-            _store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
-                vis = await host.async_get_window_visibility_state(session=session)
-                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+            ) as (_store, _state, host, session, own):
+                vis, (page_count, win_count) = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                )
                 data = await capture_screenshot(
                     session,
                     self._paths.screenshots_dir(profile),
@@ -692,8 +698,6 @@ class BrowserService:
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
                 return data, vis, own, 0.0, None
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="screenshot",
@@ -732,12 +736,11 @@ class BrowserService:
                 raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
             pre_store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="click")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
+            ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.click(
@@ -759,8 +762,6 @@ class BrowserService:
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
                 return data, vis, own, paced_wait, pacing_info
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="click",
@@ -795,12 +796,11 @@ class BrowserService:
         async def _op():
             pre_store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="type")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
+            ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.type_text(
@@ -822,8 +822,6 @@ class BrowserService:
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
                 return data, vis, own, paced_wait, pacing_info
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="type",
@@ -852,12 +850,11 @@ class BrowserService:
         async def _op():
             pre_store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="key")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
+            ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.press_key(
@@ -873,8 +870,6 @@ class BrowserService:
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
                 return data, vis, own, paced_wait, pacing_info
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="key",
@@ -908,12 +903,11 @@ class BrowserService:
         async def _op():
             pre_store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="scroll")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
+            ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.scroll(
@@ -936,8 +930,6 @@ class BrowserService:
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
                 return data, vis, own, paced_wait, pacing_info
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="scroll",
@@ -967,12 +959,11 @@ class BrowserService:
             parsed = parse_batch_steps(steps)
             pre_store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="batch")
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            try:
+            ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 self._overlay.notify_action(profile, "batch", label="正在批量执行")
                 executor = self._make_executor(store, profile=profile)
@@ -991,8 +982,6 @@ class BrowserService:
                     clock=self._clock,
                 )
                 return data, vis, own, paced_wait, pacing_info
-            finally:
-                await session.close()
 
         return await self._run_command(
             command="batch",
@@ -1270,13 +1259,12 @@ class BrowserService:
                             )
                             raise
 
-                        store, _state, host, session, own = await self._sessions.open_attached_session(
+                        async with self._sessions.attached_session(
                             profile=profile,
                             cdp_http=cdp_http,
                             port=port,
-                        )
-                        ownership = own
-                        try:
+                        ) as (store, _state, host, session, own):
+                            ownership = own
                             visibility = await host.async_get_window_visibility_state(session=session)
                             executor = self._make_executor(store, profile=profile)
                             data, pw, pi = await execute_recipe_on_session(
@@ -1311,8 +1299,6 @@ class BrowserService:
                             data["new_tabs_opened"] = all_new_tabs
                             final_data = data
                             break
-                        finally:
-                            await session.close()
                 except ControlBlockedError as pause_exc:
                     if pause_exc.code != ErrorCode.EXECUTION_PAUSED or on_pause != "wait":
                         raise

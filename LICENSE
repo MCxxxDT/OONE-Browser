@@ -1,20 +1,33 @@
 Copyright (c) 2026 MCxxxDT & OONE Contributors. All Rights Reserved.
 
-NON-COMMERCIAL & INTERNAL USE ONLY LICENSE (仅限个人自用与授权团队内部协作，严禁商用)
+PERSONAL NON-COMMERCIAL USE ONLY LICENSE (仅限个人学习、研究与自用，严禁商用)
 
-1. 授权范围（Permitted Use）
-   本软件及其源代码、文档与配套 Skill（合称“本项目”）归版权方所有，并非开源软件（Not Open Source）。
-   仅在获得版权方明确授权的前提下，允许版权方本人及受邀协作成员在私有仓库内进行学习、研究、
-   个人非商业自用以及内部研发协作。
+1. 授权范围（Permitted Personal Non-Commercial Use）
+   本软件及其源代码、文档与配套 Skill（合称“本项目”）归版权方所有，采用“公开源码、
+   仅限个人非商业自用（Source-Available, Personal Non-Commercial Use Only）”许可，
+   并非 OSI 定义的自由开源商用许可证（Not an Open-Source Commercial License）。
 
-2. 明确禁止事项（Restrictions）
-   未经版权方事先书面许可，严禁任何个人、组织或第三方：
-   - 将本项目的全部或任何部分用于商业用途、收费服务、SaaS、外包交付或任何形式的营利活动；
-   - 将本项目向公众公开、再分发、再许可、转售或上传至其他公开代码托管平台；
-   - 去除或篡改本版权声明与归属标识。
+   在完整保留本版权声明与许可条款的前提下，版权方授予个人用户免费的、非排他、
+   不可转让、不可再许可的权限，仅用于以下非商业目的：
+   - 公开查阅、克隆、下载、编译与运行本项目源代码；
+   - 个人学习、技术研究以及仅服务于个人自身的非营利性自用。
 
-3. 免责声明（No Warranty）
-   本项目按“现状（AS IS）”提供，不附带任何明示或暗示的担保。使用者须自行确保所有自动化
-   操作严格遵守目标网站服务条款及相关法律法规。
+2. 明确禁止事项（Strict Non-Commercial Restrictions）
+   未经版权方事先书面许可，严禁任何个人、企业、机构或第三方：
+   - 将本项目的全部或任何部分用于任何直接或间接的商业用途、营利活动、收费服务、
+     商业 SaaS/API 封装、付费课程/培训交付、外包开发交付或商业产品集成；
+   - 在企业、公司或商业组织内部将其部署用于生产业务、商业运营或替代商业采购；
+   - 出售、出租、再许可本项目，或打包、改名后作为商业软件/收费工具进行分发；
+   - 去除、隐藏或篡改本版权声明、许可文件与归属标识。
 
-Permission for commercial licensing or external distribution must be obtained in writing from the copyright holder.
+3. 技术中立与合规责任（Neutrality & Compliance）
+   本项目为 100% 通用、技术中立的浏览器原生交互工具，不包含任何针对特定第三方
+   网站的专属适配逻辑。使用者须独立承担全部使用责任，确保所有操作严格遵守
+   适用法律法规及目标网站的服务条款，严禁用于任何违法违规或不正当竞争行为。
+
+4. 免责声明（No Warranty）
+   本项目按“现状（AS IS）”提供，不附带任何明示或暗示的担保（包括但不限于适销性、
+   特定用途适用性及不侵权担保）。在任何情况下，版权方不对因使用或无法使用本项目
+   而产生的任何直接、间接、附带或后果性损害承担责任。
+
+For commercial licensing inquiries, prior written permission from the copyright holder is required.

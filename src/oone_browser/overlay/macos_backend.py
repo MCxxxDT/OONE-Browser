@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from ..paths import BrowserPaths
-from .protocol import ping_overlay_udp
+from .protocol import is_overlay_capture_excluded, ping_overlay_udp
 
 _SWIFT_SOURCE = Path(__file__).resolve().with_name("macos_overlay.swift")
 
@@ -53,6 +53,8 @@ class MacOSAppKitOverlayBackend:
             "swiftc": swiftc or "",
             "zero_dom_injection": True,
             "click_to_takeover": True,
+            "double_esc_takeover": True,
+            "capture_excluded_default": True,
             "zero_permission_pill_buttons": True,
         }
 
@@ -129,6 +131,8 @@ class MacOSAppKitOverlayBackend:
         ]
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")
+        if not is_overlay_capture_excluded():
+            cmd.append("--allow-capture")
 
         self._popen(
             cmd,

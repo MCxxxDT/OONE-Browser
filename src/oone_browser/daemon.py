@@ -402,6 +402,8 @@ class ProfileDaemonServer:
             with suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
+        with suppress(Exception):
+            await self._service.close()
         _remove_daemon_files(self._service.paths, self._profile, expected_token=self._token)
 
 
@@ -467,7 +469,7 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     paths = BrowserPaths(data_dir=args.data_dir)
-    service = BrowserService(paths=paths)
+    service = BrowserService(paths=paths, keep_warm_sessions=True)
     server = ProfileDaemonServer(service, profile=args.profile, idle_timeout=args.idle_timeout)
     with suppress(KeyboardInterrupt):
         asyncio.run(server.serve_forever())

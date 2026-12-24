@@ -179,6 +179,70 @@ def find_free_loopback_port() -> int | None:
     return None
 
 
+def _query_windows_listening_pids_native(port_int: int) -> tuple[bool, set[int]]:
+    """Zero-subprocess Win32 `GetExtendedTcpTable` lookup (<1ms vs ~250ms for `netstat`)."""
+    if os.name != "nt":
+        return False, set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        iphlpapi = ctypes.windll.iphlpapi
+        af_inet = 2
+        tcp_table_owner_pid_listener = 3
+
+        class _MibTcpRowOwnerPid(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wintypes.DWORD),
+                ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
+
+        buf_size = wintypes.DWORD(0)
+        rc = iphlpapi.GetExtendedTcpTable(
+            None,
+            ctypes.byref(buf_size),
+            False,
+            af_inet,
+            tcp_table_owner_pid_listener,
+            0,
+        )
+        if rc not in (0, 122) or buf_size.value < 4:  # 122 = ERROR_INSUFFICIENT_BUFFER
+            return False, set()
+
+        buf = (ctypes.c_ubyte * buf_size.value)()
+        rc = iphlpapi.GetExtendedTcpTable(
+            ctypes.byref(buf),
+            ctypes.byref(buf_size),
+            False,
+            af_inet,
+            tcp_table_owner_pid_listener,
+            0,
+        )
+        if rc != 0:
+            return False, set()
+
+        num_entries = int(ctypes.c_uint32.from_buffer(buf, 0).value)
+        row_size = ctypes.sizeof(_MibTcpRowOwnerPid)
+        pids: set[int] = set()
+        offset = 4
+        for _ in range(num_entries):
+            if offset + row_size > buf_size.value:
+                break
+            row = _MibTcpRowOwnerPid.from_buffer(buf, offset)
+            offset += row_size
+            # dwLocalPort stores the 16-bit port in network byte order in the low 16 bits.
+            local_port = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
+            if local_port == port_int and int(row.dwOwningPid) > 0:
+                pids.add(int(row.dwOwningPid))
+        return True, pids
+    except Exception:
+        return False, set()
+
+
 def _query_listening_pids_checked(port: int) -> tuple[bool, set[int]]:
     pids: set[int] = set()
     try:
@@ -187,6 +251,9 @@ def _query_listening_pids_checked(port: int) -> tuple[bool, set[int]]:
         return False, pids
 
     if os.name == "nt":
+        native_ok, native_pids = _query_windows_listening_pids_native(port_int)
+        if native_ok:
+            return True, native_pids
         win_enc = locale.getpreferredencoding(False) or "utf-8"
         try:
             out = subprocess.check_output(

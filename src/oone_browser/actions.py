@@ -24,6 +24,7 @@ from .hooks import (
     enforce_control_gate,
 )
 from .models import OwnershipMode, PaceMode, WindowVisibilityState
+from .session_manager import read_page_fence
 from .snapshot import resolve_ref_target
 from .state_store import ProfileStateStore
 
@@ -169,7 +170,13 @@ class ActionExecutor:
         if ref is not None:
             if x is not None or y is not None:
                 raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
-            elem = resolve_ref_target(store, ref, active_target_id=session.tab_id)
+            live_fence = await read_page_fence(session)
+            elem = resolve_ref_target(
+                store,
+                ref,
+                active_target_id=session.tab_id,
+                live_fence=live_fence,
+            )
             x = elem.bounds.center_x
             y = elem.bounds.center_y
             width = elem.bounds.width
@@ -288,7 +295,13 @@ class ActionExecutor:
         if ref is not None:
             if x is not None or y is not None:
                 raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
-            elem = resolve_ref_target(store, ref, active_target_id=session.tab_id)
+            live_fence = await read_page_fence(session)
+            elem = resolve_ref_target(
+                store,
+                ref,
+                active_target_id=session.tab_id,
+                live_fence=live_fence,
+            )
             x = elem.bounds.center_x
             y = elem.bounds.center_y
             width = elem.bounds.width
@@ -481,7 +494,13 @@ class ActionExecutor:
         if ref is not None:
             if x is not None or y is not None:
                 raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
-            elem = resolve_ref_target(store, ref, active_target_id=session.tab_id)
+            live_fence = await read_page_fence(session)
+            elem = resolve_ref_target(
+                store,
+                ref,
+                active_target_id=session.tab_id,
+                live_fence=live_fence,
+            )
             x = elem.bounds.center_x
             y = elem.bounds.center_y
             width = elem.bounds.width

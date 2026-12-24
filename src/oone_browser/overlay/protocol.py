@@ -41,6 +41,48 @@ class OverlayViewportRect:
     device_scale_factor: float = 1.0
 
 
+def is_overlay_capture_excluded() -> bool:
+    """Default True so OS screen-capture tools never feed OONE's own overlay back into vision models."""
+    return os.getenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+class DoubleEscapeDetector:
+    """Edge-triggered double-Escape emergency-stop detector (ignores held-key repeats and single Esc)."""
+
+    def __init__(self, *, window_seconds: float = 0.8) -> None:
+        self._window_seconds = max(0.2, float(window_seconds))
+        self._was_down: bool = False
+        self._first_press_mono: float | None = None
+
+    def reset(self) -> None:
+        self._was_down = False
+        self._first_press_mono = None
+
+    def feed(self, is_down: bool, now_mono: float) -> bool:
+        """Feed live key state; returns True only on the second distinct press within `window_seconds`."""
+        pressed = bool(is_down)
+        if not pressed:
+            self._was_down = False
+            if self._first_press_mono is not None and (now_mono - self._first_press_mono) > self._window_seconds:
+                self._first_press_mono = None
+            return False
+
+        if self._was_down:
+            # Key is still held down (repeat); never count as a second tap.
+            return False
+
+        self._was_down = True
+        if self._first_press_mono is not None and (now_mono - self._first_press_mono) <= self._window_seconds:
+            self._first_press_mono = None
+            return True
+        self._first_press_mono = now_mono
+        return False
+
+
 def css_to_physical_viewport_offset(
     css_x: float,
     css_y: float,

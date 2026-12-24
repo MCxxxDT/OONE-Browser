@@ -93,6 +93,8 @@ async def execute_batch_on_session(
     last_pacing_info: dict[str, Any] | None = None
     all_new_tabs: list[str] = []
     completed = 0
+    aborted_queue_count = 0
+    nack_reason = ""
 
     for idx, step in enumerate(steps):
         step_t0 = time.monotonic()
@@ -238,10 +240,13 @@ async def execute_batch_on_session(
                 )
             )
         except ControlBlockedError as exc:
-            # Attach partial batch progress on pause so service.py can wait-for-resume cleanly.
+            # Flush remaining queued steps (NACK) and attach partial progress for zero-token wait-for-resume.
+            rem_count = max(0, len(steps) - idx)
             exc.details["completed_steps"] = completed
             exc.details["total_steps"] = len(steps)
             exc.details["failed_step_index"] = idx
+            exc.details["aborted_queue_count"] = rem_count
+            exc.details["nack_reason"] = exc.code.value
             exc.details["partial_results"] = [r.model_dump() for r in results]
             raise
         except OoneBrowserError as exc:
@@ -260,8 +265,11 @@ async def execute_batch_on_session(
                     elapsed_ms=int((time.monotonic() - step_t0) * 1000),
                 )
             )
-            if stop_on_error:
+            # Always flush remaining steps on stop_on_error OR stale-page fence breach (never fire blind clicks).
+            if stop_on_error or exc.code == ErrorCode.STALE_TARGET:
+                nack_reason = exc.code.value
                 for rem_idx in range(idx + 1, len(steps)):
+                    aborted_queue_count += 1
                     results.append(
                         BatchStepResult(
                             index=rem_idx,
@@ -278,10 +286,13 @@ async def execute_batch_on_session(
     payload: dict[str, Any] = {
         "total_steps": len(steps),
         "completed_steps": completed,
+        "aborted_queue_count": aborted_queue_count,
         "all_ok": all_ok,
         "page_tab_count": len(pages_final),
         "window_count": win_count,
         "new_tabs_opened": all_new_tabs,
         "results": [r.model_dump() for r in results],
     }
+    if nack_reason:
+        payload["nack_reason"] = nack_reason
     return payload, round(total_paced_wait, 3), last_pacing_info

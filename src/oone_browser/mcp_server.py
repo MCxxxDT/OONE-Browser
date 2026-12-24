@@ -57,7 +57,7 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
             recoverable=False,
         ) from exc
 
-    svc = service or BrowserService()
+    svc = service or BrowserService(keep_warm_sessions=True)
     mcp = FastMCP("oone-browser")
 
     @mcp.tool(name="browser_start")
