@@ -71,7 +71,7 @@ def read_daemon_info(paths: BrowserPaths, profile: str = "default") -> dict[str,
     try:
         parsed = json.loads(info_path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
 
 
@@ -150,7 +150,7 @@ async def daemon_rpc_call(
         )
     try:
         reader, writer = await _open_daemon_connection(info, timeout=connect_timeout)
-    except Exception as exc:
+    except (OoneBrowserError, OSError, TimeoutError, ValueError) as exc:
         raise DaemonNotReachableError(
             f"Daemon for profile '{profile}' is unreachable: {type(exc).__name__}: {exc}",
             code=ErrorCode.DAEMON_UNAVAILABLE,
@@ -169,7 +169,7 @@ async def daemon_rpc_call(
             writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
             await writer.drain()
             dispatched = True
-        except Exception as exc:
+        except (OSError, TimeoutError, ValueError, TypeError) as exc:
             raise DaemonNotReachableError(
                 f"Failed to send '{method}' to daemon before dispatch completed: {type(exc).__name__}: {exc}",
                 code=ErrorCode.DAEMON_UNAVAILABLE,
@@ -184,7 +184,7 @@ async def daemon_rpc_call(
                 code=ErrorCode.DAEMON_UNAVAILABLE,
                 details={"request_dispatched": True, "request_id": req_id, "method": method, "timeout": True},
             ) from exc
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             raise DaemonDispatchUncertainError(
                 f"Daemon connection interrupted after sending '{method}': {type(exc).__name__}: {exc}",
                 code=ErrorCode.DAEMON_UNAVAILABLE,
@@ -199,7 +199,7 @@ async def daemon_rpc_call(
             )
         try:
             parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
-        except Exception as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             raise DaemonDispatchUncertainError(
                 f"Invalid JSON reply from daemon for '{method}' after request was sent.",
                 code=ErrorCode.DAEMON_UNAVAILABLE,
@@ -250,7 +250,7 @@ async def ping_daemon(
         if reply.get("ok"):
             return dict(reply.get("data") or {})
         return None
-    except Exception:
+    except (OoneBrowserError, OSError, TimeoutError):
         return None
 
 
@@ -267,7 +267,7 @@ async def stop_daemon(
     try:
         await daemon_rpc_call(paths, profile, "daemon_shutdown", {}, timeout=timeout, connect_timeout=1.5)
         return {"stopped": True, "was_running": True, "pid": info.get("pid")}
-    except Exception:
+    except (OoneBrowserError, OSError, TimeoutError):
         # Stale daemon.json left behind by an already-dead daemon -> clean up safely.
         _remove_daemon_files(paths, profile, expected_token=str(info.get("token") or ""))
         return {"stopped": False, "was_running": False, "cleaned_stale": True}

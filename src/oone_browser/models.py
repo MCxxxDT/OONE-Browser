@@ -150,6 +150,7 @@ class SnapshotElement(BaseModel):
     checked: bool | None = None
     expanded: bool | None = None
     frame_id: str = ""
+    backend_node_id: int = 0
 
 
 class SnapshotPayload(BaseModel):
@@ -246,6 +247,7 @@ class BatchStep(BaseModel):
     include_offscreen: bool = False
     include_elements: bool = False
     max_elements: int = 120
+    since: str | None = None
     pace: PaceMode = "auto"
 
 

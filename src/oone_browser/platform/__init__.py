@@ -16,6 +16,7 @@ from .base import (
 )
 from .linux import LinuxPlatformAdapter
 from .macos import MacOSPlatformAdapter
+from .ports import listening_pids_on_port, query_listening_pids_checked, resolve_port_pids
 from .windows import WindowsPlatformAdapter
 
 
@@ -44,5 +45,8 @@ __all__ = [
     "extract_cdp_port_from_cmdline",
     "extract_user_data_dir_from_cmdline",
     "get_platform_adapter",
+    "listening_pids_on_port",
     "normalize_profile_path",
+    "query_listening_pids_checked",
+    "resolve_port_pids",
 ]

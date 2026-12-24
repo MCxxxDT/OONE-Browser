@@ -145,7 +145,7 @@ async def _read_scroll_offsets(session: RawCdpSession, *, timeout: float = 2.0) 
     """Read CSS layout scroll offsets `(pageX, pageY)` from `Page.getLayoutMetrics`."""
     try:
         res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
-    except Exception:
+    except (OoneBrowserError, OSError, TimeoutError):
         return (0.0, 0.0)
     layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
     visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
@@ -270,7 +270,7 @@ async def capture_screenshot(
         )
     try:
         raw_bytes = base64.b64decode(b64_data)
-    except Exception as exc:
+    except (ValueError, TypeError) as exc:
         raise OoneBrowserError(
             ErrorCode.SCREENSHOT_FAILED,
             f"Failed to decode screenshot base64 payload: {exc}",

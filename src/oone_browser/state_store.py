@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS profile_state (
     control_status TEXT NOT NULL DEFAULT 'running',
     control_reason TEXT NOT NULL DEFAULT '',
     last_snapshot_json TEXT NOT NULL DEFAULT '',
+    snapshot_history_json TEXT NOT NULL DEFAULT '[]',
     last_click_x REAL,
     last_click_y REAL,
     last_click_no_jitter INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +186,7 @@ class ProfileStateStore:
             }
             migrations = (
                 ("last_snapshot_json", "TEXT NOT NULL DEFAULT ''"),
+                ("snapshot_history_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("last_click_x", "REAL"),
                 ("last_click_y", "REAL"),
                 ("last_click_no_jitter", "INTEGER NOT NULL DEFAULT 0"),
@@ -448,13 +450,31 @@ class ProfileStateStore:
         now_ts = self._now_ts()
         encoded = snapshot.model_dump_json()
         with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT snapshot_history_json FROM profile_state WHERE id = 1"
+            ).fetchone()
+            history: list[dict[str, str]] = []
+            if row and row["snapshot_history_json"]:
+                with suppress(json.JSONDecodeError, ValueError, TypeError):
+                    raw_hist = json.loads(str(row["snapshot_history_json"]))
+                    if isinstance(raw_hist, list):
+                        history = [
+                            item
+                            for item in raw_hist
+                            if isinstance(item, dict)
+                            and isinstance(item.get("id"), str)
+                            and isinstance(item.get("json"), str)
+                            and item["id"] != snapshot.snapshot_id
+                        ]
+            history.append({"id": snapshot.snapshot_id, "json": encoded})
+            history = history[-8:]
             conn.execute(
                 """
                 UPDATE profile_state
-                SET last_snapshot_json = ?, updated_at_utc = ?
+                SET last_snapshot_json = ?, snapshot_history_json = ?, updated_at_utc = ?
                 WHERE id = 1
                 """,
-                (encoded, now_ts),
+                (encoded, json.dumps(history, ensure_ascii=False), now_ts),
             )
 
     def load_snapshot(self) -> SnapshotPayload | None:
@@ -468,15 +488,46 @@ class ProfileStateStore:
             conn.close()
         if row is None or not row["last_snapshot_json"]:
             return None
-        with suppress(Exception):
+        with suppress(ValueError):
             return SnapshotPayload.model_validate_json(str(row["last_snapshot_json"]))
+        return None
+
+    def load_snapshot_by_id(self, snapshot_id: str | None) -> SnapshotPayload | None:
+        """Load a cached snapshot by exact `snapshot_id`, or the latest when `'last'`/`'latest'`."""
+        clean = str(snapshot_id or "").strip()
+        if not clean:
+            return None
+        if clean.lower() in {"last", "latest"}:
+            return self.load_snapshot()
+        self.initialize()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT last_snapshot_json, snapshot_history_json FROM profile_state WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        if row["last_snapshot_json"]:
+            with suppress(ValueError):
+                latest = SnapshotPayload.model_validate_json(str(row["last_snapshot_json"]))
+                if latest.snapshot_id == clean:
+                    return latest
+        if row["snapshot_history_json"]:
+            with suppress(json.JSONDecodeError, ValueError, TypeError):
+                raw_hist = json.loads(str(row["snapshot_history_json"]))
+                if isinstance(raw_hist, list):
+                    for item in reversed(raw_hist):
+                        if isinstance(item, dict) and item.get("id") == clean and item.get("json"):
+                            return SnapshotPayload.model_validate_json(str(item["json"]))
         return None
 
     def clear_snapshot(self) -> None:
         now_ts = self._now_ts()
         with self._write_tx() as conn:
             conn.execute(
-                "UPDATE profile_state SET last_snapshot_json = '', updated_at_utc = ? WHERE id = 1",
+                "UPDATE profile_state SET last_snapshot_json = '', snapshot_history_json = '[]', updated_at_utc = ? WHERE id = 1",
                 (now_ts,),
             )
 

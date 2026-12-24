@@ -35,7 +35,6 @@ from .errors import (
     ErrorCode,
     InvalidArgsError,
     OoneBrowserError,
-    TargetNotFoundError,
 )
 from .models import (
     DialogPolicy,
@@ -89,7 +88,7 @@ def build_url_fingerprint(url: str) -> str:
         frag = f"#{sp.fragment}" if sp.fragment else ""
         if sp.scheme and sp.netloc:
             return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{frag}"
-    except Exception:
+    except ValueError:
         pass
     return clean.rstrip("/").lower()
 
@@ -249,7 +248,7 @@ async def read_viewport_metrics(
         return ViewportMetrics()
     try:
         res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
-    except Exception:
+    except (OoneBrowserError, OSError, TimeoutError):
         return ViewportMetrics()
 
     layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
@@ -433,7 +432,7 @@ class SessionManager:
             try:
                 await discover_cdp_version(cdp_http, timeout=timeout, http_client=self._http_client)
                 return True
-            except Exception:
+            except (OoneBrowserError, OSError, TimeoutError):
                 if idx + 1 < attempts:
                     await asyncio.sleep(0.35)
         return False

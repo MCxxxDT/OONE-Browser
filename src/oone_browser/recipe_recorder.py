@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_url
 from .errors import InvalidArgsError
-from .models import RecipeAnchor, RecipeDefinition, RecipeStep, RiskLevel, SnapshotElement
+from .models import RecipeAnchor, RecipeDefinition, RecipeStep, SnapshotElement
 from .paths import BrowserPaths, validate_profile_name
 from .recipes import RecipeStore, classify_step_risk
 
@@ -55,7 +55,7 @@ def _derive_url_pattern(url: str) -> str:
         if sp.scheme and sp.netloc:
             path = sp.path or "/"
             return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}"
-    except Exception:
+    except ValueError:
         pass
     return clean
 
@@ -67,7 +67,7 @@ def _read_recording(paths: BrowserPaths, profile: str) -> dict[str, Any] | None:
     try:
         parsed = json.loads(rec_path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
 
 

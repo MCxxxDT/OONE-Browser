@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.9.0"
+  version: "0.10.0"
   owner: OONE
 ---
 
@@ -28,9 +28,10 @@ metadata:
 2. **严禁站内“非点击式 URL 新开标签页”**：
    - 进入目标网站后，**严禁使用 `navigate --new-tab` 或直接 URL 瞬移方式凭空新开第 2 个标签页**（无点击手势、无来源页 `Referer`，极易触发强风控异常检测；工具默认已硬拦截 `NEW_TAB_BLOCKED`）。
    - 站内切换页面一律像真人一样点击页面里的导航、按钮或链接；每次交互后留意返回元数据中的 `page_tab_count` 与 `new_tabs_opened`。
-3. **单轮高效闭环纪律（`read` 优先于截屏、`batch` 一次打包动作+条件等待+断言+速读）**：
+3. **单轮高效闭环纪律（增量快照 `--since` + `read` 优先于截屏 + `batch` 一次打包编排）**：
+   - **同页多步优先增量快照（`snapshot --since <snapshot_id|last>`）**：首次全量 `snapshot` 获取页面基线后，同一页面（含 SPA 弹窗、抽屉、局部刷新）的后续观察一律传 `--since last` 或上一次的 `snapshot_id`，工具会**保持既有 `@eN` 编号稳定**，只回传新增（`+`）、变更（`~`）和消失（`-`）控件，未变化控件不重复占用上下文，典型多步场景可再省 80%–90% 词元；若网址或标签切换会自动退回全量快照。
    - **能用 `read` 和 `snapshot` 读清的文字，绝不截屏看图！** 遇到需要阅读右侧详情栏、弹窗正文、表格数据或核对发送结果时，直接调用 `oone-browser read --region x,y,w,h`（约 30ms、极省 Token、零视觉往返），仅在 Canvas、验证码或需要确认视觉排版时才调用 `screenshot`。
-   - **单轮打包，拒绝碎片往返**：凡可在同一页面连续规划的动作，一律打包成一次 `oone-browser batch`——利用 `match`（按语义名称/角色点击新出现的按钮）、`wait_text`（动态等目标文字出现/消失，别用盲等 `wait`）、`assert_text`（高敏操作前硬校验目标文字，不符自动撤单停手）和末尾 `read`/`snapshot` 一轮收口；结果一旦通过 `read`/`wait_text` 确认即停手，不要再补拍多余截屏。
+   - **优先多步 `batch` 编排，减少一步一问的 LLM 往返**：凡可在同一页面连续规划的动作（如填写多格表单、点开弹窗后等待文案并断言、末尾附带 `{"op": "snapshot", "since": "last"}` 或 `read`），一律打包成一次 `oone-browser batch`；Agent 自身思考已天然承担宏观节奏，工具侧在 `--pace auto`（间隔 >= 1.5s）或 `--pace brisk` 下不会在步间叠加工人 sleep，仅保留动作内微观拟人，既像真人突发操作又极速省往返。
    - 常规控件定位优先 `snapshot` + `--ref eN`（PowerShell 下写 `--ref e3` 或 `'@e3'`）；Windows PowerShell 传递含中文的多步 `batch` 或长文本时，优先用文件工具写 UTF-8 文件并传 `--steps-file` / `--text-file`，避免 PowerShell 管道编码截断。
    - 遇到 Canvas、验证码或排版核验再用 `screenshot`（二次核验优先 `--clip x,y,width,height --format jpeg --quality 85`，已滚动页面自动按当前视口坐标裁剪）。
    - 多步重复实机操作推荐派发**轻量执行档位子代理**（如 `Gemini Helium Medium` / `flash`）调用 `batch`，避免重思考模型在机械步骤上空耗等待时间。
@@ -65,8 +66,9 @@ oone-browser status
 oone-browser tabs
 oone-browser tab <target_id>
 
-# 3. 零 Runtime.enable 紧凑语义快照 + 毫秒级区域文本速读 + @eN 拟人交互
+# 3. 零 Runtime.enable 紧凑语义快照（含增量 --since）+ 毫秒级区域文本速读 + @eN 拟人交互
 oone-browser snapshot
+oone-browser snapshot --since last
 oone-browser read --region 410,65,830,680 --max-chars 3000
 oone-browser click --ref e3
 "需要输入的文本" | oone-browser type --stdin --ref e2 --clear

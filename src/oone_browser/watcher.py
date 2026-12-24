@@ -219,7 +219,7 @@ class PageChangeWatcher:
             parsed = json.loads(raw) if isinstance(raw, str) else None
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             return None
         return None
 

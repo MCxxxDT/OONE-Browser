@@ -190,7 +190,7 @@ def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str
     try:
         parsed = json.loads(info_path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return None
 
 
@@ -252,7 +252,7 @@ def send_overlay_udp(
             return True
         finally:
             sock.close()
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return False
 
 
@@ -279,7 +279,7 @@ def probe_overlay_udp(
     try:
         try:
             sock.bind(("127.0.0.1", 0))
-        except Exception as exc:
+        except OSError as exc:
             return None, f"bind_error:{type(exc).__name__}:{exc}"
 
         req = json.dumps({"token": token, "type": "ping"}).encode("utf-8")
@@ -289,19 +289,19 @@ def probe_overlay_udp(
             sock.settimeout(per_attempt)
             try:
                 sock.sendto(req, ("127.0.0.1", port))
-            except Exception as exc:
+            except OSError as exc:
                 return None, f"sendto_error:{type(exc).__name__}:{exc}"
             try:
                 data, _addr = sock.recvfrom(8192)
             except TimeoutError:
                 last_error = f"recv_timeout:{total_timeout:.2f}s"
                 continue
-            except Exception as exc:
+            except OSError as exc:
                 return None, f"recv_error:{type(exc).__name__}:{exc}"
 
             try:
                 reply = json.loads(data.decode("utf-8", errors="replace"))
-            except Exception as exc:
+            except (json.JSONDecodeError, ValueError) as exc:
                 return None, f"invalid_reply:{type(exc).__name__}"
             if isinstance(reply, dict) and reply.get("ok"):
                 merged = dict(info)

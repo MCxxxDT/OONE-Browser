@@ -156,7 +156,7 @@ async def _run_offline_protocol_benchmarks() -> dict[str, Any]:
             )
             await svc.start()
             try:
-                # 1. Token cost & snapshot speed
+                # 1. Token cost & snapshot speed (full compact vs verbose vs incremental delta)
                 t0 = time.perf_counter()
                 snap_compact, _ = await execute_cli_args(["snapshot"], service=svc)
                 snap_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -164,9 +164,51 @@ async def _run_offline_protocol_benchmarks() -> dict[str, Any]:
                 compact_bytes = len(snap_compact.model_dump_json().encode("utf-8"))
                 verbose_bytes = len(snap_verbose.model_dump_json().encode("utf-8"))
 
-                # 2. Accuracy checks
+                # 1b. Incremental delta snapshot (`--since <snapshot_id>`) after realistic SPA mutation
                 assert snap_verbose.data is not None
+                base_snap_id = str(snap_verbose.data["snapshot_id"])
                 by_name = {el["name"]: el["ref"] for el in snap_verbose.data["elements"]}
+                orig_save_ref = by_name["Save Draft"]
+
+                # Simulate SPA modal opening (1 new button) + 1 existing button toggling disabled.
+                mutated_nodes = [dict(n) for n in nodes]
+                for n in mutated_nodes:
+                    if n.get("backendDOMNodeId") == 903:
+                        n["properties"] = [
+                            {"name": "focusable", "value": {"value": True}},
+                            {"name": "disabled", "value": {"value": True}},
+                        ]
+                mutated_nodes.append(
+                    {
+                        "nodeId": "999",
+                        "ignored": False,
+                        "role": {"value": "button"},
+                        "name": {"value": "Confirm Modal"},
+                        "backendDOMNodeId": 999,
+                        "properties": [{"name": "focusable", "value": {"value": True}}],
+                    }
+                )
+                browser.ax_nodes = mutated_nodes
+                browser.node_boxes = {**boxes, 999: (440.0, 320.0, 150.0, 38.0)}
+
+                t_delta = time.perf_counter()
+                snap_delta, _ = await execute_cli_args(["snapshot", "--since", base_snap_id], service=svc)
+                delta_ms = round((time.perf_counter() - t_delta) * 1000.0, 2)
+                delta_bytes = len(snap_delta.model_dump_json().encode("utf-8"))
+                delta_info = (snap_delta.data or {}).get("delta") or {}
+                delta_ref_stable = (
+                    bool((snap_delta.data or {}).get("delta_mode"))
+                    and orig_save_ref in (delta_info.get("changed_refs") or [])
+                    and int(delta_info.get("added_count") or 0) == 1
+                    and int(delta_info.get("unchanged_count") or 0) >= 65
+                )
+
+                # Restore baseline DOM for accuracy & batch checks
+                browser.ax_nodes = nodes
+                browser.node_boxes = boxes
+                await execute_cli_args(["snapshot"], service=svc)
+
+                # 2. Accuracy checks
                 form_preserved = all(k in by_name for k in ("Project Title", "Save Draft", "Disabled Submit"))
                 r_dis, c_dis = await execute_cli_args(["--fast", "click", "--ref", by_name["Disabled Submit"]], service=svc)
                 disabled_blocked = (not r_dis.ok) and c_dis == 11
@@ -199,6 +241,7 @@ async def _run_offline_protocol_benchmarks() -> dict[str, Any]:
                         "disabled_click_blocked": disabled_blocked,
                         "batch_3step_ok": bool(r_batch.ok and c_batch == 0),
                         "takeover_gate_blocked": bool((not r_blocked.ok) and c_blocked == 13),
+                        "delta_ref_stability_ok": delta_ref_stable,
                     },
                     "token_cost": {
                         "elements": 72,
@@ -206,10 +249,15 @@ async def _run_offline_protocol_benchmarks() -> dict[str, Any]:
                         "verbose_snapshot_bytes": verbose_bytes,
                         "compact_savings_pct": round((1.0 - compact_bytes / max(1, verbose_bytes)) * 100.0, 1),
                         "est_compact_tokens": max(1, round(compact_bytes / 4.0)),
+                        "delta_snapshot_bytes": delta_bytes,
+                        "est_delta_tokens": max(1, round(delta_bytes / 4.0)),
+                        "delta_savings_vs_compact_pct": round((1.0 - delta_bytes / max(1, compact_bytes)) * 100.0, 1),
+                        "delta_savings_vs_verbose_pct": round((1.0 - delta_bytes / max(1, verbose_bytes)) * 100.0, 1),
                         "recipe_replay_llm_tokens": 0,
                     },
                     "in_process_latency_ms": {
                         "snapshot_72_elements_ms": snap_ms,
+                        "delta_snapshot_72_elements_ms": delta_ms,
                         "batch_3step_ms": batch_3step_ms,
                         "takeover_pause_block_ms": takeover_ms,
                     },
@@ -262,10 +310,10 @@ def _format_markdown(report: dict[str, Any]) -> str:
         "| Metric | Result |",
         "| :--- | :--- |",
         f"| 1. Anti-detection | zero_runtime_enable={ad['zero_runtime_enable']}, default_no_main_world_fallback={ad['main_world_fallback_off_by_default']}, non_center_clicks={ad['click_non_center_ratio']*100:.0f}% ({ad['click_distinct_points_100']}/100 unique), path_variants={ad['trajectory_step_variants_30']} |",
-        f"| 2. Accuracy | form_preserved={ac['form_preserved_in_72_elements']}, disabled_blocked={ac['disabled_click_blocked']}, batch_3step_ok={ac['batch_3step_ok']}, takeover_blocked={ac['takeover_gate_blocked']} |",
+        f"| 2. Accuracy | form_preserved={ac['form_preserved_in_72_elements']}, disabled_blocked={ac['disabled_click_blocked']}, batch_3step_ok={ac['batch_3step_ok']}, takeover_blocked={ac['takeover_gate_blocked']}, delta_ref_stable={ac['delta_ref_stability_ok']} |",
         f"| 3. Responsiveness | CLI cold start p50={sp['cli_cold_start_version']['p50_ms']}ms (p95={sp['cli_cold_start_version']['p95_ms']}ms), takeover_gate={sp['takeover_pause_block_ms']}ms |",
-        f"| 4. Token cost | 72-element compact snapshot={tk['compact_snapshot_bytes']} B (~{tk['est_compact_tokens']} tokens, -{tk['compact_savings_pct']}% vs verbose); recipe replay=0 tokens |",
-        f"| 5. Speed | import p50={sp['package_import']['p50_ms']}ms, snapshot(72el)={sp['snapshot_72_elements_ms']}ms, batch(3-step)={sp['batch_3step_ms']}ms |",
+        f"| 4. Token cost | 72-element compact={tk['compact_snapshot_bytes']} B (~{tk['est_compact_tokens']} tok, -{tk['compact_savings_pct']}% vs verbose); delta(--since)={tk['delta_snapshot_bytes']} B (~{tk['est_delta_tokens']} tok, -{tk['delta_savings_vs_compact_pct']}% vs compact / -{tk['delta_savings_vs_verbose_pct']}% vs verbose); recipe=0 tok |",
+        f"| 5. Speed | import p50={sp['package_import']['p50_ms']}ms, snapshot(72el)={sp['snapshot_72_elements_ms']}ms, delta_snap={sp['delta_snapshot_72_elements_ms']}ms, batch(3-step)={sp['batch_3step_ms']}ms |",
     ]
     return "\n".join(lines)
 

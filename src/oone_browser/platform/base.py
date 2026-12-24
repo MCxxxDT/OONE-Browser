@@ -56,7 +56,7 @@ def normalize_profile_path(path: Path | str, *, case_insensitive: bool = False) 
         return ""
     try:
         resolved = str(Path(text).expanduser().resolve())
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         resolved = text
     cleaned = resolved.replace("\\", "/").rstrip("/")
     return cleaned.lower() if case_insensitive else cleaned

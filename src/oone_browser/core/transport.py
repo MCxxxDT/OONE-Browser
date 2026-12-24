@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 import inspect
 import json
-import time
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
@@ -691,7 +690,7 @@ class RawCdpSession:
             res = await self.send("Target.getTargetInfo", {"targetId": tid}, timeout=timeout)
             info = res.get("targetInfo")
             return dict(info) if isinstance(info, dict) else {}
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             # Fallback to Target.getTargets scan if Target.getTargetInfo is unsupported.
             for t in await self.get_page_targets():
                 if str(t.get("targetId") or "") == tid:
@@ -709,7 +708,7 @@ class RawCdpSession:
                 frame = frame_tree.get("frame")
                 if isinstance(frame, dict) and frame.get("id"):
                     return str(frame["id"])
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             return None
         return None
 
@@ -719,7 +718,7 @@ class RawCdpSession:
             return []
         try:
             res = await self.send("Page.getFrameTree", session_id=self.sid, timeout=timeout)
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             return []
         frame_ids: list[str] = []
 
@@ -761,7 +760,7 @@ class RawCdpSession:
             if isinstance(ctx_id, int) and ctx_id > 0:
                 self._isolated_world_ids[cache_key] = ctx_id
                 return ctx_id
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             return None
         return None
 

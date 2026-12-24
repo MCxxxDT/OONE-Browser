@@ -18,6 +18,7 @@ from .base import (
     extract_cdp_port_from_cmdline,
     extract_user_data_dir_from_cmdline,
 )
+from .ports import resolve_port_pids
 
 _BROWSER_TITLE_TOKENS = ("chrome", "edge", "brave", "chromium", "arc")
 _CRASH_BUBBLE_TITLES = frozenset(
@@ -107,7 +108,7 @@ def enum_win32_primary_browser_hwnds(
         else:
             user32.EnumWindows(cb_ref, 0)
         return True, hwnds
-    except Exception:
+    except (OSError, AttributeError, ValueError, TypeError):
         return False, []
     finally:
         if user32 is not None and hdesk:
@@ -132,13 +133,13 @@ def _query_windows_chromium_processes_sync() -> list[dict[str, object]]:
             timeout=4,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return []
     if not out:
         return []
     try:
         parsed = json.loads(out)
-    except Exception:
+    except (json.JSONDecodeError, ValueError):
         return []
     if isinstance(parsed, dict):
         return [parsed]
@@ -168,13 +169,7 @@ class WindowsPlatformAdapter:
         return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     def _resolve_pids(self, port: int, pids: set[int] | None) -> set[int]:
-        if pids is not None:
-            return set(pids)
-        if self._listening_pids_fn is not None:
-            return set(self._listening_pids_fn(port))
-        from ..core.window_host import listening_pids_on_port
-
-        return listening_pids_on_port(port)
+        return resolve_port_pids(port, pids, self._listening_pids_fn)
 
     def find_profile_browser_processes(self, profile_dir: Path) -> list[ProfileProcessInfo]:
         matches: list[ProfileProcessInfo] = []
@@ -227,7 +222,7 @@ class WindowsPlatformAdapter:
             if fg_hwnd and fg_hwnd in visible_hwnds:
                 return "visible_foreground"
             return "visible_unfocused"
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             return "unknown"
 
     def count_visible_browser_windows(
@@ -281,7 +276,7 @@ class WindowsPlatformAdapter:
                     user32.SetForegroundWindow(hwnd)
                 restored.append(hwnd)
             return bool(restored), restored
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             return False, []
 
     def unminimize_no_activate(
@@ -309,5 +304,5 @@ class WindowsPlatformAdapter:
                     user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
                     changed = True
             return changed
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             return False

@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
-import locale
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import socket
@@ -18,9 +16,11 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..errors import OoneBrowserError
 from ..models import BrowserPreflightResult, WindowVisibilityState
 from ..platform import PlatformAdapter, ProfileProcessInfo, get_platform_adapter
 from ..platform.base import cmdline_matches_profile_dir, extract_cdp_port_from_cmdline
+from ..platform.ports import listening_pids_on_port
 from .clock import Clock, DEFAULT_CLOCK
 from .transport import RawCdpSession, discover_cdp_version
 
@@ -96,7 +96,7 @@ def parse_cdp_port(cdp_http: str, default: int = 9222) -> int:
         parsed = urlparse(str(cdp_http or ""))
         if parsed.port:
             return int(parsed.port)
-    except Exception:
+    except (ValueError, TypeError):
         pass
     return default
 
@@ -106,7 +106,7 @@ def _find_windows_registry_browser_path(exe_name: str) -> Path | None:
         return None
     try:
         import winreg
-    except Exception:
+    except ImportError:
         return None
 
     subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
@@ -178,152 +178,6 @@ def find_free_loopback_port() -> int | None:
             sock.bind(("127.0.0.1", 0))
             return int(sock.getsockname()[1])
     return None
-
-
-def _query_windows_listening_pids_native(port_int: int) -> tuple[bool, set[int]]:
-    """Zero-subprocess Win32 `GetExtendedTcpTable` lookup (<1ms vs ~250ms for `netstat`)."""
-    if os.name != "nt":
-        return False, set()
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        iphlpapi = ctypes.windll.iphlpapi
-        af_inet = 2
-        tcp_table_owner_pid_listener = 3
-
-        class _MibTcpRowOwnerPid(ctypes.Structure):
-            _fields_ = [
-                ("dwState", wintypes.DWORD),
-                ("dwLocalAddr", wintypes.DWORD),
-                ("dwLocalPort", wintypes.DWORD),
-                ("dwRemoteAddr", wintypes.DWORD),
-                ("dwRemotePort", wintypes.DWORD),
-                ("dwOwningPid", wintypes.DWORD),
-            ]
-
-        buf_size = wintypes.DWORD(0)
-        rc = iphlpapi.GetExtendedTcpTable(
-            None,
-            ctypes.byref(buf_size),
-            False,
-            af_inet,
-            tcp_table_owner_pid_listener,
-            0,
-        )
-        if rc not in (0, 122) or buf_size.value < 4:  # 122 = ERROR_INSUFFICIENT_BUFFER
-            return False, set()
-
-        buf = (ctypes.c_ubyte * buf_size.value)()
-        rc = iphlpapi.GetExtendedTcpTable(
-            ctypes.byref(buf),
-            ctypes.byref(buf_size),
-            False,
-            af_inet,
-            tcp_table_owner_pid_listener,
-            0,
-        )
-        if rc != 0:
-            return False, set()
-
-        num_entries = int(ctypes.c_uint32.from_buffer(buf, 0).value)
-        row_size = ctypes.sizeof(_MibTcpRowOwnerPid)
-        pids: set[int] = set()
-        offset = 4
-        for _ in range(num_entries):
-            if offset + row_size > buf_size.value:
-                break
-            row = _MibTcpRowOwnerPid.from_buffer(buf, offset)
-            offset += row_size
-            # dwLocalPort stores the 16-bit port in network byte order in the low 16 bits.
-            local_port = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
-            if local_port == port_int and int(row.dwOwningPid) > 0:
-                pids.add(int(row.dwOwningPid))
-        return True, pids
-    except Exception:
-        return False, set()
-
-
-def _query_listening_pids_checked(port: int) -> tuple[bool, set[int]]:
-    pids: set[int] = set()
-    try:
-        port_int = int(port)
-    except (TypeError, ValueError):
-        return False, pids
-
-    if os.name == "nt":
-        native_ok, native_pids = _query_windows_listening_pids_native(port_int)
-        if native_ok:
-            return True, native_pids
-        win_enc = locale.getpreferredencoding(False) or "utf-8"
-        try:
-            out = subprocess.check_output(
-                ["netstat", "-ano", "-p", "tcp"],
-                encoding=win_enc,
-                errors="ignore",
-                timeout=2,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            return False, set()
-        target = str(port_int)
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) < 5:
-                continue
-            if parts[1].rsplit(":", 1)[-1] != target:
-                continue
-            is_listening = "LISTENING" in line or (
-                parts[2].endswith(":0") and parts[-1].isdigit()
-            )
-            if not is_listening:
-                continue
-            with suppress(ValueError):
-                pids.add(int(parts[-1]))
-        return True, pids
-
-    try:
-        out = subprocess.check_output(
-            ["ss", "-ltnp"],
-            encoding="utf-8",
-            errors="ignore",
-            timeout=2,
-        )
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) < 4 or parts[0] != "LISTEN":
-                continue
-            if parts[3].rsplit(":", 1)[-1] != str(port_int):
-                continue
-            for match in re.finditer(r"pid=(\d+)", line):
-                pids.add(int(match.group(1)))
-        return True, pids
-    except Exception:
-        pass
-
-    try:
-        out = subprocess.check_output(
-            ["lsof", "-nP", f"-iTCP:{port_int}", "-sTCP:LISTEN", "-t"],
-            encoding="utf-8",
-            errors="ignore",
-            timeout=2,
-        )
-        for tok in out.split():
-            with suppress(ValueError):
-                pids.add(int(tok))
-        return True, pids
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode == 1 and not (exc.output or "").strip():
-            return True, set()
-        return False, set()
-    except Exception:
-        return False, set()
-
-
-def listening_pids_on_port(port: int) -> set[int]:
-    """Query OS listening TCP PIDs for `port` across Windows and POSIX."""
-    _, pids = _query_listening_pids_checked(port)
-    return pids
 
 
 _ORIGINAL_LISTENING_PIDS_ON_PORT = listening_pids_on_port
@@ -473,7 +327,7 @@ def _is_pid_alive(pid: int) -> bool:
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return False
             return exit_code.value == 259  # STILL_ACTIVE
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             return False
         finally:
             if kernel32 is not None and handle:
@@ -536,7 +390,7 @@ def inspect_pid_identity(pid: int) -> tuple[str, str] | None:
                 buf = ctypes.create_unicode_buffer(1024)
                 if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
                     exe_name = Path(buf.value).name.lower()
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             exe_name = ""
         finally:
             if kernel32 is not None and handle:
@@ -568,7 +422,7 @@ def inspect_pid_identity(pid: int) -> tuple[str, str] | None:
                     cmdline = str(parsed.get("CommandLine") or "").strip()
                     if name or cmdline:
                         return name, cmdline
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
             pass
         return (exe_name, "") if exe_name else None
 
@@ -592,7 +446,7 @@ def inspect_pid_identity(pid: int) -> tuple[str, str] | None:
             errors="ignore",
             timeout=2,
         ).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return None
     if not out:
         return None
@@ -804,7 +658,7 @@ class ChromeWindowHost:
                 return "minimized"
             if win_state in {"normal", "maximized", "fullscreen"}:
                 return "visible_unfocused"
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             pass
         return "unknown"
 
@@ -878,7 +732,7 @@ class ChromeWindowHost:
                 listening_pids=pids,
                 reason_code="cdp_ready",
             )
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             pass
 
         pids = sorted(await self._async_query_listening_pids())
@@ -977,7 +831,7 @@ class ChromeWindowHost:
                         listening_pids=sorted(post_pids),
                         reason_code="launched",
                     )
-                except Exception:
+                except (OoneBrowserError, OSError, TimeoutError):
                     before_mono = float(self._clock.monotonic())
                     await self._sleep_fn(0.25)
                     if float(self._clock.monotonic()) <= before_mono:

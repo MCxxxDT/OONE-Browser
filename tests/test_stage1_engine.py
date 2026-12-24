@@ -20,12 +20,9 @@ import random
 import sqlite3
 from typing import Any
 
-import pytest
-
 from oone_browser.cli import execute_cli_args
 from oone_browser.core.clock import FakeClock
 from oone_browser.core.pacing import compute_soft_enforced_rest
-import oone_browser.core.window_host as window_host_mod
 from oone_browser.core.window_host import ChromeWindowHost, build_chrome_launch_args
 from oone_browser.daemon import ProfileDaemonServer, daemon_rpc_call, ping_daemon, stop_daemon
 from oone_browser.errors import ErrorCode

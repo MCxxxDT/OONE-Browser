@@ -1064,7 +1064,7 @@ class WindowsOverlayApp:
                 break
             try:
                 msg = json.loads(raw.decode("utf-8", errors="replace"))
-            except Exception:
+            except (json.JSONDecodeError, ValueError):
                 continue
             if not isinstance(msg, dict) or not secrets.compare_digest(str(msg.get("token") or ""), self._token):
                 continue

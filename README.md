@@ -14,7 +14,7 @@
   - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
   - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
 - **省 Token、提速、高准度三合一**：
-  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与零重排并行扫描输出超紧凑 `@eN` 控件列表与精准包围盒，附带页面世代栅栏（标签/网址摘要/视口/滚动）与视口边缘点击自动夹紧，配合 `click --ref @eN` / `type --ref @eN` 解决密集与底边残缺控件点偏并大幅节省视觉 Token；
+  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与零重排并行扫描输出超紧凑 `@eN` 控件列表与精准包围盒，支持 **`--since <snapshot_id|last>` 增量快照**（保持 `@eN` 稳定并仅回传新增/变更/消失控件，72 控件页 SPA 局部变更比紧凑快照再省 ~69%、比全量省 ~94%），附带页面世代栅栏与视口边缘点击自动夹紧；
   - `read`：零 `Runtime.enable` 毫秒级可见文本速读（支持 `--region x,y,w,h` 指定视口区域或 `--full-page`，自动脱敏），彻底替代为读正文/弹窗/对话内容而反复截屏看图；
   - `batch`：单进程单连接连续执行多步操作，原生支持**语义 `match` 匹配点击、条件等待 `wait_text`、确定性防错断言 `assert_text` 与批内 `read` 速读**，一轮完成“点→等→核对→输入→确认”闭环，中途遇接管、页面过期或断言失败立即撤单清空剩余队列；
   - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），支持浏览器热连接复用与断连自愈，并采用 Windows 零子进程原生端口探测，显著降低步间延迟并消除控制台闪现；
@@ -136,9 +136,11 @@ uv run pytest -q -s
 
 全部测试均基于本地内存模拟 CDP 通道、`FakeClock` 与临时目录运行，不访问外网、不启动真实浏览器、不写入系统真实用户数据目录。
 
-## 演进路线图与团队协作
+## 演进路线图、防风控文档与公开评测
 
-详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+- 演进路线图与协作规范：[docs/ROADMAP.md](docs/ROADMAP.md)
+- CDP 协议暴露面与行为防风控说明：[docs/CDP_EXPOSURE_AND_STEALTH.md](docs/CDP_EXPOSURE_AND_STEALTH.md)
+- 可复现五指标公开跑分报告：[benchmarks/RESULTS.md](benchmarks/RESULTS.md)（脚本见 [benchmarks/run_benchmark.py](benchmarks/run_benchmark.py)）
 
 ## 版权与许可
 

@@ -15,7 +15,7 @@ Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a C
 
 - **Your browser, your login state.** No new browser to adopt, no profile migration, no `--enable-automation` flag (`navigator.webdriver === false`), no crash-restore bubbles.
 - **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — glowing border, agent cursor, control capsule (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page and is excluded from screen capture so vision models don't see themselves. Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
-- **Compact semantic snapshots.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel`, zero `Runtime.enable`, isolated-world execution. `@eN` refs with bounding boxes, page-generation fence, credential/URL redaction — accurate targeting at a fraction of screenshot token cost. `read` extracts visible text in milliseconds instead of screenshot-and-OCR loops.
+- **Compact & incremental semantic snapshots.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel`, zero `Runtime.enable`, isolated-world execution. `@eN` refs with bounding boxes, page-generation fence, credential/URL redaction, and **`snapshot --since <snapshot_id|last>`** incremental delta mode that keeps `@eN` refs stable across SPA updates (cutting 72-element follow-up observations to ~356 tokens, -69% vs compact / -94% vs verbose). `read` extracts visible text in milliseconds instead of screenshot-and-OCR loops.
 - **Deterministic replay with a gate.** `recipe` replays frequent flows at **0 tokens** using semantic anchors and parameters, with strict start-URL/anchor preconditions. Before an irreversible step (submit, pay, delete) it **stops and waits for you**. If the site changed, it stops and hands the agent a fresh snapshot to self-heal instead of blindly running the old plan.
 - **Human-paced input.** Natural mouse trajectories, typing cadence with breathing pauses, anti-multi-window and non-click new-tab guards (`NEW_TAB_BLOCKED`) to avoid tripping risk controls.
 - **Batch + daemon.** Multi-step `batch` in one process/connection with semantic `match`, `wait_text` and `assert_text`; a lightweight daemon keeps warm CDP sessions so step latency stays low.
@@ -94,7 +94,7 @@ OONE numbers are measured locally; competitor figures are vendor-reported or inf
 | Anti-detection | ★★★★★ own-account scenario: stock browser, real login state, no automation flag, human pacing, zero Runtime.enable (bulk stranger-site scraping is not the target; no proxy/fingerprint rotation) | ★★★ Chrome for Testing is recognizable | ★★★★ real browser + inherited login, custom Chromium fingerprint | ★★★ Puppeteer, webdriver flag | ★★☆ bundled engines, fresh profile | ★★★★☆ cloud stealth + residential proxies + CAPTCHA | ★★★☆ cloud stealth |
 | Accuracy | ★★★★☆ visual-order snapshot, disabled/hit-test guards, result verification | ★★★★ AX refs + hints + delta | ★★★★☆ kernel snapshot + locators | ★★★☆ debugging-first | ★★★★☆ auto-wait/assert | ★★★ model-driven, variable | ★★★★ real selectors + cache |
 | Responsiveness | ★★★★☆ click-to-stop, double-Esc, zero-token wait; pacing is deliberate | ★★★ fast daemon, no takeover | ★★★★ parallel Spaces | ★★☆ heavy round trips | ★★★ CLI mode helps | ★★☆ model decision per step | ★★★ cache hits are fast |
-| Token cost | ★★★★ ~4.4KB snapshot (72 elements), recipe replay 0 tokens | ★★★★☆ minimal snapshot + delta | ★★★★★ vendor: 200–400 tokens/page | ★★ ~7,900 tokens of tool context by default | ★★★ heavy AX, CLI mode lighter | ★★ decision + probing every step | ★★★ LLM per step, cache exempt |
+| Token cost | ★★★★☆ ~4.6KB compact snapshot (72 elements), **~1.4KB (~356 tokens) `--since` delta**, recipe replay 0 tokens | ★★★★☆ minimal snapshot + delta | ★★★★★ vendor: 200–400 tokens/page | ★★ ~7,900 tokens of tool context by default | ★★★ heavy AX, CLI mode lighter | ★★ decision + probing every step | ★★★ LLM per step, cache exempt |
 | Speed | ★★★ ~130ms CLI start, ~217ms snapshot, ~327ms 3-step batch | ★★★★ Rust binary + daemon | ★★★★ kernel-direct scripting | ★★★ mature, many round trips | ★★★★ engine-level | ★★☆ model-bound | ★★★ native CDP |
 
 If you need a debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
@@ -108,9 +108,15 @@ If you need a debugger, use Chrome DevTools MCP. If you need parallel task works
 - `stop` verifies process identity before terminating anything it owns, and never closes an externally attached browser.
 - All runtime state lives in the OS user-data directory; the program directory stays read-only.
 
+## Deep-dive docs & benchmarks
+
+- **CDP Exposure Surface & Behavioral Stealth**: [docs/CDP_EXPOSURE_AND_STEALTH.md](docs/CDP_EXPOSURE_AND_STEALTH.md)
+- **Reproducible 5-Metric Benchmark Report**: [benchmarks/RESULTS.md](benchmarks/RESULTS.md) (`uv run python benchmarks/run_benchmark.py --offline --runs 5`)
+- **Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
+
 ## Status
 
-Actively developed; CI runs the test suite on Windows, macOS and Ubuntu. Known gaps, in the open: file upload/download, cookie/storage import-export, lightweight console/network logs, built-in multi-tab workspace orchestration, one-command install. Issues and PRs welcome.
+Actively developed (`v0.10.0`); CI runs the full offline test suite and architecture health gate on Windows, macOS, and Ubuntu. Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
 ## License
 

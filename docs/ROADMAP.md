@@ -67,7 +67,13 @@
 - [x] **风控行为分布补强与双节拍档位（Issue #14）**：点击改为自然非中心偏态散布，贝塞尔轨迹增加形态熵与长距轻微过冲修正，打字增加标点与中英切换停顿，配方回放增加受控时序抖动；`--pace` 升级为 `auto | brisk | stealth | none`（`brisk` 零步间人为等待仅保留动作内微观拟人，`stealth` 启用阅读停留）；托管实例优先随机高回环端口；文档明确推荐优先接管日常浏览器。
 - [x] **语义配方录制与风险分级确认策略（Issue #11）**：新增 `recipe record-start|record-status|record-stop` 自动捕获语义 AX 锚点、自动将输入参数化为 `{{input_N}}`（零明文落盘）并标记高危步骤；`recipe run` 新增 `--confirm-policy ask_all|by_risk|allow_all`（默认 `by_risk` 拦截高危/不可逆步骤）。
 - [x] **公开可复现五指标评测套件（Issue #12）**：新增 `benchmarks/run_benchmark.py` 与 `benchmarks/README.md`，支持一键跑出防风控/准确性/灵敏性/Token 成本/速度五项可复现指标。
-- [ ] **后续演进**：30 秒实机演示 GIF 与 PyPI 正式发包（#9）、`window_host`/`platform` 边界整合与 Windows 真机回归（#7 第 5 项）、Linux 原生状态提示条。
+
+### Stage 9（v0.10.0 — 已完成并验证）架构瘦身与质量门禁、增量快照与公开跑分报告（Issue #7 #5、#12、#14、#15、#16）
+- [x] **核心总门面按域拆瘦与无环分层边界（Issue #15 + #7 第 5 项）**：将 `service.py` 从 1,775 行拆瘦至约 345 行极薄门面（委托至 `src/oone_browser/services/` 五大内聚领域模块），将 OS 端口监听探测独立沉淀至 `src/oone_browser/platform/ports.py`（彻底消除 `platform/` 对 `core/window_host.py` 的反向导入并使 `window_host.py` 降至千行以内）。
+- [x] **代码健康度与自动化架构门禁（Issue #15）**：全仓 `ruff F401` 未用导入由 55 处清零至 0，`except Exception` 宽泛捕获由 82 处压降到 19 处；新增零依赖门禁脚本 `scripts/check_architecture.py` 并纳入三平台 CI 自动化单测，强制约束分层依赖方向、单文件行数预算、异常上限与 McCabe C901 圈复杂度棘轮。
+- [x] **增量快照（`snapshot --since <snapshot_id|last>`）与批处理引导（Issue #16）**：新增 `src/oone_browser/snapshot_delta.py` 与 SQLite 快照滚动历史，同页 SPA 局部变更保持既有 `@eN` 稳定并仅回传新增/变化/消失控件（72 控件页增量回传约 1,426 B / ~356 词元，比紧凑快照再省 69%、比全量省 94.4%，换页或未知 ID 自动安全回退全量）；支持在 `batch` 内直接调用并更新 Skill 批编排引导。
+- [x] **CDP 暴露面专题文档与公开五指标跑分报告（Issue #14 + #12）**：新增 `docs/CDP_EXPOSURE_AND_STEALTH.md` 透明列明全部允许/禁用 CDP 协议面与暴露边界，升级五指标基准纳入增量快照对比并发布公开跑分报告 `benchmarks/RESULTS.md`。
+- [ ] **后续演进**：30 秒实机演示 GIF 与可选 PyPI 发包（#9）、内置多标签工作区编排、Linux 原生状态提示条。
 
 ---
 

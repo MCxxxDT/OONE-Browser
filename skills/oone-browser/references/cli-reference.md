@@ -1,4 +1,4 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.9.0）
+# oone-browser CLI 与 MCP 全量参考手册（v0.10.0）
 
 > 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **37 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
@@ -81,7 +81,7 @@
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照，按真实视觉阅读顺序排列（截断时优先保留表单与提交控件防被长列表淹没），输出 `@eN` 控件列表与页面世代栅栏 |
+| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120] [--since <snapshot_id\|last>]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照（按真实视觉阅读顺序排列、截断优先保护表单控件）；传 `--since <snapshot_id\|last>` 开启增量模式，保持已有 `@eN` 稳定且仅回传新增/变化/消失控件（换页自动回退全量） |
 | `oone-browser read [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读并自动脱敏，免去为读正文/弹窗反复截屏 |
 | `oone-browser screenshot [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（滚动页 `--clip` 自动对齐当前视口；MCP 默认直出图片内容 + 元数据） |
 | `oone-browser logs [--listen-seconds 0] [--url-contains <str>] [--status-min 0] [--limit 50] [--no-resources]` | `browser_logs` | 零 `Runtime.enable` / 零 `Console.enable` 页面诊断：汇总脱敏网络响应/失败请求、隔离世界资源耗时与可见错误告警条 |

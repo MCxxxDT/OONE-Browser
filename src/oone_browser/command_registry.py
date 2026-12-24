@@ -221,8 +221,15 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
                 help="Include full verbose JSON elements array in output (omitted by default to save ~90% tokens)",
             ),
             CliArgSpec(("--max-elements",), param="max_elements", arg_type=int, default=120, has_default=True, coerce=int, help="Maximum elements to return (1-500)"),
+            CliArgSpec(
+                ("--since",),
+                param="since",
+                default=None,
+                has_default=True,
+                help="Incremental delta snapshot relative to a prior snapshot_id (or 'last')",
+            ),
         ),
-        mcp_params=("profile", "port", "interactive_only", "include_offscreen", "include_elements", "max_elements", "on_pause"),
+        mcp_params=("profile", "port", "interactive_only", "include_offscreen", "include_elements", "max_elements", "since", "on_pause"),
         mcp_default_overrides=(("on_pause", "wait"),),
     ),
     CommandSpec(

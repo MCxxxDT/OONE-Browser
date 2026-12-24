@@ -180,7 +180,7 @@ async def import_session_state(
 
     try:
         parsed = json.loads(src.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise InvalidArgsError(f"Invalid state JSON file: {exc}") from exc
     if not isinstance(parsed, dict):
         raise InvalidArgsError("State JSON file must decode to a JSON object.")

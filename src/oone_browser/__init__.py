@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # errors
@@ -118,7 +118,57 @@ if TYPE_CHECKING:
     from .recipes import RecipeStore
     from .service import BrowserService
 
-__all__ = sorted(["__version__", *_LAZY_EXPORTS.keys()])
+__all__ = [
+    "ActionEvent",
+    "ActionTimeoutError",
+    "AfterTakeoverPolicy",
+    "BatchStep",
+    "BatchStepResult",
+    "BrowserConnectionError",
+    "BrowserPaths",
+    "BrowserPreflightResult",
+    "BrowserService",
+    "CommandMeta",
+    "CommandResponse",
+    "CompositeEventObserver",
+    "ControlBlockedError",
+    "ControlDecision",
+    "ControlGate",
+    "ControlStatus",
+    "DialogPolicy",
+    "ElementBounds",
+    "ErrorCode",
+    "ErrorPayload",
+    "EventObserver",
+    "ForbiddenCdpMethodError",
+    "InvalidArgsError",
+    "LockTimeoutError",
+    "NoopTelemetrySink",
+    "OoneBrowserError",
+    "OverlayManager",
+    "OwnershipMode",
+    "PaceMode",
+    "PacingSnapshot",
+    "PauseBehavior",
+    "ProfileState",
+    "RecipeAnchor",
+    "RecipeDefinition",
+    "RecipeStep",
+    "RecipeStepOutcome",
+    "RecipeStore",
+    "SnapshotElement",
+    "SnapshotPayload",
+    "StateStoreControlGate",
+    "TabInfo",
+    "TargetNotFoundError",
+    "TelemetryEvent",
+    "TelemetrySink",
+    "ViewportMetrics",
+    "WatchEvent",
+    "WindowVisibilityState",
+    "__version__",
+    "resolve_telemetry_sink",
+]
 
 
 def __getattr__(name: str) -> Any:

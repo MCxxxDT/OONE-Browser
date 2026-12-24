@@ -1,0 +1,386 @@
+"""Session lifecycle, navigation, and page-perception domain service mixin."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from ..hooks import ActionEvent, enforce_control_gate
+from ..models import CommandResponse, DialogPolicy, PauseBehavior
+from ..overlay import is_auto_overlay_enabled
+from ..page_read import read_page_text
+from ..screenshot import ImageFormat, capture_screenshot
+from ..snapshot import capture_ax_snapshot, serialize_snapshot_output
+
+
+class SessionServiceMixin:
+    """Session lifecycle (`start`/`status`/`show`/`stop`/`tabs`/`tab`/`navigate`) & perception (`snapshot`/`read`/`screenshot`)."""
+
+    async def start(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        url: str | None = None,
+        attach_only: bool = False,
+        managed_only: bool = False,
+        browser_exe: str | None = None,
+        wait_timeout: float = 10.0,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+        overlay: bool | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.start(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                url=url,
+                attach_only=attach_only,
+                managed_only=managed_only,
+                browser_exe=browser_exe,
+                wait_timeout=wait_timeout,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+            )
+            want_overlay = is_auto_overlay_enabled(overlay if overlay is not None else self._auto_overlay)
+            if want_overlay:
+                cdp_port_val = int(data.get("cdp_port") or 0)
+                target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+                ov_state = await asyncio.to_thread(
+                    self._overlay.start,
+                    profile=profile,
+                    cdp_port=cdp_port_val,
+                    target_pids=target_pids,
+                )
+                data["overlay"] = ov_state
+                self._push_overlay_viewport(profile, data.get("viewport"))
+                self._overlay.notify_action(profile, "start", label="Agent 已连接")
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="session.started",
+                    profile=profile,
+                    command="start",
+                    visibility=vis,
+                    ownership=own,
+                    ok=True,
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="start", profile=profile, use_lock=True, fn=_op)
+
+    async def status(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.status(profile=profile, cdp_http=cdp_http, port=port)
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="status", profile=profile, use_lock=False, fn=_op)
+
+    async def show(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.show(profile=profile, cdp_http=cdp_http, port=port)
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="visibility.changed",
+                    profile=profile,
+                    command="show",
+                    visibility=vis,
+                    ownership=own,
+                    ok=bool(data.get("shown")),
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="show", profile=profile, use_lock=True, fn=_op)
+
+    async def stop(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        force: bool = False,
+        include_external: bool = False,
+    ) -> CommandResponse:
+        async def _op():
+            await asyncio.to_thread(self._overlay.stop, profile)
+            data, vis, own = await self._sessions.stop(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                force=force,
+                include_external=include_external,
+            )
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="session.stopped",
+                    profile=profile,
+                    command="stop",
+                    visibility=vis,
+                    ownership=own,
+                    ok=True,
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="stop", profile=profile, use_lock=True, fn=_op)
+
+    async def tabs(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.list_tabs(profile=profile, cdp_http=cdp_http, port=port)
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="tabs", profile=profile, use_lock=False, fn=_op)
+
+    async def select_tab(
+        self: Any,
+        target_id: str,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.select_tab(
+                target_id,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="tab", profile=profile, use_lock=True, fn=_op)
+
+    async def navigate(
+        self: Any,
+        url: str,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+        wait_seconds: float = 0.0,
+        wait_timeout: float = 8.0,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="navigate")
+            self._overlay.notify_action(profile, "navigate", label="正在打开页面")
+            data, vis, own = await self._sessions.navigate(
+                url,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+                wait_seconds=wait_seconds,
+                wait_timeout=wait_timeout,
+                quiet_tail_seconds=self._quiet_tail_seconds,
+                dialog_policy=dialog_policy,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="navigate",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def snapshot(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        interactive_only: bool = True,
+        include_offscreen: bool = False,
+        include_elements: bool = False,
+        max_elements: int = 120,
+        since: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="snapshot")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                dialog_policy=dialog_policy,
+            ) as (store, _state, host, session, own):
+                vis, (page_count, win_count) = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                )
+                previous_snap = store.load_snapshot_by_id(since) if since else None
+                payload = await capture_ax_snapshot(
+                    session,
+                    interactive_only=interactive_only,
+                    include_offscreen=include_offscreen,
+                    max_elements=max_elements,
+                    page_tab_count=page_count,
+                    clock=self._clock,
+                    previous_snapshot=previous_snap,
+                )
+                store.save_snapshot(payload)
+                data = serialize_snapshot_output(
+                    payload,
+                    include_elements=include_elements,
+                    previous_snapshot=previous_snap,
+                    since_requested=since,
+                )
+                self._push_overlay_viewport(profile, data.get("viewport"))
+                self._overlay.notify_action(profile, "snapshot", label="正在识别页面")
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="snapshot",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def read(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        region: str | dict[str, Any] | None = None,
+        full_page: bool = False,
+        max_chars: int = 4000,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Read clean visible text from a CSS viewport region or page without Runtime.enable or screenshots."""
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="read")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                dialog_policy=dialog_policy,
+            ) as (_store, _state, host, session, own):
+                vis, (page_count, win_count), data = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                    read_page_text(
+                        session,
+                        region=region,
+                        full_page=full_page,
+                        max_chars=max_chars,
+                    ),
+                )
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="read",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def screenshot(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        clip: str | dict[str, Any] | None = None,
+        document_coords: bool = False,
+        full_page: bool = False,
+        image_format: ImageFormat = "png",
+        quality: int | None = None,
+        scale: float = 1.0,
+        out_path: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="screenshot")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                dialog_policy=dialog_policy,
+            ) as (_store, _state, host, session, own):
+                vis, (page_count, win_count) = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                )
+                data = await capture_screenshot(
+                    session,
+                    self._paths.screenshots_dir(profile),
+                    clip=clip,
+                    document_coords=document_coords,
+                    full_page=full_page,
+                    image_format=image_format,
+                    quality=quality,
+                    scale=scale,
+                    out_path=out_path,
+                    clock=self._clock,
+                )
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="screenshot",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )

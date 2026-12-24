@@ -164,6 +164,7 @@ async def execute_batch_on_session(
 
             if step.op == "snapshot":
                 pages = await session.get_page_targets()
+                prev_snap = store.load_snapshot_by_id(step.since) if step.since else None
                 snap = await capture_ax_snapshot(
                     session,
                     interactive_only=step.interactive_only,
@@ -171,9 +172,15 @@ async def execute_batch_on_session(
                     max_elements=step.max_elements,
                     page_tab_count=len(pages),
                     clock=clk,
+                    previous_snapshot=prev_snap,
                 )
                 store.save_snapshot(snap)
-                step_data = serialize_snapshot_output(snap, include_elements=step.include_elements)
+                step_data = serialize_snapshot_output(
+                    snap,
+                    include_elements=step.include_elements,
+                    previous_snapshot=prev_snap,
+                    since_requested=step.since,
+                )
             elif step.op == "read":
                 step_data = await read_page_text(
                     session,

@@ -11,9 +11,10 @@ from uuid import uuid4
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
-from .errors import ErrorCode, InvalidArgsError, TargetNotFoundError
+from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
 from .session_manager import read_sanitized_page_info
+from .snapshot_delta import assign_stable_refs, can_compute_delta, compute_snapshot_delta
 from .state_store import ProfileStateStore
 
 INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
@@ -393,6 +394,7 @@ async def capture_ax_snapshot(
     page_tab_count: int = 1,
     timeout: float = 8.0,
     clock: Clock | None = None,
+    previous_snapshot: SnapshotPayload | None = None,
 ) -> SnapshotPayload:
     """Build a compact zero-Runtime.enable AX snapshot with exact CSS bounds for `@eN` actions."""
     if max_elements <= 0 or max_elements > 500:
@@ -431,7 +433,7 @@ async def capture_ax_snapshot(
                     timeout=min(4.0, timeout),
                 )
                 return fid, [n for n in (res.get("nodes") or ()) if isinstance(n, dict)]
-            except Exception:
+            except (OoneBrowserError, OSError, TimeoutError):
                 if idx == 0:
                     raise
                 return fid, []
@@ -540,6 +542,7 @@ async def capture_ax_snapshot(
                 checked=cand["checked"],
                 expanded=cand["expanded"],
                 frame_id=cand["frame_id"],
+                backend_node_id=int(cand["backend_id"]),
             )
         )
 
@@ -560,7 +563,7 @@ async def capture_ax_snapshot(
                 center_y=round(cy + ch / 2.0, 1),
             )
             parsed_cards.append((card, cb))
-        except Exception:
+        except (TypeError, ValueError, KeyError):
             continue
 
     # Match innermost containing card to AX links/buttons lacking summary descriptions.
@@ -609,7 +612,7 @@ async def capture_ax_snapshot(
                 center_x=round(ix + iw / 2.0, 1),
                 center_y=round(iy + ih / 2.0, 1),
             )
-        except Exception:
+        except (TypeError, ValueError, KeyError):
             continue
         if not include_offscreen and not _is_in_viewport(ib, vp_w, vp_h):
             offscreen_count += 1
@@ -673,15 +676,25 @@ async def capture_ax_snapshot(
     else:
         elements.sort(key=_visual_order_key)
 
-    for idx, el in enumerate(elements, start=1):
-        el.ref = f"@e{idx}"
-
     now_utc = ensure_utc(clk.now()).isoformat()
+    target_id = str(session.tab_id or "")
     url_clean = redact_url(str(page_info.get("url") or ""))
     url_fp = str(page_info.get("url_fingerprint") or "")
     title_clean = redact_text(str(page_info.get("title") or ""))
     scroll_x = float(page_info.get("scroll_x") or 0.0)
     scroll_y = float(page_info.get("scroll_y") or 0.0)
+
+    delta_eligible, _ = can_compute_delta(
+        target_id=target_id,
+        url_fingerprint=url_fp,
+        previous_snapshot=previous_snapshot,
+    )
+    if delta_eligible and previous_snapshot is not None:
+        assign_stable_refs(elements, previous_snapshot)
+    else:
+        for idx, el in enumerate(elements, start=1):
+            el.ref = f"@e{idx}"
+
     compact_text = _format_compact_snapshot(
         url=url_clean,
         title=title_clean,
@@ -694,7 +707,7 @@ async def capture_ax_snapshot(
     )
     return SnapshotPayload(
         snapshot_id=f"snap_{uuid4().hex[:10]}",
-        target_id=str(session.tab_id or ""),
+        target_id=target_id,
         url=url_clean,
         url_fingerprint=url_fp,
         title=title_clean,
@@ -714,11 +727,34 @@ def serialize_snapshot_output(
     payload: SnapshotPayload,
     *,
     include_elements: bool = False,
+    previous_snapshot: SnapshotPayload | None = None,
+    since_requested: str | None = None,
 ) -> dict[str, Any]:
-    """Return token-efficient snapshot dict (omitting redundant `elements` array by default)."""
-    if include_elements:
-        return payload.model_dump()
-    return payload.model_dump(exclude={"elements"})
+    """Return token-efficient snapshot dict (full compact or incremental `--since` delta)."""
+    out = payload.model_dump() if include_elements else payload.model_dump(exclude={"elements"})
+    if not since_requested:
+        return out
+
+    eligible, fallback_reason = can_compute_delta(
+        target_id=payload.target_id,
+        url_fingerprint=payload.url_fingerprint,
+        previous_snapshot=previous_snapshot,
+    )
+    if eligible and previous_snapshot is not None:
+        delta_meta, delta_text = compute_snapshot_delta(payload, previous_snapshot)
+        out["text"] = delta_text
+        out["delta_mode"] = True
+        out["base_snapshot_id"] = previous_snapshot.snapshot_id
+        out["delta"] = delta_meta
+        return out
+
+    out["delta_mode"] = False
+    out["delta"] = {
+        "mode": "full_fallback",
+        "requested_since": str(since_requested),
+        "fallback_reason": fallback_reason or "snapshot_not_found",
+    }
+    return out
 
 
 def normalize_ref_token(ref: str) -> str:

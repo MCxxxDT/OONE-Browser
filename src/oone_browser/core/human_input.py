@@ -11,7 +11,7 @@ import random
 import sys
 from typing import Any, Literal
 
-from ..errors import InvalidArgsError
+from ..errors import InvalidArgsError, OoneBrowserError
 from .clock import Clock, DEFAULT_CLOCK
 from .pacing import gauss_delay
 from .transport import RawCdpSession
@@ -306,19 +306,19 @@ class HumanInput:
             try:
                 await self._dispatch_input("Emulation.setFocusEmulationEnabled", {"enabled": True})
                 emulation_enabled = True
-            except Exception:
+            except (OoneBrowserError, OSError, TimeoutError):
                 pass
 
         try:
             if self._should_activate_hidden_tab() and self._session.tab_id:
                 try:
                     vis = await self._session.evaluate_isolated("document.visibilityState")
-                except Exception:
+                except (OoneBrowserError, OSError, TimeoutError):
                     vis = None
                 if str(vis or "").strip().lower() == "hidden":
                     try:
                         await self._session.activate_tab()
-                    except Exception:
+                    except (OoneBrowserError, OSError, TimeoutError):
                         pass
             yield
         finally:
@@ -335,7 +335,7 @@ class HumanInput:
                         session_id=self._session.sid,
                         timeout=cleanup_timeout,
                     )
-                except Exception:
+                except (OoneBrowserError, OSError, TimeoutError):
                     pass
 
     async def move(self, x: float, y: float) -> tuple[float, float]:

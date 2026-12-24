@@ -46,7 +46,7 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
     installed_ver = "unknown"
     try:
         installed_ver = importlib.metadata.version("mcp")
-    except Exception:
+    except (importlib.metadata.PackageNotFoundError, OSError):
         pass
 
     server_cls = None
@@ -61,7 +61,7 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
             if candidate is not None:
                 server_cls = candidate
                 break
-        except Exception as exc:
+        except (ImportError, AttributeError) as exc:
             last_err = exc
 
     if server_cls is None:
@@ -82,7 +82,7 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
         types_mod = importlib.import_module("mcp.types")
         text_content_cls = getattr(types_mod, "TextContent", None)
         image_content_cls = getattr(types_mod, "ImageContent", None)
-    except Exception:
+    except (ImportError, AttributeError):
         pass
     return server_cls, text_content_cls, image_content_cls
 

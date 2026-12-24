@@ -1,0 +1,261 @@
+"""Control gate (pause/resume/abort/await-resume) and native overlay domain service mixin."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+from ..errors import ControlBlockedError, ErrorCode
+from ..hooks import enforce_control_gate
+from ..models import CommandResponse, OwnershipMode, WindowVisibilityState
+
+
+class ControlServiceMixin:
+    """Manual takeover gate (`pause`/`resume`/`abort`/`await_resume`) and zero-DOM overlay control."""
+
+    def _resolve_overlay_target_pids(self: Any, profile: str, cdp_port: int) -> list[int]:
+        state = self.get_store(profile).load_state()
+        pids: set[int] = {int(p) for p in state.owned_pids if int(p) > 0}
+        if cdp_port > 0:
+            try:
+                pids.update(int(p) for p in self._listening_pids_fn(cdp_port) if int(p) > 0)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                pass
+        return sorted(pids)
+
+    def _push_overlay_viewport(self: Any, profile: str, viewport: Any) -> None:
+        if isinstance(viewport, dict):
+            w = float(viewport.get("width") or 0.0)
+            h = float(viewport.get("height") or 0.0)
+            dpr = float(viewport.get("device_scale_factor") or 1.0)
+            if w > 0 and h > 0:
+                self._overlay.notify_viewport(profile, width=w, height=h, device_scale_factor=dpr)
+
+    async def _wait_until_resumed_unlocked(
+        self: Any,
+        *,
+        profile: str,
+        cdp_http: str | None = None,
+        port: int | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 0.2,
+    ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
+        """Wait quietly (zero LLM tokens, outside action.lock) until user hands control back."""
+        store = self.get_store(profile)
+        gate = self._control_gate_for(store)
+        total_wait = max(0.2, float(timeout))
+        step = max(0.05, float(poll_interval))
+        deadline = float(self._clock.monotonic()) + total_wait
+        wall_elapsed = 0.0
+        waited = 0.0
+        last_lease_ping = -999.0
+
+        try:
+            while True:
+                now_mono = time.monotonic()
+                if (now_mono - last_lease_ping) >= 2.0:
+                    self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=12.0)
+                    last_lease_ping = now_mono
+                try:
+                    await enforce_control_gate(gate, profile=profile, command="await_resume")
+                    break
+                except ControlBlockedError as exc:
+                    if exc.code == ErrorCode.EXECUTION_ABORTED:
+                        raise
+                    if float(self._clock.monotonic()) >= deadline or wall_elapsed >= total_wait:
+                        st_data, vis, own = await self._sessions.status(
+                            profile=profile, cdp_http=cdp_http, port=port
+                        )
+                        return (
+                            {
+                                "resumed": False,
+                                "still_paused": True,
+                                "waited_seconds": round(waited, 2),
+                                "control_reason": exc.message,
+                                "current_page": {
+                                    "url": st_data.get("url", ""),
+                                    "title": st_data.get("title", ""),
+                                    "viewport": st_data.get("viewport"),
+                                    "page_tab_count": st_data.get("page_tab_count", 0),
+                                    "window_count": st_data.get("window_count", 0),
+                                },
+                            },
+                            vis,
+                            own,
+                        )
+                    before_mono = float(self._clock.monotonic())
+                    await self._sleep_fn(step)
+                    after_mono = float(self._clock.monotonic())
+                    dt = (after_mono - before_mono) if after_mono > before_mono else step
+                    waited += dt
+                    if after_mono <= before_mono:
+                        wall_elapsed += step
+        finally:
+            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=3.0)
+
+        st_data, vis, own = await self._sessions.status(
+            profile=profile, cdp_http=cdp_http, port=port
+        )
+        return (
+            {
+                "resumed": True,
+                "still_paused": False,
+                "waited_seconds": round(waited, 2),
+                "current_page": {
+                    "target_id": st_data.get("target_id"),
+                    "url": st_data.get("url", ""),
+                    "title": st_data.get("title", ""),
+                    "viewport": st_data.get("viewport"),
+                    "page_tab_count": st_data.get("page_tab_count", 0),
+                    "window_count": st_data.get("window_count", 0),
+                },
+            },
+            vis,
+            own,
+        )
+
+    async def pause(
+        self: Any,
+        *,
+        profile: str = "default",
+        reason: str = "user_takeover",
+    ) -> CommandResponse:
+        """Mark profile control gate as paused (user manual intervention)."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("paused", reason=reason)
+            self._overlay.notify_control(profile, "paused", reason=reason)
+            self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=30.0)
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="pause", profile=profile, use_lock=False, fn=_op)
+
+    async def resume(
+        self: Any,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Hand control back to Agent by restoring control gate to running."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("running", reason="")
+            self._overlay.notify_control(profile, "running", reason="")
+            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="resume", profile=profile, use_lock=False, fn=_op)
+
+    async def abort(
+        self: Any,
+        *,
+        profile: str = "default",
+        reason: str = "user_aborted",
+    ) -> CommandResponse:
+        """Immediately abort active/waiting Agent operations on this profile."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("aborted", reason=reason)
+            self._overlay.notify_control(profile, "aborted", reason=reason)
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="abort", profile=profile, use_lock=False, fn=_op)
+
+    async def await_resume(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        timeout: float = 600.0,
+    ) -> CommandResponse:
+        """Wait quietly without consuming LLM tokens until user clicks resume or aborts."""
+        async def _op():
+            data, vis, own = await self._wait_until_resumed_unlocked(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                timeout=timeout,
+            )
+            cur_page = data.get("current_page") or {}
+            data["page_tab_count"] = int(cur_page.get("page_tab_count") or 0)
+            data["window_count"] = int(cur_page.get("window_count") or 0)
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="await_resume", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_start(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        auto_takeover_on_click: bool = True,
+    ) -> CommandResponse:
+        """Start (or re-attach) the OS-native zero-DOM-injection overlay for the active browser."""
+        async def _op():
+            st_data, vis, own = await self._sessions.status(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            cdp_port_val = int(st_data.get("cdp_port") or 0)
+            target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+            ov = await asyncio.to_thread(
+                self._overlay.start,
+                profile=profile,
+                cdp_port=cdp_port_val,
+                target_pids=target_pids,
+                auto_takeover_on_click=auto_takeover_on_click,
+            )
+            self._push_overlay_viewport(profile, st_data.get("viewport"))
+            return ov, vis, own, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_status(
+        self: Any,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Inspect native overlay status and platform capabilities."""
+        async def _op():
+            state = self.get_store(profile).load_state()
+            ov = await asyncio.to_thread(self._overlay.status, profile)
+            return ov, "unknown", state.ownership, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_stop(
+        self: Any,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Stop the OS-native overlay helper without closing the browser."""
+        async def _op():
+            state = self.get_store(profile).load_state()
+            ov = await asyncio.to_thread(self._overlay.stop, profile)
+            return ov, "unknown", state.ownership, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)

@@ -128,7 +128,7 @@ class ActionExecutor:
         try:
             targets = await session.get_page_targets()
             return [str(t.get("targetId") or "") for t in targets if t.get("targetId")]
-        except Exception:
+        except (OoneBrowserError, OSError, TimeoutError):
             return []
 
     async def _apply_pre_pace(

@@ -376,7 +376,7 @@ class RecipeStore:
             )
         try:
             return RecipeDefinition.model_validate_json(target.read_text(encoding="utf-8"))
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             raise InvalidArgsError(f"Corrupted recipe '{name}': {exc}") from exc
 
     def list_recipes(self) -> list[dict[str, Any]]:

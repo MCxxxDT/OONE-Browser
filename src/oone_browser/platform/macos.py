@@ -16,6 +16,7 @@ from .base import (
     extract_cdp_port_from_cmdline,
     extract_user_data_dir_from_cmdline,
 )
+from .ports import resolve_port_pids
 
 
 def _run_cmd_text(argv: list[str], *, timeout: float = 3.0) -> tuple[int, str]:
@@ -30,7 +31,7 @@ def _run_cmd_text(argv: list[str], *, timeout: float = 3.0) -> tuple[int, str]:
             check=False,
         )
         return int(cp.returncode), (cp.stdout or "").strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return -1, ""
 
 
@@ -57,13 +58,7 @@ class MacOSPlatformAdapter:
         return 0
 
     def _resolve_pids(self, port: int, pids: set[int] | None) -> set[int]:
-        if pids is not None:
-            return set(pids)
-        if self._listening_pids_fn is not None:
-            return set(self._listening_pids_fn(port))
-        from ..core.window_host import listening_pids_on_port
-
-        return listening_pids_on_port(port)
+        return resolve_port_pids(port, pids, self._listening_pids_fn)
 
     def find_profile_browser_processes(self, profile_dir: Path) -> list[ProfileProcessInfo]:
         rc, out = self._run_cmd_fn(["ps", "-ax", "-o", "pid=,command="])

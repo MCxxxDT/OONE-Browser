@@ -10,7 +10,7 @@ from typing import Any
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_url
 from .core.transport import RawCdpSession
-from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, TargetNotFoundError
+from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .paths import BrowserPaths
 from .session_manager import read_page_fence
 from .snapshot import resolve_ref_target
@@ -156,7 +156,7 @@ async def configure_download_directory(
             },
             timeout=timeout,
         )
-    except Exception:
+    except (OoneBrowserError, OSError, TimeoutError):
         await session.send(
             "Browser.setDownloadBehavior",
             {
