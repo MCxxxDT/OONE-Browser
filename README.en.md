@@ -70,6 +70,18 @@ Honest version, including where OONE loses:
 | Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
 | License | Source-available, non-commercial | Apache-2.0 | MIT repo, closed browser | Apache-2.0 | Apache-2.0 |
 
+### Five hard metrics
+
+OONE numbers are measured locally; competitor figures are vendor-reported or inferred from architecture. More stars is better.
+
+| Metric | OONE | agent-browser | ego(lite) | DevTools MCP | Playwright MCP | browser-use | Stagehand |
+|---|---|---|---|---|---|---|---|
+| Anti-detection | ★★★★★ own-account scenario: stock browser, real login state, no automation flag, human pacing, zero Runtime.enable (bulk stranger-site scraping is not the target; no proxy/fingerprint rotation) | ★★★ Chrome for Testing is recognizable | ★★★★ real browser + inherited login, custom Chromium fingerprint | ★★★ Puppeteer, webdriver flag | ★★☆ bundled engines, fresh profile | ★★★★☆ cloud stealth + residential proxies + CAPTCHA | ★★★☆ cloud stealth |
+| Accuracy | ★★★★☆ visual-order snapshot, disabled/hit-test guards, result verification | ★★★★ AX refs + hints + delta | ★★★★☆ kernel snapshot + locators | ★★★☆ debugging-first | ★★★★☆ auto-wait/assert | ★★★ model-driven, variable | ★★★★ real selectors + cache |
+| Responsiveness | ★★★★☆ click-to-stop, double-Esc, zero-token wait; pacing is deliberate | ★★★ fast daemon, no takeover | ★★★★ parallel Spaces | ★★☆ heavy round trips | ★★★ CLI mode helps | ★★☆ model decision per step | ★★★ cache hits are fast |
+| Token cost | ★★★★ ~4.4KB snapshot (72 elements), recipe replay 0 tokens | ★★★★☆ minimal snapshot + delta | ★★★★★ vendor: 200–400 tokens/page | ★★ ~7,900 tokens of tool context by default | ★★★ heavy AX, CLI mode lighter | ★★ decision + probing every step | ★★★ LLM per step, cache exempt |
+| Speed | ★★★ ~130ms CLI start, ~217ms snapshot, ~327ms 3-step batch | ★★★★ Rust binary + daemon | ★★★★ kernel-direct scripting | ★★★ mature, many round trips | ★★★★ engine-level | ★★☆ model-bound | ★★★ native CDP |
+
 If you need a debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
 
 ## Safety model
