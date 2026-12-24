@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from collections.abc import Sequence
 from contextlib import suppress
 import json
@@ -19,6 +18,7 @@ from .command_registry import (
     IDEMPOTENT_DAEMON_METHODS,
     extract_cli_dispatch_params,
 )
+from .daemon_client import build_error_envelope_dict, try_daemon_forward_sync
 from .errors import EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
 from .paths import BrowserPaths
 
@@ -366,74 +366,42 @@ def _apply_custom_cli_params(
         params["variables"] = _resolve_recipe_vars(args)
 
 
-async def execute_cli_args(
-    argv: Sequence[str],
+def _prepare_registry_call(
+    args: argparse.Namespace,
     *,
-    service: BrowserService | None = None,
     stdin_text: str | None = None,
-    ndjson_writer: Any = None,
-) -> tuple[CommandResponse, int]:
-    """Parse argv and invoke BrowserService, returning `(CommandResponse, exit_code)`."""
-    parser = build_parser()
-    try:
-        args = parser.parse_args(list(argv))
-    except InvalidArgsError as exc:
-        return _error_response("cli", "default", exc)
-
-    paths = BrowserPaths(data_dir=args.data_dir)
-    use_daemon = service is None and not bool(args.no_daemon)
-    _lazy_svc: BrowserService | None = service
-
-    def _get_service() -> BrowserService:
-        nonlocal _lazy_svc
-        if _lazy_svc is None:
-            from .service import BrowserService
-
-            _lazy_svc = BrowserService(paths=paths)
-        return _lazy_svc
-
-    fast_flag: bool | None = True if args.fast else None
-    cmd = str(args.command)
-    on_pause = str(args.on_pause)
-    pause_wait_timeout = float(args.pause_wait_timeout)
-    dialog_policy: str | None = str(args.dialog_policy) if getattr(args, "dialog_policy", None) else None
-
-    async def _dispatch(method: str, params: dict[str, Any]) -> CommandResponse:
-        if dialog_policy is not None and method in DIALOG_POLICY_METHODS:
-            params = {**params, "dialog_policy": dialog_policy}
-        if use_daemon:
-            extra_wait = float(params.get("timeout", 0.0) or 0.0)
-            forwarded = await _try_daemon_forward(
-                paths,
-                args.profile,
-                method,
-                params,
-                timeout=max(60.0, pause_wait_timeout + 60.0, extra_wait + 60.0),
-            )
-            if forwarded is not None:
-                return forwarded
-        fn = getattr(_get_service(), method)
-        return await fn(**params)
-
-    # 1. Registry-backed service commands (all 29 commands routed through one path).
+) -> tuple[str, dict[str, Any]] | None:
     cli_path = _resolve_cli_spec_path(args)
     spec = COMMAND_BY_CLI_PATH.get(cli_path)
-    if spec is not None:
-        params = extract_cli_dispatch_params(
-            spec,
-            args,
-            fast_flag=fast_flag,
-            on_pause=on_pause,
-            pause_wait_timeout=pause_wait_timeout,
-        )
-        try:
-            _apply_custom_cli_params(cli_path, args, params, stdin_text=stdin_text)
-        except OoneBrowserError as exc:
-            return _error_response(cmd, args.profile, exc)
-        resp = await _dispatch(spec.service_method, params)
-        return resp, _exit_code_for_response(resp)
+    if spec is None:
+        return None
+    fast_flag: bool | None = True if args.fast else None
+    params = extract_cli_dispatch_params(
+        spec,
+        args,
+        fast_flag=fast_flag,
+        on_pause=str(args.on_pause),
+        pause_wait_timeout=float(args.pause_wait_timeout),
+    )
+    _apply_custom_cli_params(cli_path, args, params, stdin_text=stdin_text)
+    dialog_policy: str | None = str(args.dialog_policy) if getattr(args, "dialog_policy", None) else None
+    if dialog_policy is not None and spec.service_method in DIALOG_POLICY_METHODS:
+        params["dialog_policy"] = dialog_policy
+    return spec.service_method, params
 
-    # 2. CLI-only lifecycle & streaming commands (`daemon`, `watch`, `mcp`).
+
+def _daemon_rpc_timeout(args: argparse.Namespace, params: dict[str, Any]) -> float:
+    extra_wait = float(params.get("timeout", 0.0) or 0.0)
+    return max(60.0, float(args.pause_wait_timeout) + 60.0, extra_wait + 60.0)
+
+
+async def _execute_cli_only_command(
+    cmd: str,
+    args: argparse.Namespace,
+    paths: BrowserPaths,
+    get_service: Any,
+    ndjson_writer: Any,
+) -> tuple[CommandResponse, int]:
     if cmd == "daemon":
         from .daemon import ensure_daemon_running, ping_daemon, stop_daemon
         from .models import CommandResponse
@@ -460,7 +428,7 @@ async def execute_cli_args(
                 stream.write(ev.model_dump_json() + "\n")
                 stream.flush()
 
-        resp = await _get_service().watch(
+        resp = await get_service().watch(
             profile=args.profile,
             cdp_http=args.cdp_http,
             port=args.port,
@@ -486,7 +454,7 @@ async def execute_cli_args(
         from .models import CommandResponse
 
         try:
-            run_mcp_stdio(_get_service())
+            run_mcp_stdio(get_service())
             resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
             return resp, _exit_code_for_response(resp)
         except OoneBrowserError as exc:
@@ -503,26 +471,153 @@ async def execute_cli_args(
     return resp, _exit_code_for_response(resp)
 
 
+async def _execute_parsed_args(
+    args: argparse.Namespace,
+    *,
+    service: BrowserService | None = None,
+    stdin_text: str | None = None,
+    ndjson_writer: Any = None,
+    prepared_registry: tuple[str, dict[str, Any]] | None = None,
+    skip_daemon: bool = False,
+) -> tuple[CommandResponse, int]:
+    paths = BrowserPaths(data_dir=args.data_dir)
+    use_daemon = service is None and not bool(args.no_daemon) and not skip_daemon
+    _lazy_svc: BrowserService | None = service
+
+    def _get_service() -> BrowserService:
+        nonlocal _lazy_svc
+        if _lazy_svc is None:
+            from .service import BrowserService
+
+            _lazy_svc = BrowserService(paths=paths)
+        return _lazy_svc
+
+    cmd = str(args.command)
+    reg = prepared_registry
+    if reg is None:
+        try:
+            reg = _prepare_registry_call(args, stdin_text=stdin_text)
+        except OoneBrowserError as exc:
+            return _error_response(cmd, args.profile, exc)
+
+    if reg is not None:
+        method, params = reg
+        if use_daemon:
+            forwarded = await _try_daemon_forward(
+                paths,
+                args.profile,
+                method,
+                params,
+                timeout=_daemon_rpc_timeout(args, params),
+            )
+            if forwarded is not None:
+                return forwarded, _exit_code_for_response(forwarded)
+        fn = getattr(_get_service(), method)
+        resp = await fn(**params)
+        return resp, _exit_code_for_response(resp)
+
+    return await _execute_cli_only_command(cmd, args, paths, _get_service, ndjson_writer)
+
+
+async def execute_cli_args(
+    argv: Sequence[str],
+    *,
+    service: BrowserService | None = None,
+    stdin_text: str | None = None,
+    ndjson_writer: Any = None,
+) -> tuple[CommandResponse, int]:
+    """Parse argv and invoke BrowserService, returning `(CommandResponse, exit_code)`."""
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv))
+    except InvalidArgsError as exc:
+        return _error_response("cli", "default", exc)
+    return await _execute_parsed_args(args, service=service, stdin_text=stdin_text, ndjson_writer=ndjson_writer)
+
+
+def _write_json_dict(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Console script entry point printing a single UTF-8 JSON envelope."""
     _ensure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    try:
-        resp, code = asyncio.run(execute_cli_args(raw_argv))
-    except KeyboardInterrupt:
-        from .models import CommandResponse, ErrorPayload
 
-        resp = CommandResponse(
-            ok=False,
-            command="cli",
-            profile="default",
-            error=ErrorPayload(
-                code=ErrorCode.EXECUTION_ABORTED.value,
-                message="Interrupted by user.",
-                recoverable=True,
-            ),
+    # Ultra-fast path for `--version`: skips argparse construction, asyncio, and pydantic.
+    if len(raw_argv) == 1 and raw_argv[0] == "--version":
+        sys.stdout.write(f"oone-browser {__version__}\n")
+        sys.stdout.flush()
+        return 0
+
+    try:
+        args = build_parser().parse_args(raw_argv)
+    except InvalidArgsError as exc:
+        err_dict, code = build_error_envelope_dict(
+            "cli",
+            "default",
+            code=exc.code,
+            message=exc.message,
+            recoverable=exc.recoverable,
+            details=exc.details,
         )
-        code = 130
+        _write_json_dict(err_dict)
+        return code
+
+    # Stdlib-only sync fast-path when a profile daemon is running (skips asyncio + pydantic).
+    prepared: tuple[str, dict[str, Any]] | None = None
+    skip_daemon_async = False
+    try:
+        prepared = _prepare_registry_call(args)
+    except OoneBrowserError as exc:
+        err_dict, code = build_error_envelope_dict(
+            str(args.command),
+            str(args.profile),
+            code=exc.code,
+            message=exc.message,
+            recoverable=exc.recoverable,
+            details=exc.details,
+        )
+        _write_json_dict(err_dict)
+        return code
+
+    if prepared is not None and not bool(args.no_daemon):
+        method, params = prepared
+        paths = BrowserPaths(data_dir=args.data_dir)
+        sync_hit = try_daemon_forward_sync(
+            paths,
+            str(args.profile),
+            method,
+            params,
+            timeout=_daemon_rpc_timeout(args, params),
+        )
+        if sync_hit is not None:
+            resp_dict, code = sync_hit
+            _write_json_dict(resp_dict)
+            return code
+        skip_daemon_async = True
+
+    import asyncio
+
+    try:
+        resp, code = asyncio.run(
+            _execute_parsed_args(
+                args,
+                prepared_registry=prepared,
+                skip_daemon=skip_daemon_async,
+            )
+        )
+    except KeyboardInterrupt:
+        err_dict, code = build_error_envelope_dict(
+            "cli",
+            "default",
+            code=ErrorCode.EXECUTION_ABORTED,
+            message="Interrupted by user.",
+            recoverable=True,
+        )
+        _write_json_dict(err_dict)
+        return 130
     sys.stdout.write(resp.model_dump_json() + "\n")
     sys.stdout.flush()
     return code
