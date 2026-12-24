@@ -8,7 +8,6 @@ from contextlib import suppress
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 from typing import Any
@@ -19,9 +18,15 @@ import httpx
 from ..errors import OoneBrowserError
 from ..models import BrowserPreflightResult, WindowVisibilityState
 from ..platform import PlatformAdapter, ProfileProcessInfo, get_platform_adapter
-from ..platform.base import cmdline_matches_profile_dir, extract_cdp_port_from_cmdline
 from ..platform.ports import listening_pids_on_port
 from .clock import Clock, DEFAULT_CLOCK
+from .process_identity import (
+    inspect_pid_identity as inspect_pid_identity,
+    is_pid_alive as _is_pid_alive,
+    signal_pid_sync as _signal_pid_sync,
+    verify_pid_matches_browser_profile,
+    verify_pid_matches_overlay as verify_pid_matches_overlay,
+)
 from .transport import RawCdpSession, discover_cdp_version
 
 # Standard non-fingerprinting background keep-alive flags so unfocused windows do not
@@ -299,252 +304,6 @@ def _spawn_detached_browser(
     else:
         proc = subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
     return getattr(proc, "pid", None), proc
-
-
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        handle = None
-        kernel32 = None
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-
-            access = 0x00100000 | 0x1000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-            handle = kernel32.OpenProcess(access, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
-            exit_code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return exit_code.value == 259  # STILL_ACTIVE
-        except (OSError, AttributeError, ValueError, TypeError):
-            return False
-        finally:
-            if kernel32 is not None and handle:
-                with suppress(Exception):
-                    kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-_BROWSER_PROCESS_NAME_TOKENS: tuple[str, ...] = (
-    "chrome",
-    "msedge",
-    "edge",
-    "brave",
-    "chromium",
-    "arc",
-)
-
-
-def inspect_pid_identity(pid: int) -> tuple[str, str] | None:
-    """Inspect a live OS PID's `(process_name_lower, full_command_line)` across Linux/macOS/Windows.
-
-    Returns None when the process does not exist or cannot be verified (callers must fail closed).
-    """
-    pid_int = int(pid)
-    if pid_int <= 0:
-        return None
-
-    if os.name == "nt":
-        exe_name = ""
-        handle = None
-        kernel32 = None
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.QueryFullProcessImageNameW.argtypes = [
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.LPWSTR,
-                ctypes.POINTER(wintypes.DWORD),
-            ]
-            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-
-            handle = kernel32.OpenProcess(0x1000, False, pid_int)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if handle:
-                size = wintypes.DWORD(1024)
-                buf = ctypes.create_unicode_buffer(1024)
-                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                    exe_name = Path(buf.value).name.lower()
-        except (OSError, AttributeError, ValueError, TypeError):
-            exe_name = ""
-        finally:
-            if kernel32 is not None and handle:
-                with suppress(Exception):
-                    kernel32.CloseHandle(handle)
-
-        # Query full CommandLine via single-PID CIM lookup so reused PIDs are never misidentified.
-        import json as _json
-
-        ps_cmd = (
-            f"Get-CimInstance Win32_Process -Filter \"ProcessId={pid_int}\" "
-            "| Select-Object Name,CommandLine | ConvertTo-Json -Depth 2 -Compress"
-        )
-        try:
-            out = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).strip()
-            if out:
-                parsed = _json.loads(out)
-                if isinstance(parsed, list) and parsed:
-                    parsed = parsed[0]
-                if isinstance(parsed, dict):
-                    name = str(parsed.get("Name") or exe_name).strip().lower()
-                    cmdline = str(parsed.get("CommandLine") or "").strip()
-                    if name or cmdline:
-                        return name, cmdline
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-            pass
-        return (exe_name, "") if exe_name else None
-
-    proc_dir = Path("/proc") / str(pid_int)
-    if proc_dir.is_dir():
-        try:
-            comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
-            raw_cmd = (proc_dir / "cmdline").read_bytes()
-            cmdline = " ".join(part.decode("utf-8", errors="ignore") for part in raw_cmd.split(b"\x00") if part)
-            if not comm and not cmdline:
-                return None
-            return comm, cmdline
-        except OSError:
-            return None
-
-    try:
-        out = subprocess.check_output(
-            ["ps", "-p", str(pid_int), "-o", "comm=,command="],
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=2,
-        ).strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if not out:
-        return None
-    first_line = out.splitlines()[0].strip()
-    parts = first_line.split(None, 1)
-    if not parts:
-        return None
-    comm = Path(parts[0]).name.lower()
-    cmdline = parts[1] if len(parts) > 1 else parts[0]
-    return comm, cmdline
-
-
-def verify_pid_matches_browser_profile(
-    pid: int,
-    *,
-    profile_dir: Path | None = None,
-    cdp_port: int | None = None,
-    allow_port_only: bool = False,
-    identity_fn: Callable[[int], tuple[str, str] | None] | None = None,
-) -> bool:
-    """Verify a persisted PID still belongs to the expected Chromium browser/profile before killing."""
-    probe = identity_fn or inspect_pid_identity
-    ident = probe(int(pid))
-    if ident is None:
-        return False
-    name, cmdline = ident
-    name_low = str(name or "").lower()
-    cmd_str = str(cmdline or "")
-    exe_from_cmd = Path(cmd_str.split()[0].strip('"').strip("'")).name.lower() if cmd_str.split() else ""
-    is_browser = any(tok in name_low or tok in exe_from_cmd for tok in _BROWSER_PROCESS_NAME_TOKENS)
-    if not is_browser:
-        return False
-    if not cmd_str:
-        return False
-    if profile_dir is not None and cmdline_matches_profile_dir(
-        cmd_str,
-        profile_dir,
-        case_insensitive=(os.name == "nt"),
-    ):
-        return True
-    if allow_port_only and cdp_port is not None and int(cdp_port) > 0:
-        if extract_cdp_port_from_cmdline(cmd_str) == int(cdp_port):
-            return True
-    return False
-
-
-def verify_pid_matches_overlay(
-    pid: int,
-    profile: str,
-    *,
-    identity_fn: Callable[[int], tuple[str, str] | None] | None = None,
-) -> bool:
-    """Verify a persisted overlay helper PID still belongs to OONE Browser's overlay helper before killing."""
-    probe = identity_fn or inspect_pid_identity
-    ident = probe(int(pid))
-    if ident is None:
-        return False
-    name, cmdline = ident
-    combined = f"{name} {cmdline}".lower()
-    is_oone_overlay = (
-        "oone_browser.overlay" in combined
-        or "oone-overlay-" in combined
-        or "windows_overlay" in combined
-    )
-    if not is_oone_overlay:
-        return False
-    if "--profile" in cmdline and profile:
-        tokens = cmdline.split()
-        for idx, tok in enumerate(tokens):
-            if tok == "--profile" and idx + 1 < len(tokens):
-                if tokens[idx + 1].strip('"').strip("'") != profile:
-                    return False
-            elif tok.startswith("--profile="):
-                if tok.split("=", 1)[1].strip('"').strip("'") != profile:
-                    return False
-    return True
-
-
-def _signal_pid_sync(pid: int, *, force: bool) -> None:
-    if pid <= 0:
-        return
-    if os.name == "nt":
-        args = ["taskkill", "/PID", str(pid), "/T"]
-        if force:
-            args.append("/F")
-        with suppress(Exception):
-            subprocess.run(
-                args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        return
-    sig = signal.SIGKILL if force else signal.SIGTERM
-    with suppress(OSError):
-        os.kill(pid, sig)
 
 
 class ChromeWindowHost:
@@ -856,6 +615,91 @@ class ChromeWindowHost:
                 proc.wait(timeout=0)
         self._owned_procs = still_running
 
+    async def _graceful_browser_close(
+        self,
+        session: RawCdpSession,
+        target_pids: set[int],
+        grace: float,
+    ) -> None:
+        with suppress(Exception):
+            await session.send("Browser.close", timeout=min(1.5, grace) if grace > 0 else 0.5)
+        with suppress(Exception):
+            await session.close()
+
+        deadline = float(self._clock.monotonic()) + grace
+        wall_elapsed = 0.0
+        while grace > 0 and float(self._clock.monotonic()) < deadline and wall_elapsed < grace:
+            self._reap_owned_procs()
+            alive_owned = [pid for pid in target_pids if await asyncio.to_thread(_is_pid_alive, pid)]
+            if not alive_owned and not self._owned_procs:
+                break
+            before_mono = float(self._clock.monotonic())
+            await self._sleep_fn(0.1)
+            if float(self._clock.monotonic()) <= before_mono:
+                wall_elapsed += 0.1
+
+    async def _verify_shutdown_pids(
+        self,
+        target_pids: set[int],
+        *,
+        include_external: bool,
+    ) -> tuple[set[int], set[int]]:
+        in_memory_pids = {int(proc.pid) for proc in self._owned_procs if proc.pid}
+        verified: set[int] = set()
+        skipped: set[int] = set()
+        for pid in sorted(target_pids):
+            if pid in in_memory_pids:
+                verified.add(pid)
+                continue
+            if not await asyncio.to_thread(_is_pid_alive, pid):
+                continue
+            matches = await asyncio.to_thread(
+                verify_pid_matches_browser_profile,
+                pid,
+                profile_dir=self._profile_dir,
+                cdp_port=self._cdp_port,
+                allow_port_only=include_external,
+                identity_fn=self._pid_identity_fn,
+            )
+            (verified if matches else skipped).add(pid)
+        return verified, skipped
+
+    async def _terminate_verified_pids(
+        self,
+        verified_pids: set[int],
+        *,
+        force: bool,
+        grace: float,
+    ) -> set[int]:
+        terminated: set[int] = set()
+        if not force:
+            for proc in list(self._owned_procs):
+                with suppress(Exception):
+                    proc.terminate()
+                    if proc.pid:
+                        terminated.add(int(proc.pid))
+            for pid in sorted(verified_pids):
+                if await asyncio.to_thread(_is_pid_alive, pid):
+                    await asyncio.to_thread(_signal_pid_sync, pid, force=False)
+                    terminated.add(pid)
+            term_wait = min(1.0, grace)
+            if term_wait > 0 and (self._owned_procs or verified_pids):
+                await self._sleep_fn(term_wait)
+                self._reap_owned_procs()
+
+        for proc in list(self._owned_procs):
+            with suppress(Exception):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=1.0)
+                if proc.pid:
+                    terminated.add(int(proc.pid))
+        for pid in sorted(verified_pids):
+            if await asyncio.to_thread(_is_pid_alive, pid):
+                await asyncio.to_thread(_signal_pid_sync, pid, force=True)
+                terminated.add(pid)
+        return terminated
+
     async def shutdown(
         self,
         *,
@@ -874,80 +718,13 @@ class ChromeWindowHost:
 
         grace = max(0.0, float(grace_seconds))
         if not force and session is not None and session.is_connected:
-            with suppress(Exception):
-                await session.send(
-                    "Browser.close",
-                    timeout=min(1.5, grace) if grace > 0 else 0.5,
-                )
-            with suppress(Exception):
-                await session.close()
-
-            deadline = float(self._clock.monotonic()) + grace
-            wall_elapsed = 0.0
-            while grace > 0 and float(self._clock.monotonic()) < deadline and wall_elapsed < grace:
-                self._reap_owned_procs()
-                alive_owned = [
-                    pid for pid in target_pids if await asyncio.to_thread(_is_pid_alive, pid)
-                ]
-                if not alive_owned and not self._owned_procs:
-                    break
-                before_mono = float(self._clock.monotonic())
-                await self._sleep_fn(0.1)
-                if float(self._clock.monotonic()) <= before_mono:
-                    wall_elapsed += 0.1
+            await self._graceful_browser_close(session, target_pids, grace)
 
         self._reap_owned_procs()
-        terminated: set[int] = set()
-        skipped_unverified: set[int] = set()
-        in_memory_pids = {int(proc.pid) for proc in self._owned_procs if proc.pid}
-
-        verified_target_pids: set[int] = set()
-        for pid in sorted(target_pids):
-            if pid in in_memory_pids:
-                verified_target_pids.add(pid)
-                continue
-            if not await asyncio.to_thread(_is_pid_alive, pid):
-                continue
-            matches = await asyncio.to_thread(
-                verify_pid_matches_browser_profile,
-                pid,
-                profile_dir=self._profile_dir,
-                cdp_port=self._cdp_port,
-                allow_port_only=include_external,
-                identity_fn=self._pid_identity_fn,
-            )
-            if matches:
-                verified_target_pids.add(pid)
-            else:
-                skipped_unverified.add(pid)
-
-        if not force:
-            for proc in list(self._owned_procs):
-                with suppress(Exception):
-                    proc.terminate()
-                    if proc.pid:
-                        terminated.add(int(proc.pid))
-            for pid in sorted(verified_target_pids):
-                if await asyncio.to_thread(_is_pid_alive, pid):
-                    await asyncio.to_thread(_signal_pid_sync, pid, force=False)
-                    terminated.add(pid)
-            term_wait = min(1.0, grace)
-            if term_wait > 0 and (self._owned_procs or verified_target_pids):
-                await self._sleep_fn(term_wait)
-                self._reap_owned_procs()
-
-        for proc in list(self._owned_procs):
-            with suppress(Exception):
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=1.0)
-                if proc.pid:
-                    terminated.add(int(proc.pid))
-
-        for pid in sorted(verified_target_pids):
-            if await asyncio.to_thread(_is_pid_alive, pid):
-                await asyncio.to_thread(_signal_pid_sync, pid, force=True)
-                terminated.add(pid)
+        verified_pids, skipped_unverified = await self._verify_shutdown_pids(
+            target_pids, include_external=include_external
+        )
+        terminated = await self._terminate_verified_pids(verified_pids, force=force, grace=grace)
 
         self._owned_procs.clear()
         self._owned_pids.clear()
@@ -955,9 +732,7 @@ class ChromeWindowHost:
 
         if self._listening_pids_fn is not None:
             cleanup_orphan_singletons(
-                self._profile_dir,
-                self._cdp_port,
-                listening_pids_fn=self._listening_pids_fn,
+                self._profile_dir, self._cdp_port, listening_pids_fn=self._listening_pids_fn
             )
         else:
             await asyncio.to_thread(cleanup_orphan_singletons, self._profile_dir, self._cdp_port)

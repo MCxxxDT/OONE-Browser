@@ -95,6 +95,86 @@ def _parse_network_event(ev: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+async def _collect_isolated_diagnostics(
+    session: RawCdpSession,
+    *,
+    filter_sub: str,
+    min_status: int,
+    timeout: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    perf_resources: list[dict[str, Any]] = []
+    navigation_timing: list[dict[str, Any]] = []
+    visible_alerts: list[str] = []
+    with suppress(Exception):
+        raw = await session.evaluate_isolated(_PAGE_DIAGNOSTICS_JS, await_promise=False, timeout=timeout)
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            return navigation_timing, perf_resources, visible_alerts
+        diag = json.loads(raw)
+        if not isinstance(diag, dict) or diag.get("kind") != "oone_page_diagnostics":
+            return navigation_timing, perf_resources, visible_alerts
+        navigation_timing = [
+            {
+                "url": redact_url(str(item.get("name") or "")),
+                "type": str(item.get("type") or ""),
+                "status": int(item.get("status") or 0),
+                "duration_ms": int(item.get("duration_ms") or 0),
+                "dom_interactive_ms": int(item.get("dom_interactive_ms") or 0),
+            }
+            for item in (diag.get("navigation") or ())
+            if isinstance(item, dict)
+        ]
+        for item in diag.get("resources") or ():
+            if not isinstance(item, dict):
+                continue
+            u = redact_url(str(item.get("url") or ""))
+            st = int(item.get("status") or 0)
+            if (filter_sub and filter_sub not in u.lower()) or (min_status > 0 and st < min_status):
+                continue
+            perf_resources.append(
+                {
+                    "url": u,
+                    "initiator": str(item.get("initiator") or ""),
+                    "status": st,
+                    "transfer_bytes": int(item.get("transfer_bytes") or 0),
+                    "duration_ms": int(item.get("duration_ms") or 0),
+                }
+            )
+        visible_alerts = [
+            txt[:160]
+            for al in (diag.get("visible_alerts") or ())
+            if (txt := redact_text(str(al or "").strip()))
+        ]
+    return navigation_timing, perf_resources, visible_alerts
+
+
+async def _listen_network_events(
+    session: RawCdpSession,
+    *,
+    listen_seconds: float,
+    clk: Clock,
+    on_event: Any,
+) -> None:
+    queue, unsubscribe = session.subscribe_events(maxsize=512)
+    await session.retain_network_domain()
+    deadline = float(clk.monotonic()) + float(listen_seconds)
+    wall_elapsed = 0.0
+    try:
+        while float(clk.monotonic()) < deadline and wall_elapsed < float(listen_seconds):
+            step = min(0.2, max(0.05, float(listen_seconds) - wall_elapsed))
+            before_mono = float(clk.monotonic())
+            try:
+                ev = await asyncio.wait_for(queue.get(), timeout=step)
+            except TimeoutError:
+                if float(clk.monotonic()) <= before_mono:
+                    wall_elapsed += step
+                continue
+            on_event(ev)
+    finally:
+        unsubscribe()
+        with suppress(Exception):
+            await session.release_network_domain()
+
+
 async def collect_page_logs(
     session: RawCdpSession,
     *,
@@ -132,90 +212,28 @@ async def collect_page_logs(
         if parsed["kind"] == "failed":
             if not parsed.get("url") and rid in req_urls:
                 parsed["url"] = req_urls[rid]
-            if filter_sub and filter_sub not in str(parsed.get("url") or "").lower():
-                return
-            failed_requests.append(parsed)
+            if not filter_sub or filter_sub in str(parsed.get("url") or "").lower():
+                failed_requests.append(parsed)
             return
-        # response
-        if filter_sub and filter_sub not in str(parsed.get("url") or "").lower():
-            return
-        if min_status > 0 and int(parsed.get("status") or 0) < min_status:
+        if (filter_sub and filter_sub not in str(parsed.get("url") or "").lower()) or (
+            min_status > 0 and int(parsed.get("status") or 0) < min_status
+        ):
             return
         network_events.append(parsed)
 
-    # 1. Include any already-buffered session network events from this warm session.
     for buffered_ev in session.events:
         _ingest_raw(buffered_ev)
 
-    # 2. Optionally retain Network.enable (never Runtime/Console/Log.enable!) for a bounded window.
     if listen_seconds > 0:
-        queue, unsubscribe = session.subscribe_events(maxsize=512)
-        await session.retain_network_domain()
-        deadline = float(clk.monotonic()) + float(listen_seconds)
-        wall_elapsed = 0.0
-        try:
-            while float(clk.monotonic()) < deadline and wall_elapsed < float(listen_seconds):
-                step = min(0.2, max(0.05, float(listen_seconds) - wall_elapsed))
-                before_mono = float(clk.monotonic())
-                try:
-                    ev = await asyncio.wait_for(queue.get(), timeout=step)
-                except TimeoutError:
-                    if float(clk.monotonic()) <= before_mono:
-                        wall_elapsed += step
-                    continue
-                _ingest_raw(ev)
-        finally:
-            unsubscribe()
-            with suppress(Exception):
-                await session.release_network_domain()
+        await _listen_network_events(session, listen_seconds=listen_seconds, clk=clk, on_event=_ingest_raw)
 
-    # 3. Capture instant isolated-world performance resources & visible alert banners.
+    navigation_timing: list[dict[str, Any]] = []
     perf_resources: list[dict[str, Any]] = []
     visible_alerts: list[str] = []
-    navigation_timing: list[dict[str, Any]] = []
     if include_resources:
-        with suppress(Exception):
-            raw = await session.evaluate_isolated(
-                _PAGE_DIAGNOSTICS_JS,
-                await_promise=False,
-                timeout=min(3.0, timeout),
-            )
-            if isinstance(raw, str) and raw.startswith("{"):
-                diag = json.loads(raw)
-                if isinstance(diag, dict) and diag.get("kind") == "oone_page_diagnostics":
-                    for item in diag.get("navigation") or ():
-                        if isinstance(item, dict):
-                            navigation_timing.append(
-                                {
-                                    "url": redact_url(str(item.get("name") or "")),
-                                    "type": str(item.get("type") or ""),
-                                    "status": int(item.get("status") or 0),
-                                    "duration_ms": int(item.get("duration_ms") or 0),
-                                    "dom_interactive_ms": int(item.get("dom_interactive_ms") or 0),
-                                }
-                            )
-                    for item in diag.get("resources") or ():
-                        if not isinstance(item, dict):
-                            continue
-                        u = redact_url(str(item.get("url") or ""))
-                        st = int(item.get("status") or 0)
-                        if filter_sub and filter_sub not in u.lower():
-                            continue
-                        if min_status > 0 and st < min_status:
-                            continue
-                        perf_resources.append(
-                            {
-                                "url": u,
-                                "initiator": str(item.get("initiator") or ""),
-                                "status": st,
-                                "transfer_bytes": int(item.get("transfer_bytes") or 0),
-                                "duration_ms": int(item.get("duration_ms") or 0),
-                            }
-                        )
-                    for al in diag.get("visible_alerts") or ():
-                        txt = redact_text(str(al or "").strip())
-                        if txt:
-                            visible_alerts.append(txt[:160])
+        navigation_timing, perf_resources, visible_alerts = await _collect_isolated_diagnostics(
+            session, filter_sub=filter_sub, min_status=min_status, timeout=min(3.0, timeout)
+        )
 
     truncated = len(network_events) > limit or len(perf_resources) > limit or len(failed_requests) > limit
     return {

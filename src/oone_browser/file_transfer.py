@@ -190,6 +190,51 @@ def list_profile_downloads(paths: BrowserPaths, profile: str = "default") -> dic
     return {"download_dir": str(dl_dir), "count": len(entries), "files": entries}
 
 
+def _find_new_download_file(dl_dir: Path, before_files: set[str]) -> dict[str, Any] | None:
+    current_files = [
+        p
+        for p in dl_dir.iterdir()
+        if p.is_file() and not p.name.endswith((".crdownload", ".tmp")) and p.name not in before_files
+    ]
+    if not current_files:
+        return None
+    newest = max(current_files, key=lambda p: p.stat().st_mtime)
+    return {
+        "completed": True,
+        "download_dir": str(dl_dir),
+        "path": str(newest),
+        "suggested_filename": newest.name,
+        "size_bytes": int(newest.stat().st_size),
+        "source": "filesystem",
+    }
+
+
+def _finalize_cdp_download(dl_dir: Path, guid: str, meta: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    suggested = str(meta.get("suggested_filename") or "")
+    final_path = dl_dir / suggested if suggested and (dl_dir / suggested).is_file() else None
+    if final_path is None and guid and (dl_dir / guid).is_file():
+        guid_path = dl_dir / guid
+        if suggested:
+            renamed = dl_dir / Path(suggested).name
+            with suppress(OSError):
+                guid_path.replace(renamed)
+                final_path = renamed
+        if final_path is None:
+            final_path = guid_path
+    if final_path is None:
+        final_path = dl_dir / (suggested or guid or "download")
+    size = int(final_path.stat().st_size) if final_path.is_file() else int(params.get("receivedBytes") or 0)
+    return {
+        "completed": True,
+        "download_dir": str(dl_dir),
+        "path": str(final_path),
+        "suggested_filename": suggested or final_path.name,
+        "url": meta.get("url", ""),
+        "size_bytes": size,
+        "source": "cdp_event",
+    }
+
+
 async def wait_for_download_on_session(
     session: RawCdpSession,
     paths: BrowserPaths,
@@ -211,7 +256,6 @@ async def wait_for_download_on_session(
 
     try:
         while float(clk.monotonic()) < deadline and wall_elapsed < total_wait:
-            # Check CDP download events first.
             step = min(0.25, max(0.05, total_wait - wall_elapsed))
             before_mono = float(clk.monotonic())
             try:
@@ -219,22 +263,9 @@ async def wait_for_download_on_session(
             except TimeoutError:
                 if float(clk.monotonic()) <= before_mono:
                     wall_elapsed += step
-                # Also check if a completed file appeared directly in downloads_dir.
-                current_files = [
-                    p
-                    for p in dl_dir.iterdir()
-                    if p.is_file() and not p.name.endswith((".crdownload", ".tmp")) and p.name not in before_files
-                ]
-                if current_files:
-                    newest = max(current_files, key=lambda p: p.stat().st_mtime)
-                    return {
-                        "completed": True,
-                        "download_dir": str(dl_dir),
-                        "path": str(newest),
-                        "suggested_filename": newest.name,
-                        "size_bytes": int(newest.stat().st_size),
-                        "source": "filesystem",
-                    }
+                found = _find_new_download_file(dl_dir, before_files)
+                if found is not None:
+                    return found
                 continue
 
             method = str(ev.get("method") or "")
@@ -257,31 +288,7 @@ async def wait_for_download_on_session(
                         details={"state": "canceled", **meta},
                     )
                 if state == "completed":
-                    # Resolve final file path (Chrome allowAndName writes <guid>; allow writes suggestedFilename).
-                    suggested = str(meta.get("suggested_filename") or "")
-                    final_path = dl_dir / suggested if suggested and (dl_dir / suggested).is_file() else None
-                    if final_path is None and guid and (dl_dir / guid).is_file():
-                        guid_path = dl_dir / guid
-                        if suggested:
-                            safe_name = Path(suggested).name
-                            renamed = dl_dir / safe_name
-                            with suppress(OSError):
-                                guid_path.replace(renamed)
-                                final_path = renamed
-                        if final_path is None:
-                            final_path = guid_path
-                    if final_path is None:
-                        final_path = dl_dir / (suggested or guid or "download")
-                    size = int(final_path.stat().st_size) if final_path.is_file() else int(params.get("receivedBytes") or 0)
-                    return {
-                        "completed": True,
-                        "download_dir": str(dl_dir),
-                        "path": str(final_path),
-                        "suggested_filename": suggested or final_path.name,
-                        "url": meta.get("url", ""),
-                        "size_bytes": size,
-                        "source": "cdp_event",
-                    }
+                    return _finalize_cdp_download(dl_dir, guid, meta, params)
         raise ActionTimeoutError(
             f"Timed out after {total_wait:.1f}s waiting for browser download in {dl_dir}.",
             code=ErrorCode.ACTION_TIMEOUT,

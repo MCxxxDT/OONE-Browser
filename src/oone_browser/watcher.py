@@ -267,6 +267,42 @@ class PageChangeWatcher:
         except asyncio.CancelledError:
             return
 
+    def _clear_pending_suppressed(self) -> None:
+        self._pending_sources.clear()
+        self._pending_details.clear()
+        self._was_suppressed = True
+
+    async def _wait_dispatch_window(self) -> bool:
+        """Wait for min_interval if needed; return False if stopped or suppressed."""
+        if self._is_suppressed():
+            self._clear_pending_suppressed()
+            return False
+        now_mono = float(self._clock.monotonic())
+        if self._last_emitted_mono is not None and self._min_interval_seconds > 0:
+            wait_left = self._min_interval_seconds - (now_mono - self._last_emitted_mono)
+            if wait_left > 0:
+                await self._sleep_fn(wait_left)
+                if not self._running:
+                    return False
+                if self._is_suppressed():
+                    self._clear_pending_suppressed()
+                    return False
+        return True
+
+    async def _invoke_event_callback(self, event: WatchEvent) -> None:
+        lease_id: str | None = None
+        if self._suppress_during_callback:
+            lease_id = self._store.acquire_suppression_lease(reason="watch_callback", ttl_seconds=180.0)
+        try:
+            if self._on_event is not None:
+                res = self._on_event(event)
+                if inspect.isawaitable(res):
+                    await res
+        finally:
+            if lease_id is not None:
+                self._store.release_suppression_lease(lease_id, trailing_seconds=self._quiet_tail_seconds)
+                self._was_suppressed = True
+
     async def _drain_dispatch(self) -> None:
         while self._running:
             if not self._pending_sources:
@@ -275,24 +311,8 @@ class PageChangeWatcher:
                 self._recheck_needed = False
                 continue
 
-            if self._is_suppressed():
-                self._pending_sources.clear()
-                self._pending_details.clear()
-                self._was_suppressed = True
+            if not await self._wait_dispatch_window():
                 return
-
-            now_mono = float(self._clock.monotonic())
-            if self._last_emitted_mono is not None and self._min_interval_seconds > 0:
-                wait_left = self._min_interval_seconds - (now_mono - self._last_emitted_mono)
-                if wait_left > 0:
-                    await self._sleep_fn(wait_left)
-                    if not self._running:
-                        return
-                    if self._is_suppressed():
-                        self._pending_sources.clear()
-                        self._pending_details.clear()
-                        self._was_suppressed = True
-                        return
 
             await enforce_control_gate(self._control_gate, profile=self._profile, command="watch")
 
@@ -302,18 +322,14 @@ class PageChangeWatcher:
             self._pending_details.clear()
             self._recheck_needed = False
 
-            prev_title = self._baseline_title
-            prev_digest = self._baseline_digest
+            prev_title, prev_digest = self._baseline_title, self._baseline_digest
             snap = await self._sample_page_digest()
             cur_url = str(snap.get("url") or self._baseline_url) if snap else self._baseline_url
             cur_title = str(snap.get("title") or self._baseline_title) if snap else self._baseline_title
             cur_digest = str(snap.get("digest") or self._baseline_digest) if snap else self._baseline_digest
 
-            self._baseline_url = cur_url
-            self._baseline_title = cur_title
-            self._baseline_digest = cur_digest
-            self._observed_title = cur_title
-            self._observed_digest = cur_digest
+            self._baseline_url, self._baseline_title, self._baseline_digest = cur_url, cur_title, cur_digest
+            self._observed_title, self._observed_digest = cur_title, cur_digest
 
             event = WatchEvent(
                 event_id=uuid4().hex[:12],
@@ -330,39 +346,60 @@ class PageChangeWatcher:
 
             self._last_emitted_mono = float(self._clock.monotonic())
             self._events_emitted += 1
-
             await self._observer.emit(
-                ActionEvent(
-                    event_type="watch.triggered",
-                    profile=self._profile,
-                    command="watch",
-                    ok=True,
-                )
+                ActionEvent(event_type="watch.triggered", profile=self._profile, command="watch", ok=True)
             )
-
-            lease_id: str | None = None
-            if self._suppress_during_callback:
-                lease_id = self._store.acquire_suppression_lease(
-                    reason="watch_callback",
-                    ttl_seconds=180.0,
-                )
-            try:
-                if self._on_event is not None:
-                    res = self._on_event(event)
-                    if inspect.isawaitable(res):
-                        await res
-            finally:
-                if lease_id is not None:
-                    self._store.release_suppression_lease(
-                        lease_id,
-                        trailing_seconds=self._quiet_tail_seconds,
-                    )
-                    self._was_suppressed = True
+            await self._invoke_event_callback(event)
 
             if self._max_events is not None and self._events_emitted >= self._max_events:
                 self._running = False
                 self._stop_event.set()
                 return
+
+    def _handle_ws_frame_event(self, params: dict[str, Any]) -> None:
+        rid = str(params.get("requestId") or "")
+        url = self._ws_urls.get(rid, "")
+        if self._url_contains and self._url_contains not in url:
+            return
+        resp = params.get("response") if isinstance(params.get("response"), dict) else {}
+        opcode = resp.get("opcode")
+        if opcode is not None and opcode not in {1, 2}:
+            return
+        payload_data = resp.get("payloadData")
+        byte_len = len(payload_data.encode("utf-8", errors="ignore")) if isinstance(payload_data, str) else 0
+        if self._min_bytes > 0 and byte_len < self._min_bytes:
+            return
+        self._schedule_signal("network", {"kind": "ws_frame", "bytes": byte_len})
+
+    def _handle_http_finished_event(self, params: dict[str, Any]) -> None:
+        rid = str(params.get("requestId") or "")
+        url = self._http_urls.pop(rid, "")
+        if self._url_contains and self._url_contains not in url:
+            return
+        encoded_len = params.get("encodedDataLength")
+        if self._min_bytes > 0 and isinstance(encoded_len, (int, float)) and int(encoded_len) < self._min_bytes:
+            return
+        self._schedule_signal("network", {"kind": "http_response", "bytes": int(encoded_len or 0)})
+
+    def _handle_network_cdp_event(self, method: str, params: dict[str, Any]) -> None:
+        if method == "Network.webSocketCreated":
+            rid, url = str(params.get("requestId") or ""), str(params.get("url") or "")
+            if rid and url:
+                self._ws_urls[rid] = url
+        elif method == "Network.webSocketClosed":
+            self._ws_urls.pop(str(params.get("requestId") or ""), None)
+        elif method == "Network.webSocketFrameReceived":
+            self._handle_ws_frame_event(params)
+        elif method == "Network.requestWillBeSent":
+            rid = str(params.get("requestId") or "")
+            req = params.get("request") if isinstance(params.get("request"), dict) else {}
+            url = str(req.get("url") or "")
+            if rid and url:
+                self._http_urls[rid] = url
+        elif method == "Network.loadingFinished":
+            self._handle_http_finished_event(params)
+        elif method == "Network.loadingFailed":
+            self._http_urls.pop(str(params.get("requestId") or ""), None)
 
     async def process_cdp_event(self, ev: dict[str, Any]) -> None:
         """Inspect a single raw CDP event for `nav` or generic `network` changes."""
@@ -377,55 +414,12 @@ class PageChangeWatcher:
             frame = params.get("frame")
             if method == "Page.frameNavigated" and isinstance(frame, dict) and frame.get("parentId"):
                 return
-            nav_url = str(
-                params.get("url")
-                or (frame.get("url") if isinstance(frame, dict) else "")
-                or ""
-            )
+            nav_url = str(params.get("url") or (frame.get("url") if isinstance(frame, dict) else "") or "")
             self._schedule_signal("nav", {"nav_url": redact_url(nav_url)})
             return
 
-        if "network" not in self._modes:
-            return
-
-        if method == "Network.webSocketCreated":
-            rid = str(params.get("requestId") or "")
-            url = str(params.get("url") or "")
-            if rid and url:
-                self._ws_urls[rid] = url
-        elif method == "Network.webSocketClosed":
-            self._ws_urls.pop(str(params.get("requestId") or ""), None)
-        elif method == "Network.webSocketFrameReceived":
-            rid = str(params.get("requestId") or "")
-            url = self._ws_urls.get(rid, "")
-            if self._url_contains and self._url_contains not in url:
-                return
-            resp = params.get("response") if isinstance(params.get("response"), dict) else {}
-            opcode = resp.get("opcode")
-            if opcode is not None and opcode not in {1, 2}:
-                return
-            payload_data = resp.get("payloadData")
-            byte_len = len(payload_data.encode("utf-8", errors="ignore")) if isinstance(payload_data, str) else 0
-            if self._min_bytes > 0 and byte_len < self._min_bytes:
-                return
-            self._schedule_signal("network", {"kind": "ws_frame", "bytes": byte_len})
-        elif method == "Network.requestWillBeSent":
-            rid = str(params.get("requestId") or "")
-            req = params.get("request") if isinstance(params.get("request"), dict) else {}
-            url = str(req.get("url") or "")
-            if rid and url:
-                self._http_urls[rid] = url
-        elif method == "Network.loadingFinished":
-            rid = str(params.get("requestId") or "")
-            url = self._http_urls.pop(rid, "")
-            if self._url_contains and self._url_contains not in url:
-                return
-            encoded_len = params.get("encodedDataLength")
-            if self._min_bytes > 0 and isinstance(encoded_len, (int, float)) and int(encoded_len) < self._min_bytes:
-                return
-            self._schedule_signal("network", {"kind": "http_response", "bytes": int(encoded_len or 0)})
-        elif method == "Network.loadingFailed":
-            self._http_urls.pop(str(params.get("requestId") or ""), None)
+        if "network" in self._modes:
+            self._handle_network_cdp_event(method, params)
 
     async def poll_once(self) -> bool:
         """Run one lightweight digest/title check, auto-rebaselining right after quiet windows."""
@@ -488,6 +482,37 @@ class PageChangeWatcher:
         self._running = False
         self._stop_event.set()
 
+    async def _teardown_run_resources(self, loop_tasks: tuple[asyncio.Task[Any], ...]) -> None:
+        self._running = False
+        for t in loop_tasks:
+            if not t.done():
+                t.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await t
+        if self._debounce_task is not None and not self._debounce_task.done():
+            self._debounce_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._debounce_task
+        if self._dispatch_task is not None and not self._dispatch_task.done():
+            if self._dispatch_task is not asyncio.current_task():
+                with suppress(asyncio.CancelledError, Exception):
+                    await self._dispatch_task
+        for rt in list(self._reattach_tasks):
+            rt.cancel()
+        if self._reattach_tasks:
+            await asyncio.gather(*list(self._reattach_tasks), return_exceptions=True)
+        self._reattach_tasks.clear()
+
+        for unsub in (self._unsub_events, self._unsub_inv, self._unsub_attach):
+            if unsub:
+                unsub()
+        if "nav" in self._modes:
+            with suppress(Exception):
+                await self._session.release_page_domain()
+        if "network" in self._modes:
+            with suppress(Exception):
+                await self._session.release_network_domain()
+
     async def run(self, *, max_events: int | None = None) -> int:
         """Run watcher until stopped, max_events reached, or ControlGate aborts."""
         self._max_events = max_events
@@ -503,13 +528,11 @@ class PageChangeWatcher:
             await self._session.retain_page_domain()
         if "network" in self._modes and self._session.sid:
             await self._session.retain_network_domain()
-
         await self.refresh_baseline()
 
         async def _cdp_loop() -> None:
             while self._running:
-                ev = await queue.get()
-                await self.process_cdp_event(ev)
+                await self.process_cdp_event(await queue.get())
 
         async def _poll_loop() -> None:
             while self._running:
@@ -532,38 +555,5 @@ class PageChangeWatcher:
                     if exc is not None:
                         raise exc
         finally:
-            self._running = False
-            for t in (cdp_task, poll_task, stop_wait):
-                if not t.done():
-                    t.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await t
-            if self._debounce_task is not None and not self._debounce_task.done():
-                self._debounce_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await self._debounce_task
-            if self._dispatch_task is not None and not self._dispatch_task.done():
-                current = asyncio.current_task()
-                if self._dispatch_task is not current:
-                    with suppress(asyncio.CancelledError, Exception):
-                        await self._dispatch_task
-            for rt in list(self._reattach_tasks):
-                rt.cancel()
-            if self._reattach_tasks:
-                await asyncio.gather(*list(self._reattach_tasks), return_exceptions=True)
-            self._reattach_tasks.clear()
-
-            if self._unsub_events:
-                self._unsub_events()
-            if self._unsub_inv:
-                self._unsub_inv()
-            if self._unsub_attach:
-                self._unsub_attach()
-            if "nav" in self._modes:
-                with suppress(Exception):
-                    await self._session.release_page_domain()
-            if "network" in self._modes:
-                with suppress(Exception):
-                    await self._session.release_network_domain()
-
+            await self._teardown_run_resources((cdp_task, poll_task, stop_wait))
         return self._events_emitted

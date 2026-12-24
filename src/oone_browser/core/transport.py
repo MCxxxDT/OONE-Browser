@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-import inspect
 import json
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 import httpx
-import websockets
 
 from ..errors import (
     ActionTimeoutError,
@@ -21,90 +19,32 @@ from ..errors import (
     TargetNotFoundError,
 )
 from ..models import DialogPolicy
+from .cdp_http import (
+    FORBIDDEN_CDP_METHODS,
+    FORBIDDEN_METHODS_LOWER as _FORBIDDEN_METHODS_LOWER,
+    STALE_TARGET_SESSION_TOKENS,
+    CdpWebSocket,
+    default_ws_connect as _default_ws_connect,
+    discover_cdp_version,
+    ensure_session_isolated_context as _ensure_session_isolated_context,
+    evaluate_session_isolated as _evaluate_session_isolated,
+    find_page_window_id as _find_page_window_id,
+    get_session_all_frame_ids as _get_session_all_frame_ids,
+    get_session_main_frame_id as _get_session_main_frame_id,
+    is_stale_target_session_error,
+    restore_browser_window as _restore_browser_window,
+)
 from .clock import Clock, DEFAULT_CLOCK
 from .redaction import redact_text, redact_url
 
-FORBIDDEN_CDP_METHODS: frozenset[str] = frozenset(
-    {
-        "Runtime.enable",
-        "Console.enable",
-        "Debugger.enable",
-        "Log.enable",
-    }
-)
-_FORBIDDEN_METHODS_LOWER: frozenset[str] = frozenset(m.lower() for m in FORBIDDEN_CDP_METHODS)
-
-STALE_TARGET_SESSION_TOKENS: tuple[str, ...] = (
-    "-32001",
-    "session with given id",
-    "no target with given id",
-    "target closed",
-    "inspected target navigated or closed",
-)
-
-
-def is_stale_target_session_error(exc: BaseException | str) -> bool:
-    """Return True if an exception/message indicates an invalidated CDP target or tab session."""
-    err_low = str(exc).lower()
-    return any(tok in err_low for tok in STALE_TARGET_SESSION_TOKENS)
-
-
-@runtime_checkable
-class CdpWebSocket(Protocol):
-    """Minimal async WebSocket transport interface (satisfied by websockets & offline doubles)."""
-
-    async def send(self, data: str) -> None: ...
-
-    async def recv(self) -> str | bytes: ...
-
-    async def close(self) -> None: ...
-
-
-_WS_CONNECT_SUPPORTS_PROXY: bool = "proxy" in inspect.signature(websockets.connect).parameters
-
-
-async def _default_ws_connect(ws_url: str, timeout: float) -> CdpWebSocket:
-    # Connect directly without Origin or system proxy so loopback CDP never tunnels via HTTP_PROXY.
-    kwargs: dict[str, Any] = {
-        "origin": None,
-        "open_timeout": timeout,
-        "max_size": None,
-    }
-    if _WS_CONNECT_SUPPORTS_PROXY:
-        kwargs["proxy"] = None
-    return await websockets.connect(ws_url, **kwargs)
-
-
-async def discover_cdp_version(
-    cdp_http: str = "http://127.0.0.1:9222",
-    *,
-    timeout: float = 2.0,
-    http_client: httpx.AsyncClient | None = None,
-) -> dict[str, Any]:
-    """Query `/json/version` bypassing all system HTTP_PROXY/HTTPS_PROXY variables."""
-    version_url = f"{cdp_http.rstrip('/')}/json/version"
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(trust_env=False, timeout=timeout)
-    try:
-        response = await client.get(version_url, timeout=timeout)
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict) or not payload.get("webSocketDebuggerUrl"):
-            raise BrowserConnectionError(
-                f"Invalid /json/version payload from {version_url}",
-                code=ErrorCode.CDP_CONNECTION_FAILED,
-            )
-        return payload
-    except BrowserConnectionError:
-        raise
-    except Exception as exc:
-        raise BrowserConnectionError(
-            f"Failed to probe CDP endpoint {version_url}: {type(exc).__name__}: {exc}",
-            code=ErrorCode.CDP_CONNECTION_FAILED,
-        ) from exc
-    finally:
-        if owns_client:
-            await client.aclose()
+__all__ = [
+    "CdpWebSocket",
+    "FORBIDDEN_CDP_METHODS",
+    "RawCdpSession",
+    "STALE_TARGET_SESSION_TOKENS",
+    "discover_cdp_version",
+    "is_stale_target_session_error",
+]
 
 
 class RawCdpSession:
@@ -407,6 +347,32 @@ class RawCdpSession:
         self._dialog_tasks.add(task)
         task.add_done_callback(self._dialog_tasks.discard)
 
+    def _fail_pending_requests(self, message: str) -> None:
+        err = BrowserConnectionError(message, code=ErrorCode.CDP_CONNECTION_FAILED)
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(err)
+        self._pending.clear()
+        self._pending_methods.clear()
+        self._ws = None
+        self.invalidate_tab_session()
+
+    def _dispatch_cdp_event(self, data: dict[str, Any]) -> None:
+        ev_method = str(data.get("method") or "")
+        if ev_method == "Page.javascriptDialogOpening":
+            self._on_js_dialog_opening(data)
+        elif ev_method == "Page.javascriptDialogClosed":
+            self._active_dialog = None
+        self._events.append(data)
+        if len(self._events) > self._max_events:
+            del self._events[: self._trim_events]
+        for queue in list(self._event_subscribers.values()):
+            if queue.full():
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(data)
+
     async def _reader_loop(self) -> None:
         assert self._ws is not None
         try:
@@ -419,7 +385,6 @@ class RawCdpSession:
                     continue
                 if not isinstance(data, dict):
                     continue
-
                 msg_id = data.get("id")
                 if msg_id is not None and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
@@ -427,46 +392,66 @@ class RawCdpSession:
                     if not fut.done():
                         fut.set_result(data)
                 elif "method" in data:
-                    ev_method = str(data.get("method") or "")
-                    if ev_method == "Page.javascriptDialogOpening":
-                        self._on_js_dialog_opening(data)
-                    elif ev_method == "Page.javascriptDialogClosed":
-                        self._active_dialog = None
-                    self._events.append(data)
-                    if len(self._events) > self._max_events:
-                        del self._events[: self._trim_events]
-                    for queue in list(self._event_subscribers.values()):
-                        if queue.full():
-                            with suppress(asyncio.QueueEmpty):
-                                queue.get_nowait()
-                        with suppress(asyncio.QueueFull):
-                            queue.put_nowait(data)
+                    self._dispatch_cdp_event(data)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            err = BrowserConnectionError(
-                f"CDP WebSocket disconnected: {type(exc).__name__}: {exc}",
-                code=ErrorCode.CDP_CONNECTION_FAILED,
-            )
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(err)
-            self._pending.clear()
-            self._pending_methods.clear()
-            self._ws = None
-            self.invalidate_tab_session()
+            self._fail_pending_requests(f"CDP WebSocket disconnected: {type(exc).__name__}: {exc}")
         else:
-            err = BrowserConnectionError(
-                "CDP WebSocket reader stopped",
-                code=ErrorCode.CDP_CONNECTION_FAILED,
-            )
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(err)
-            self._pending.clear()
-            self._pending_methods.clear()
-            self._ws = None
+            self._fail_pending_requests("CDP WebSocket reader stopped")
+
+    async def _guard_active_js_dialog(self, clean_method: str, session_id: str | None) -> None:
+        if (
+            self._active_dialog is None
+            or not session_id
+            or clean_method.startswith(("Target.", "Browser."))
+            or clean_method in {"Page.handleJavaScriptDialog", "Page.disable", "Page.enable"}
+        ):
+            return
+        async with self._dialog_lock:
+            if self._active_dialog is None:
+                return
+            if self._dialog_policy == "manual":
+                raise self._build_dialog_error(self._active_dialog)
+            active_snap = self._active_dialog
+            accept = self._dialog_policy == "accept"
+            handle_params: dict[str, Any] = {"accept": accept}
+            if accept and active_snap.get("type") == "prompt" and active_snap.get("default_prompt"):
+                handle_params["promptText"] = str(active_snap["default_prompt"])
+            with suppress(Exception):
+                await self.send(
+                    "Page.handleJavaScriptDialog",
+                    handle_params,
+                    session_id=str(active_snap.get("session_id") or session_id),
+                    timeout=3.0,
+                )
+                self._handled_dialogs.append(
+                    {
+                        **{k: v for k, v in active_snap.items() if k != "session_id"},
+                        "policy_applied": self._dialog_policy,
+                        "handled": True,
+                    }
+                )
+            if self._active_dialog is active_snap:
+                self._active_dialog = None
+
+    def _raise_cdp_reply_error(self, clean_method: str, session_id: str | None, error_obj: Any) -> None:
+        err_snippet = json.dumps(error_obj, ensure_ascii=False)[:240]
+        stale = bool(session_id and is_stale_target_session_error(err_snippet))
+        if stale and session_id == self.sid:
             self.invalidate_tab_session()
+        if stale:
+            raise TargetNotFoundError(
+                f"{clean_method}: {err_snippet}",
+                code=ErrorCode.STALE_TARGET,
+                details={"method": clean_method, "stale_target_session": True},
+            )
+        raise OoneBrowserError(
+            ErrorCode.INTERNAL_ERROR,
+            f"{clean_method}: {err_snippet}",
+            details={"method": clean_method, "cdp_error": error_obj},
+            recoverable=True,
+        )
 
     async def send(
         self,
@@ -488,51 +473,15 @@ class RawCdpSession:
                 code=ErrorCode.CDP_CONNECTION_FAILED,
             )
 
-        # Guard against sending page commands into an already-open blocking JS dialog.
-        if (
-            self._active_dialog is not None
-            and session_id
-            and not clean_method.startswith(("Target.", "Browser."))
-            and clean_method not in {"Page.handleJavaScriptDialog", "Page.disable", "Page.enable"}
-        ):
-            async with self._dialog_lock:
-                if self._active_dialog is not None:
-                    if self._dialog_policy == "manual":
-                        raise self._build_dialog_error(self._active_dialog)
-                    active_snap = self._active_dialog
-                    accept = self._dialog_policy == "accept"
-                    handle_params: dict[str, Any] = {"accept": accept}
-                    if accept and active_snap.get("type") == "prompt" and active_snap.get("default_prompt"):
-                        handle_params["promptText"] = str(active_snap["default_prompt"])
-                    with suppress(Exception):
-                        await self.send(
-                            "Page.handleJavaScriptDialog",
-                            handle_params,
-                            session_id=str(active_snap.get("session_id") or session_id),
-                            timeout=3.0,
-                        )
-                        self._handled_dialogs.append(
-                            {
-                                **{k: v for k, v in active_snap.items() if k != "session_id"},
-                                "policy_applied": self._dialog_policy,
-                                "handled": True,
-                            }
-                        )
-                    if self._active_dialog is active_snap:
-                        self._active_dialog = None
+        await self._guard_active_js_dialog(clean_method, session_id)
 
         self._mid += 1
         msg_id = self._mid
-        payload: dict[str, Any] = {
-            "id": msg_id,
-            "method": clean_method,
-            "params": params or {},
-        }
+        payload: dict[str, Any] = {"id": msg_id, "method": clean_method, "params": params or {}}
         if session_id:
             payload["sessionId"] = session_id
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[msg_id] = fut
         self._pending_methods[msg_id] = clean_method
 
@@ -544,10 +493,7 @@ class RawCdpSession:
                     f"CDP WebSocket send failed ({clean_method}): {type(exc).__name__}: {exc}",
                     code=ErrorCode.CDP_CONNECTION_FAILED,
                 ) from exc
-            reply = await asyncio.wait_for(
-                fut,
-                timeout=self._command_timeout if timeout is None else timeout,
-            )
+            reply = await asyncio.wait_for(fut, timeout=self._command_timeout if timeout is None else timeout)
         except TimeoutError as exc:
             self._pending.pop(msg_id, None)
             self._pending_methods.pop(msg_id, None)
@@ -561,22 +507,7 @@ class RawCdpSession:
             raise
 
         if "error" in reply:
-            err_snippet = json.dumps(reply["error"], ensure_ascii=False)[:240]
-            stale = bool(session_id and is_stale_target_session_error(err_snippet))
-            if stale and session_id == self.sid:
-                self.invalidate_tab_session()
-            if stale:
-                raise TargetNotFoundError(
-                    f"{clean_method}: {err_snippet}",
-                    code=ErrorCode.STALE_TARGET,
-                    details={"method": clean_method, "stale_target_session": True},
-                )
-            raise OoneBrowserError(
-                ErrorCode.INTERNAL_ERROR,
-                f"{clean_method}: {err_snippet}",
-                details={"method": clean_method, "cdp_error": reply["error"]},
-                recoverable=True,
-            )
+            self._raise_cdp_reply_error(clean_method, session_id, reply["error"])
         result = reply.get("result")
         return dict(result) if isinstance(result, dict) else {}
 
@@ -699,40 +630,11 @@ class RawCdpSession:
 
     async def get_main_frame_id(self, *, timeout: float = 3.0) -> str | None:
         """Read the main frame ID via Page.getFrameTree without enabling Page or Runtime domains."""
-        if not self.sid:
-            return None
-        try:
-            res = await self.send("Page.getFrameTree", session_id=self.sid, timeout=timeout)
-            frame_tree = res.get("frameTree")
-            if isinstance(frame_tree, dict):
-                frame = frame_tree.get("frame")
-                if isinstance(frame, dict) and frame.get("id"):
-                    return str(frame["id"])
-        except (OoneBrowserError, OSError, TimeoutError):
-            return None
-        return None
+        return await _get_session_main_frame_id(self, timeout=timeout)
 
     async def get_all_frame_ids(self, *, timeout: float = 3.0) -> list[str]:
         """Return main frame ID followed by child frame IDs from Page.getFrameTree."""
-        if not self.sid:
-            return []
-        try:
-            res = await self.send("Page.getFrameTree", session_id=self.sid, timeout=timeout)
-        except (OoneBrowserError, OSError, TimeoutError):
-            return []
-        frame_ids: list[str] = []
-
-        def _walk(node: Any) -> None:
-            if not isinstance(node, dict):
-                return
-            frame = node.get("frame")
-            if isinstance(frame, dict) and frame.get("id"):
-                frame_ids.append(str(frame["id"]))
-            for child in node.get("childFrames") or ():
-                _walk(child)
-
-        _walk(res.get("frameTree"))
-        return frame_ids
+        return await _get_session_all_frame_ids(self, timeout=timeout)
 
     async def _ensure_isolated_context(
         self,
@@ -740,29 +642,7 @@ class RawCdpSession:
         frame_id: str | None = None,
         timeout: float = 3.0,
     ) -> int | None:
-        if not self.sid:
-            return None
-        fid = frame_id or await self.get_main_frame_id(timeout=timeout)
-        if not fid:
-            return None
-        cache_key = (self.sid, fid)
-        cached = self._isolated_world_ids.get(cache_key)
-        if cached is not None:
-            return cached
-        try:
-            res = await self.send(
-                "Page.createIsolatedWorld",
-                {"frameId": fid, "worldName": ""},
-                session_id=self.sid,
-                timeout=timeout,
-            )
-            ctx_id = res.get("executionContextId")
-            if isinstance(ctx_id, int) and ctx_id > 0:
-                self._isolated_world_ids[cache_key] = ctx_id
-                return ctx_id
-        except (OoneBrowserError, OSError, TimeoutError):
-            return None
-        return None
+        return await _ensure_session_isolated_context(self, frame_id=frame_id, timeout=timeout)
 
     async def evaluate_isolated(
         self,
@@ -774,54 +654,16 @@ class RawCdpSession:
         timeout: float | None = None,
         allow_main_world_fallback: bool = False,
     ) -> Any:
-        """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint).
-
-        Main-world fallback is disabled by default so callers are never silently downgraded out of
-        the isolated world; when explicitly opted in via `allow_main_world_fallback=True`, any
-        actual fallback sets `consume_main_world_fallback_flag()` so responses mark it transparently.
-        """
-        eff_timeout = timeout if timeout is not None else 4.0
-        for attempt in range(2):
-            ctx_id = await self._ensure_isolated_context(frame_id=frame_id, timeout=min(3.0, eff_timeout))
-            if ctx_id is None:
-                break
-            params: dict[str, Any] = {
-                "expression": expression,
-                "contextId": ctx_id,
-                "returnByValue": return_by_value,
-                "awaitPromise": await_promise,
-            }
-            try:
-                reply = await self.send(
-                    "Runtime.evaluate",
-                    params,
-                    session_id=self.sid,
-                    timeout=timeout,
-                )
-            except OoneBrowserError as exc:
-                if exc.code == ErrorCode.JS_DIALOG_OPEN:
-                    raise
-                # Context may have been invalidated by a frame navigation; clear cache and retry once.
-                self._isolated_world_ids.clear()
-                if attempt == 0:
-                    continue
-                break
-            result_obj = reply.get("result")
-            if not isinstance(result_obj, dict):
-                return None
-            if result_obj.get("subtype") == "error" or "exceptionDetails" in reply:
-                return None
-            return result_obj.get("value")
-
-        if allow_main_world_fallback:
-            self._main_world_fallback_used = True
-            return await self.evaluate(
-                expression,
-                await_promise=await_promise,
-                return_by_value=return_by_value,
-                timeout=timeout,
-            )
-        return None
+        """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint)."""
+        return await _evaluate_session_isolated(
+            self,
+            expression,
+            frame_id=frame_id,
+            await_promise=await_promise,
+            return_by_value=return_by_value,
+            timeout=timeout,
+            allow_main_world_fallback=allow_main_world_fallback,
+        )
 
     async def ensure_single_tab(
         self,
@@ -877,56 +719,11 @@ class RawCdpSession:
         return result_obj.get("value")
 
     async def find_page_window_id(self) -> int | None:
-        if self.tab_id:
-            with suppress(Exception):
-                win = await self.send("Browser.getWindowForTarget", {"targetId": self.tab_id})
-                win_id = win.get("windowId")
-                if isinstance(win_id, int):
-                    return win_id
-        for target in await self.get_page_targets():
-            tid = target.get("targetId")
-            if not tid:
-                continue
-            with suppress(Exception):
-                win = await self.send("Browser.getWindowForTarget", {"targetId": tid})
-                win_id = win.get("windowId")
-                if isinstance(win_id, int):
-                    return win_id
-        return None
+        return await _find_page_window_id(self)
 
     async def restore_window(self) -> bool:
         """Restore browser window to normal state and move offscreen bounds onscreen."""
-        win_id = await self.find_page_window_id()
-        if win_id is None:
-            return False
-        with suppress(Exception):
-            await self.send(
-                "Browser.setWindowBounds",
-                {"windowId": win_id, "bounds": {"windowState": "normal"}},
-            )
-        with suppress(Exception):
-            resp = await self.send("Browser.getWindowBounds", {"windowId": win_id})
-            bounds = resp.get("bounds") if isinstance(resp.get("bounds"), dict) else {}
-            left = int(bounds.get("left", 0))
-            top = int(bounds.get("top", 0))
-            width = int(bounds.get("width", 0)) or 1280
-            height = int(bounds.get("height", 0)) or 860
-            on_screen = -1000 < left < 20000 and -1000 < top < 20000
-            if not on_screen:
-                await self.send(
-                    "Browser.setWindowBounds",
-                    {
-                        "windowId": win_id,
-                        "bounds": {
-                            "left": 100,
-                            "top": 80,
-                            "width": max(1024, min(width, 1920)),
-                            "height": max(700, min(height, 1200)),
-                            "windowState": "normal",
-                        },
-                    },
-                )
-        return True
+        return await _restore_browser_window(self)
 
     async def close(self) -> None:
         """Cancel background reader loop and close the WebSocket without closing the browser."""

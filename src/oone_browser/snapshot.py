@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-import json
 from typing import Any
 from uuid import uuid4
 
@@ -15,6 +14,7 @@ from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoun
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
 from .session_manager import read_sanitized_page_info
 from .snapshot_delta import assign_stable_refs, can_compute_delta, compute_snapshot_delta
+from .snapshot_dom import collect_dom_clickable_supplement, merge_dom_supplement
 from .state_store import ProfileStateStore
 
 INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
@@ -215,312 +215,132 @@ def _format_compact_snapshot(
     return "\n".join(lines)
 
 
-_DOM_SUPPLEMENT_JS_TEMPLATE = r"""
-(() => {
-  const INCLUDE_OFFSCREEN = __INCLUDE_OFFSCREEN__;
-  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
-  const fastText = (el) => {
-    // Avoid el.innerText inside large loops because it forces full synchronous layout reflow.
-    if (!el) return '';
-    if (el.childElementCount === 0) {
-      return String(el.textContent || '').replace(/\s+/g, ' ').trim();
-    }
-    const parts = [];
-    const stack = [el];
-    let budget = 64;
-    while (stack.length > 0 && budget > 0) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 3) {
-        const s = String(node.nodeValue || '').trim();
-        if (s) parts.push(s);
-        continue;
-      }
-      if (node.nodeType !== 1) continue;
-      if (node !== el) {
-        if (SKIP_TEXT_TAGS.has(node.tagName) || node.hidden || node.getAttribute('aria-hidden') === 'true') {
-          continue;
-        }
-      }
-      budget--;
-      const kids = node.childNodes;
-      for (let k = kids.length - 1; k >= 0; k--) {
-        stack.push(kids[k]);
-      }
-    }
-    return parts.join(' ').replace(/\s+/g, ' ').trim();
-  };
-  const inVp = (rc) => rc.right > 0 && rc.bottom > 0 && rc.left < vw && rc.top < vh;
-  const isTopmost = (el, rc) => {
-    if (!inVp(rc)) return true;
-    const cx = Math.max(1, Math.min(vw - 2, rc.left + rc.width / 2));
-    const cy = Math.max(1, Math.min(vh - 2, rc.top + rc.height / 2));
-    const top = document.elementFromPoint(cx, cy);
-    if (!top) return true;
-    return top === el || el.contains(top) || top.contains(el);
-  };
-
-  const clickables = [];
-  const cards = [];
-  const nodes = document.querySelectorAll(
-    'li, div, span, label, p, article, section, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [contenteditable="true"], [tabindex]'
-  );
-  const NATIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
-  const MAX_SCAN = 2500;
-  const step = nodes.length > MAX_SCAN ? Math.ceil(nodes.length / MAX_SCAN) : 1;
-
-  for (let i = 0; i < nodes.length; i += step) {
-    const el = nodes[i];
-    if (NATIVE_TAGS.has(el.tagName)) continue;
-    const rc = el.getBoundingClientRect();
-    if (rc.width < 16 || rc.height < 14) continue;
-    if (rc.width > vw * 0.96 && rc.height > vh * 0.72) continue;
-    if (!INCLUDE_OFFSCREEN && !inVp(rc)) continue;
-
-    // Single computed-style read per candidate element (never double-read).
-    const st = window.getComputedStyle(el);
-    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
-    const op = parseFloat(st.opacity || '1');
-    if (!Number.isNaN(op) && op < 0.05) continue;
-
-    const cursor = st.cursor || '';
-    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-    const isCE = el.getAttribute('contenteditable') === 'true' || el.isContentEditable;
-    const tabIdx = el.getAttribute('tabindex');
-    const hasInteractiveHint =
-      cursor === 'pointer' ||
-      isCE ||
-      ['button', 'tab', 'menuitem', 'option', 'switch', 'checkbox', 'radio'].includes(roleAttr) ||
-      (tabIdx !== null && tabIdx !== '-1') ||
-      el.hasAttribute('onclick');
-
-    const isCardCandidate =
-      (el.tagName === 'LI' || el.tagName === 'ARTICLE' || (cursor === 'pointer' && el.tagName === 'DIV')) &&
-      rc.width >= 110 &&
-      rc.height >= 36 &&
-      rc.height <= 280;
-
-    if (!hasInteractiveHint && !isCardCandidate) continue;
-
-    const txt = fastText(el);
-    if (!txt) continue;
-
-    // 1. Capture visible list/card containers (enriches AX links with card summary or captures SPA list items)
-    if (isCardCandidate && txt.length >= 4 && txt.length <= 220 && cards.length < 90) {
-      if (isTopmost(el, rc)) {
-        cards.push({
-          x: Math.round(rc.left * 10) / 10,
-          y: Math.round(rc.top * 10) / 10,
-          w: Math.round(rc.width * 10) / 10,
-          h: Math.round(rc.height * 10) / 10,
-          text: txt.slice(0, 140),
-          clickable: hasInteractiveHint,
-        });
-      }
-      if (cards.length >= 90 && !hasInteractiveHint) continue;
-    }
-
-    if (!hasInteractiveHint) continue;
-    if (rc.height > 120 || txt.length > 90) continue;
-    // Skip wrapper elements that contain multiple distinct child clickables unless this is a compact leaf control
-    if (el.children.length > 0 && el.querySelectorAll('a, button, input, li').length >= 2) continue;
-    if (!isTopmost(el, rc)) continue;
-
-    clickables.push({
-      role: isCE ? 'textbox' : (roleAttr || 'clickable'),
-      x: Math.round(rc.left * 10) / 10,
-      y: Math.round(rc.top * 10) / 10,
-      w: Math.round(rc.width * 10) / 10,
-      h: Math.round(rc.height * 10) / 10,
-      text: txt.slice(0, 90),
-      disabled: el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/i.test(String(el.className || '')),
-    });
-    if (clickables.length >= 120) break;
-  }
-
-  return JSON.stringify({ clickables, cards });
-})()
-"""
-
-
-def _bounds_overlap_ratio(a: ElementBounds, b: ElementBounds) -> float:
-    ix1 = max(a.x, b.x)
-    iy1 = max(a.y, b.y)
-    ix2 = min(a.x + a.width, b.x + b.width)
-    iy2 = min(a.y + a.height, b.y + b.height)
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    inter = (ix2 - ix1) * (iy2 - iy1)
-    min_area = max(1.0, min(a.width * a.height, b.width * b.height))
-    return inter / min_area
-
-
-def _bounds_contains_center(container: ElementBounds, inner: ElementBounds) -> bool:
-    return (
-        container.x - 4.0 <= inner.center_x <= container.x + container.width + 4.0
-        and container.y - 4.0 <= inner.center_y <= container.y + container.height + 4.0
-    )
-
-
-async def _collect_dom_clickable_supplement(
+async def _fetch_ax_nodes_across_frames(
     session: RawCdpSession,
+    frame_ids: list[str],
     *,
-    include_offscreen: bool,
-    timeout: float = 2.5,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Read-only isolated-world visual DOM scan for Vue/React `cursor:pointer` items & card metadata."""
-    expr = _DOM_SUPPLEMENT_JS_TEMPLATE.replace(
-        "__INCLUDE_OFFSCREEN__", "true" if include_offscreen else "false"
-    )
-    with suppress(Exception):
-        raw = await session.evaluate_isolated(expr, timeout=timeout)
-        if isinstance(raw, str) and raw.startswith("{"):
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                clickables = [c for c in (parsed.get("clickables") or ()) if isinstance(c, dict)]
-                cards = [c for c in (parsed.get("cards") or ()) if isinstance(c, dict)]
-                return clickables, cards
-    return [], []
-
-
-async def capture_ax_snapshot(
-    session: RawCdpSession,
-    *,
-    interactive_only: bool = True,
-    include_offscreen: bool = False,
-    max_elements: int = 120,
-    page_tab_count: int = 1,
-    timeout: float = 8.0,
-    clock: Clock | None = None,
-    previous_snapshot: SnapshotPayload | None = None,
-) -> SnapshotPayload:
-    """Build a compact zero-Runtime.enable AX snapshot with exact CSS bounds for `@eN` actions."""
-    if max_elements <= 0 or max_elements > 500:
-        raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
-
-    clk = clock or DEFAULT_CLOCK
-    # Run independent read-only probes concurrently over the single CDP WebSocket.
-    page_info, frame_ids, (dom_clickables, dom_cards) = await asyncio.gather(
-        read_sanitized_page_info(session, timeout=min(4.0, timeout)),
-        session.get_all_frame_ids(timeout=min(3.0, timeout)),
-        _collect_dom_clickable_supplement(
-            session,
-            include_offscreen=include_offscreen,
-            timeout=min(2.5, timeout),
-        ),
-    )
-    vp = page_info.get("viewport") or {}
-    vp_w = float(vp.get("width") or 0.0)
-    vp_h = float(vp.get("height") or 0.0)
-
-    # Collect AX nodes across main frame and any same-target child frames concurrently.
+    timeout: float,
+) -> list[tuple[str, dict[str, Any]]]:
     raw_entries: list[tuple[str, dict[str, Any]]] = []
     if not frame_ids:
         res = await session.send("Accessibility.getFullAXTree", {}, session_id=session.sid, timeout=timeout)
-        for node in res.get("nodes") or ():
-            if isinstance(node, dict):
-                raw_entries.append(("", node))
-    else:
-        async def _fetch_frame_ax(idx: int, fid: str) -> tuple[str, list[dict[str, Any]]]:
-            params: dict[str, Any] = {} if idx == 0 else {"frameId": fid}
-            try:
-                res = await session.send(
-                    "Accessibility.getFullAXTree",
-                    params,
-                    session_id=session.sid,
-                    timeout=min(4.0, timeout),
-                )
-                return fid, [n for n in (res.get("nodes") or ()) if isinstance(n, dict)]
-            except (OoneBrowserError, OSError, TimeoutError):
-                if idx == 0:
-                    raise
-                return fid, []
+        return [("", node) for node in (res.get("nodes") or ()) if isinstance(node, dict)]
 
-        frame_results = await asyncio.gather(
-            *[_fetch_frame_ax(idx, fid) for idx, fid in enumerate(frame_ids)]
-        )
-        for fid, nodes in frame_results:
-            for node in nodes:
-                raw_entries.append((fid, node))
+    async def _fetch_frame_ax(idx: int, fid: str) -> tuple[str, list[dict[str, Any]]]:
+        params: dict[str, Any] = {} if idx == 0 else {"frameId": fid}
+        try:
+            res = await session.send(
+                "Accessibility.getFullAXTree",
+                params,
+                session_id=session.sid,
+                timeout=min(4.0, timeout),
+            )
+            return fid, [n for n in (res.get("nodes") or ()) if isinstance(n, dict)]
+        except (OoneBrowserError, OSError, TimeoutError):
+            if idx == 0:
+                raise
+            return fid, []
 
+    frame_results = await asyncio.gather(
+        *[_fetch_frame_ax(idx, fid) for idx, fid in enumerate(frame_ids)]
+    )
+    for fid, nodes in frame_results:
+        for node in nodes:
+            raw_entries.append((fid, node))
+    return raw_entries
+
+
+def _parse_tri_bool(raw: Any) -> bool | None:
+    if raw in {True, "true"}:
+        return True
+    if raw in {False, "false"}:
+        return False
+    return None
+
+
+def _node_to_ax_candidate(
+    fid: str,
+    node: dict[str, Any],
+    *,
+    interactive_only: bool,
+) -> dict[str, Any] | None:
+    if bool(node.get("ignored")):
+        return None
+    backend_id = node.get("backendDOMNodeId")
+    if not isinstance(backend_id, int) or backend_id <= 0:
+        return None
+    role = str(_ax_val(node.get("role")) or "").strip().lower()
+    if not role or role in {"none", "presentation", "inlinetextbox", "linebreak"}:
+        return None
+    props = _extract_ax_properties(node)
+    if bool(props.get("hidden")):
+        return None
+
+    focusable = bool(props.get("focusable"))
+    name = redact_text(str(_ax_val(node.get("name")) or "").strip())[:100]
+    value = redact_text(str(_ax_val(node.get("value")) or "").strip())[:80]
+    is_interactive = role in INTERACTIVE_AX_ROLES or (
+        focusable
+        and role in {"generic", "gridcell", "row", "listitem", "cell", "img", "group"}
+        and bool(name or value)
+    )
+    if interactive_only and not is_interactive:
+        return None
+    if not interactive_only and not is_interactive and role not in SECONDARY_CONTENT_ROLES:
+        return None
+
+    return {
+        "backend_id": backend_id,
+        "frame_id": fid,
+        "role": role,
+        "name": name,
+        "value": value,
+        "description": redact_text(str(_ax_val(node.get("description")) or "").strip())[:80],
+        "focusable": focusable,
+        "disabled": bool(props.get("disabled")),
+        "checked": _parse_tri_bool(props.get("checked")),
+        "expanded": _parse_tri_bool(props.get("expanded")),
+    }
+
+
+def _extract_ax_candidates(
+    raw_entries: list[tuple[str, dict[str, Any]]],
+    *,
+    interactive_only: bool,
+) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     seen_backend_ids: set[int] = set()
     for fid, node in raw_entries:
-        if bool(node.get("ignored")):
+        cand = _node_to_ax_candidate(fid, node, interactive_only=interactive_only)
+        if cand is None or cand["backend_id"] in seen_backend_ids:
             continue
-        backend_id = node.get("backendDOMNodeId")
-        if not isinstance(backend_id, int) or backend_id <= 0 or backend_id in seen_backend_ids:
-            continue
+        seen_backend_ids.add(cand["backend_id"])
+        candidates.append(cand)
+    return candidates
 
-        role = str(_ax_val(node.get("role")) or "").strip().lower()
-        if not role or role in {"none", "presentation", "inlinetextbox", "linebreak"}:
-            continue
 
-        props = _extract_ax_properties(node)
-        focusable = bool(props.get("focusable"))
-        disabled = bool(props.get("disabled"))
-        if bool(props.get("hidden")):
-            continue
-
-        name = redact_text(str(_ax_val(node.get("name")) or "").strip())[:100]
-        value = redact_text(str(_ax_val(node.get("value")) or "").strip())[:80]
-        description = redact_text(str(_ax_val(node.get("description")) or "").strip())[:80]
-
-        is_interactive = (
-            role in INTERACTIVE_AX_ROLES
-            or (focusable and role in {"generic", "gridcell", "row", "listitem", "cell", "img", "group"} and bool(name or value))
-        )
-        if interactive_only and not is_interactive:
-            continue
-        if not interactive_only and not is_interactive and role not in SECONDARY_CONTENT_ROLES:
-            continue
-
-        checked_raw = props.get("checked")
-        checked: bool | None = (
-            True if checked_raw in {True, "true"} else False if checked_raw in {False, "false"} else None
-        )
-        expanded_raw = props.get("expanded")
-        expanded: bool | None = (
-            True if expanded_raw in {True, "true"} else False if expanded_raw in {False, "false"} else None
-        )
-
-        seen_backend_ids.add(backend_id)
-        candidates.append(
-            {
-                "backend_id": backend_id,
-                "frame_id": fid,
-                "role": role,
-                "name": name,
-                "value": value,
-                "description": description,
-                "focusable": focusable,
-                "disabled": disabled,
-                "checked": checked,
-                "expanded": expanded,
-            }
-        )
-
-    # Cap backend DOM lookups before resolving geometry so giant DOMs remain fast,
-    # while ALWAYS preserving high-priority form/action controls ahead of long link/list menus.
+def _select_candidates_for_lookup(
+    candidates: list[dict[str, Any]],
+    max_elements: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    # Cap backend DOM lookups before resolving geometry while preserving form/action controls.
     lookup_cap = min(len(candidates), max_elements * 2 + 40)
-    truncated = len(candidates) > lookup_cap
-    if len(candidates) > lookup_cap:
-        priority_cands = [c for c in candidates if c["role"] in FORM_PRIORITY_ROLES]
-        other_cands = [c for c in candidates if c["role"] not in FORM_PRIORITY_ROLES]
-        selected_candidates = priority_cands[:lookup_cap] + other_cands[: max(0, lookup_cap - len(priority_cands))]
-    else:
-        selected_candidates = candidates
+    if len(candidates) <= lookup_cap:
+        return candidates, False
+    priority_cands = [c for c in candidates if c["role"] in FORM_PRIORITY_ROLES]
+    other_cands = [c for c in candidates if c["role"] not in FORM_PRIORITY_ROLES]
+    selected = priority_cands[:lookup_cap] + other_cands[: max(0, lookup_cap - len(priority_cands))]
+    return selected, True
 
-    sem = asyncio.Semaphore(32)
-    bounds_list = await asyncio.gather(
-        *[
-            _resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout))
-            for c in selected_candidates
-        ]
-    )
 
+def _build_ax_elements(
+    selected_candidates: list[dict[str, Any]],
+    bounds_list: list[ElementBounds | None],
+    *,
+    include_offscreen: bool,
+    vp_w: float,
+    vp_h: float,
+) -> tuple[list[SnapshotElement], int]:
     elements: list[SnapshotElement] = []
     offscreen_count = 0
     for cand, bounds in zip(selected_candidates, bounds_list):
@@ -545,144 +365,90 @@ async def capture_ax_snapshot(
                 backend_node_id=int(cand["backend_id"]),
             )
         )
+    return elements, offscreen_count
 
-    # 1. Enrich AX link/button elements that sit inside a richer card container with summary metadata.
-    parsed_cards: list[tuple[dict[str, Any], ElementBounds]] = []
-    for card in dom_cards:
-        try:
-            cx, cy = float(card["x"]), float(card["y"])
-            cw, ch = float(card["w"]), float(card["h"])
-            if cw < 20.0 or ch < 16.0:
-                continue
-            cb = ElementBounds(
-                x=round(cx, 1),
-                y=round(cy, 1),
-                width=round(cw, 1),
-                height=round(ch, 1),
-                center_x=round(cx + cw / 2.0, 1),
-                center_y=round(cy + ch / 2.0, 1),
-            )
-            parsed_cards.append((card, cb))
-        except (TypeError, ValueError, KeyError):
-            continue
 
-    # Match innermost containing card to AX links/buttons lacking summary descriptions.
-    parsed_cards.sort(key=lambda pair: pair[1].width * pair[1].height)
-    enriched_card_indices: set[int] = set()
-    for el in elements:
-        if el.role not in {"link", "button"} or not el.name or el.description:
-            continue
-        for c_idx, (card, cb) in enumerate(parsed_cards):
-            if not _bounds_contains_center(cb, el.bounds):
-                continue
-            card_txt = redact_text(str(card.get("text") or "").strip())
-            if not card_txt or len(card_txt) <= len(el.name) + 3:
-                continue
-            extra = card_txt.replace(el.name, "").strip(" ·|-/\t\n")
-            if extra:
-                el.description = extra[:90]
-                enriched_card_indices.add(c_idx)
-            break
+def _visual_order_key(el: SnapshotElement) -> tuple[int, float, float]:
+    return (round(el.bounds.y / 12.0), round(el.bounds.x, 1), round(el.bounds.y, 1))
 
-    def _is_duplicate_of_existing(cand_bounds: ElementBounds, cand_text: str) -> bool:
-        low_txt = cand_text.lower()
-        for ex in elements:
-            dist_center = abs(ex.bounds.center_x - cand_bounds.center_x) + abs(
-                ex.bounds.center_y - cand_bounds.center_y
-            )
-            ov = _bounds_overlap_ratio(ex.bounds, cand_bounds)
-            if dist_center <= 16.0 or ov >= 0.65:
-                ex_txt = (ex.name or "").lower()
-                if not low_txt or not ex_txt or low_txt == ex_txt or low_txt in ex_txt or ex_txt in low_txt:
-                    return True
-        return False
 
-    # 2. Append uncaptured clickable Vue/React controls (filter pills, icon buttons, custom tabs).
-    for item in dom_clickables:
-        try:
-            ix, iy = float(item["x"]), float(item["y"])
-            iw, ih = float(item["w"]), float(item["h"])
-            if iw < 12.0 or ih < 12.0:
-                continue
-            ib = ElementBounds(
-                x=round(ix, 1),
-                y=round(iy, 1),
-                width=round(iw, 1),
-                height=round(ih, 1),
-                center_x=round(ix + iw / 2.0, 1),
-                center_y=round(iy + ih / 2.0, 1),
-            )
-        except (TypeError, ValueError, KeyError):
-            continue
-        if not include_offscreen and not _is_in_viewport(ib, vp_w, vp_h):
-            offscreen_count += 1
-            continue
-        txt = redact_text(str(item.get("text") or "").strip())[:100]
-        if not txt or _is_duplicate_of_existing(ib, txt):
-            continue
-        role = str(item.get("role") or "clickable").strip().lower()
-        elements.append(
-            SnapshotElement(
-                ref="",
-                role=role,
-                name=txt,
-                bounds=ib,
-                focusable=True,
-                disabled=bool(item.get("disabled")),
-            )
-        )
-
-    # 3. Append clickable list/card items that had NO AX link/button inside them (common in SPA frameworks).
-    for c_idx, (card, cb) in enumerate(parsed_cards):
-        if c_idx in enriched_card_indices or not bool(card.get("clickable")):
-            continue
-        if not include_offscreen and not _is_in_viewport(cb, vp_w, vp_h):
-            offscreen_count += 1
-            continue
-        txt = redact_text(str(card.get("text") or "").strip())[:120]
-        if not txt:
-            continue
-        # Skip card if any existing AX/clickable element inside it already covers nearly the same text.
-        if any(
-            _bounds_contains_center(cb, ex.bounds)
-            and ex.name
-            and (ex.name in txt and len(ex.name) >= len(txt) * 0.65)
-            for ex in elements
-        ):
-            continue
-        if _is_duplicate_of_existing(cb, txt):
-            continue
-        elements.append(
-            SnapshotElement(
-                ref="",
-                role="card",
-                name=txt,
-                bounds=cb,
-                focusable=True,
-            )
-        )
-
-    # 4. Sort in natural visual reading order (top-to-bottom 12px bands, left-to-right) and
-    #    preserve form/action controls ahead of long link/card lists when truncating to `max_elements`.
-    def _visual_order_key(el: SnapshotElement) -> tuple[int, float, float]:
-        return (int(round(el.bounds.y / 12.0)), round(el.bounds.x, 1), round(el.bounds.y, 1))
-
-    if len(elements) > max_elements:
-        truncated = True
-        form_els = sorted((el for el in elements if el.role in FORM_PRIORITY_ROLES), key=_visual_order_key)
-        other_els = sorted((el for el in elements if el.role not in FORM_PRIORITY_ROLES), key=_visual_order_key)
-        kept = form_els[:max_elements] + other_els[: max(0, max_elements - len(form_els))]
-        elements = sorted(kept, key=_visual_order_key)
-    else:
+def _sort_and_truncate_elements(
+    elements: list[SnapshotElement],
+    max_elements: int,
+    *,
+    truncated: bool,
+) -> tuple[list[SnapshotElement], bool]:
+    if len(elements) <= max_elements:
         elements.sort(key=_visual_order_key)
+        return elements, truncated
+    form_els = sorted((el for el in elements if el.role in FORM_PRIORITY_ROLES), key=_visual_order_key)
+    other_els = sorted((el for el in elements if el.role not in FORM_PRIORITY_ROLES), key=_visual_order_key)
+    kept = form_els[:max_elements] + other_els[: max(0, max_elements - len(form_els))]
+    return sorted(kept, key=_visual_order_key), True
+
+
+async def capture_ax_snapshot(
+    session: RawCdpSession,
+    *,
+    interactive_only: bool = True,
+    include_offscreen: bool = False,
+    max_elements: int = 120,
+    page_tab_count: int = 1,
+    timeout: float = 8.0,
+    clock: Clock | None = None,
+    previous_snapshot: SnapshotPayload | None = None,
+) -> SnapshotPayload:
+    """Build a compact zero-Runtime.enable AX snapshot with exact CSS bounds for `@eN` actions."""
+    if max_elements <= 0 or max_elements > 500:
+        raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
+
+    clk = clock or DEFAULT_CLOCK
+    page_info, frame_ids, (dom_clickables, dom_cards) = await asyncio.gather(
+        read_sanitized_page_info(session, timeout=min(4.0, timeout)),
+        session.get_all_frame_ids(timeout=min(3.0, timeout)),
+        collect_dom_clickable_supplement(
+            session,
+            include_offscreen=include_offscreen,
+            timeout=min(2.5, timeout),
+        ),
+    )
+    vp = page_info.get("viewport") or {}
+    vp_w = float(vp.get("width") or 0.0)
+    vp_h = float(vp.get("height") or 0.0)
+
+    raw_entries = await _fetch_ax_nodes_across_frames(session, frame_ids, timeout=timeout)
+    candidates = _extract_ax_candidates(raw_entries, interactive_only=interactive_only)
+    selected_candidates, truncated = _select_candidates_for_lookup(candidates, max_elements)
+
+    sem = asyncio.Semaphore(32)
+    bounds_list = await asyncio.gather(
+        *[
+            _resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout))
+            for c in selected_candidates
+        ]
+    )
+    elements, offscreen_count = _build_ax_elements(
+        selected_candidates,
+        bounds_list,
+        include_offscreen=include_offscreen,
+        vp_w=vp_w,
+        vp_h=vp_h,
+    )
+    offscreen_count += merge_dom_supplement(
+        elements,
+        dom_clickables,
+        dom_cards,
+        include_offscreen=include_offscreen,
+        vp_w=vp_w,
+        vp_h=vp_h,
+    )
+    elements, truncated = _sort_and_truncate_elements(elements, max_elements, truncated=truncated)
 
     now_utc = ensure_utc(clk.now()).isoformat()
     target_id = str(session.tab_id or "")
     url_clean = redact_url(str(page_info.get("url") or ""))
     url_fp = str(page_info.get("url_fingerprint") or "")
     title_clean = redact_text(str(page_info.get("title") or ""))
-    scroll_x = float(page_info.get("scroll_x") or 0.0)
-    scroll_y = float(page_info.get("scroll_y") or 0.0)
 
     delta_eligible, _ = can_compute_delta(
         target_id=target_id,
@@ -712,8 +478,8 @@ async def capture_ax_snapshot(
         url_fingerprint=url_fp,
         title=title_clean,
         viewport=page_info["viewport"],
-        scroll_x=scroll_x,
-        scroll_y=scroll_y,
+        scroll_x=float(page_info.get("scroll_x") or 0.0),
+        scroll_y=float(page_info.get("scroll_y") or 0.0),
         element_count=len(elements),
         offscreen_count=offscreen_count,
         truncated=truncated,
