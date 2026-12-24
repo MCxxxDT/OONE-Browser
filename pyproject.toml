@@ -26,7 +26,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.12,<0.13"]
+requires = ["uv_build>=0.12,<1"]
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
@@ -34,3 +34,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["tests"]
+markers = [
+    "e2e: real headless Chromium end-to-end smoke tests (opt-in via --run-e2e or OONE_RUN_E2E=1)",
+]
