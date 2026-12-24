@@ -92,7 +92,7 @@ oone-browser resume
 
 # 7. 高频固定流程 0 Token 配方录制、回放与改版自愈（严禁用于非固定/探索性任务！）
 oone-browser recipe record-start daily_export
-# ……执行常规拟人操作，输入自动参数化为 {{input_N}} 零明文落盘……
+# ……执行通过 OONE 发出的常规拟人操作（不含人手直接点击浏览器），输入自动参数化为 {{input_N}} 零明文落盘……
 oone-browser recipe record-stop
 oone-browser recipe list
 oone-browser recipe run daily_export --var date=2026-12-24 --dry-run
