@@ -154,9 +154,14 @@ _PAGE2_HTML = """<!doctype html>
 
 
 def _find_chromium_binary() -> str | None:
+    from oone_browser.core.window_host import find_browser_executable_info
+
     env_bin = os.environ.get("OONE_E2E_CHROME_BIN", "").strip()
     if env_bin and Path(env_bin).is_file():
         return env_bin
+    info = find_browser_executable_info()
+    if info is not None and info[1].is_file():
+        return str(info[1])
     for candidate in (
         "google-chrome",
         "google-chrome-stable",

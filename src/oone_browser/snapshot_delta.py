@@ -176,27 +176,28 @@ def compute_snapshot_delta(
         or abs(current.scroll_y - previous.scroll_y) >= 12.0
     )
 
-    lines = [
-        f"[PAGE DELTA] {current.url} | {current.title} | base={previous.snapshot_id} -> {current.snapshot_id} | "
-        f"vp={int(round(current.viewport.width))}x{int(round(current.viewport.height))}",
-        f"[SUMMARY] total={current.element_count} | unchanged={unchanged_count} (omitted) | "
-        f"+{len(added)} added | ~{len(changed)} changed | -{len(removed)} removed",
-    ]
-    if title_changed:
-        lines.append(f'[TITLE] "{previous.title}" -> "{current.title}"')
-    if scroll_changed:
-        lines.append(
-            f"[SCROLL] ({int(round(previous.scroll_x))},{int(round(previous.scroll_y))}) -> "
-            f"({int(round(current.scroll_x))},{int(round(current.scroll_y))})"
-        )
-    for el in added:
-        lines.append(_format_element_line("+", el))
-    for el in changed:
-        lines.append(_format_element_line("~", el))
-    for el in removed:
-        lines.append(f'- {el.ref} [{el.role}] "{el.name}"')
-    if not added and not changed and not removed and not title_changed and not scroll_changed:
-        lines.append("[NO CHANGES] All tracked elements and page state are identical to baseline.")
+    no_changes = not added and not changed and not removed and not title_changed and not scroll_changed
+    if no_changes:
+        delta_text = f"[NO CHANGES] {current.snapshot_id} (base={previous.snapshot_id}, ={unchanged_count})"
+    else:
+        lines = [
+            f"[PAGE DELTA] {previous.snapshot_id}->{current.snapshot_id} | {current.title} | "
+            f"total={current.element_count} ={unchanged_count} +{len(added)} ~{len(changed)} -{len(removed)}"
+        ]
+        if title_changed:
+            lines.append(f'[TITLE] "{previous.title}" -> "{current.title}"')
+        if scroll_changed:
+            lines.append(
+                f"[SCROLL] ({int(round(previous.scroll_x))},{int(round(previous.scroll_y))}) -> "
+                f"({int(round(current.scroll_x))},{int(round(current.scroll_y))})"
+            )
+        for el in added:
+            lines.append(_format_element_line("+", el))
+        for el in changed:
+            lines.append(_format_element_line("~", el))
+        for el in removed:
+            lines.append(f'- {el.ref} [{el.role}] "{el.name}"')
+        delta_text = "\n".join(lines)
 
     delta_meta: dict[str, Any] = {
         "mode": "delta",
@@ -211,7 +212,7 @@ def compute_snapshot_delta(
         "changed_refs": [el.ref for el in changed],
         "removed_refs": [el.ref for el in removed],
     }
-    return delta_meta, "\n".join(lines)
+    return delta_meta, delta_text
 
 
 __all__ = [

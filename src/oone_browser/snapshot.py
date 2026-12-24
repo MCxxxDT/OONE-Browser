@@ -346,6 +346,15 @@ def _build_ax_elements(
     for cand, bounds in zip(selected_candidates, bounds_list):
         if bounds is None:
             continue
+        # Skip full-viewport inert generic backdrop masks so they never consume @e1.
+        if (
+            cand["role"] == "generic"
+            and vp_w > 0
+            and vp_h > 0
+            and bounds.width >= vp_w * 0.90
+            and bounds.height >= vp_h * 0.85
+        ):
+            continue
         if not include_offscreen and not _is_in_viewport(bounds, vp_w, vp_h):
             offscreen_count += 1
             continue
