@@ -34,6 +34,7 @@ from .models import (
     BatchStep,
     CommandMeta,
     CommandResponse,
+    DialogPolicy,
     ErrorPayload,
     OwnershipMode,
     PaceMode,
@@ -336,6 +337,16 @@ class BrowserService:
                 if isinstance(data, dict)
                 else []
             )
+            dialogs_handled = (
+                list(data.pop("_dialogs_handled", None) or ())
+                if isinstance(data, dict)
+                else []
+            )
+            main_world_fallback = (
+                bool(data.pop("_main_world_fallback", False))
+                if isinstance(data, dict)
+                else False
+            )
             meta = CommandMeta(
                 visibility=visibility,
                 ownership=ownership,
@@ -347,6 +358,8 @@ class BrowserService:
                 window_count=window_count,
                 new_tabs_opened=new_tabs_opened,
                 resumed_from_pause=resumed_from_pause,
+                main_world_fallback=main_world_fallback,
+                dialogs_handled=dialogs_handled,
             )
             await emit_telemetry(
                 self._telemetry_sink,
@@ -595,6 +608,16 @@ class BrowserService:
 
         return await self._run_command(command="tab", profile=profile, use_lock=True, fn=_op)
 
+    @staticmethod
+    def _record_session_flags(data: dict[str, Any], session: Any) -> None:
+        dialogs = session.consume_handled_dialogs()
+        if dialogs:
+            data["dialogs_handled"] = dialogs
+            data["_dialogs_handled"] = dialogs
+        if session.consume_main_world_fallback_flag():
+            data["main_world_fallback"] = True
+            data["_main_world_fallback"] = True
+
     async def navigate(
         self,
         url: str,
@@ -607,6 +630,7 @@ class BrowserService:
         wait_seconds: float = 0.0,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             store = self.get_store(profile)
@@ -621,6 +645,7 @@ class BrowserService:
                 allow_url_new_tab=allow_url_new_tab,
                 wait_seconds=wait_seconds,
                 quiet_tail_seconds=self._quiet_tail_seconds,
+                dialog_policy=dialog_policy,
             )
             return data, vis, own, 0.0, None
 
@@ -647,6 +672,7 @@ class BrowserService:
         max_elements: int = 120,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             store = self.get_store(profile)
@@ -655,6 +681,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis, (page_count, win_count) = await asyncio.gather(
                     host.async_get_window_visibility_state(session=session),
@@ -674,6 +701,7 @@ class BrowserService:
                 self._overlay.notify_action(profile, "snapshot", label="正在识别页面")
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
+                self._record_session_flags(data, session)
                 return data, vis, own, 0.0, None
 
         return await self._run_command(
@@ -698,6 +726,7 @@ class BrowserService:
         max_chars: int = 4000,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         """Read clean visible text from a CSS viewport region or page without Runtime.enable or screenshots."""
         async def _op():
@@ -707,6 +736,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count), data = await asyncio.gather(
                     host.async_get_window_visibility_state(session=session),
@@ -720,6 +750,7 @@ class BrowserService:
                 )
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
+                self._record_session_flags(data, session)
                 return data, vis, own, 0.0, None
 
         return await self._run_command(
@@ -748,6 +779,7 @@ class BrowserService:
         out_path: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             store = self.get_store(profile)
@@ -756,6 +788,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count) = await asyncio.gather(
                     host.async_get_window_visibility_state(session=session),
@@ -775,6 +808,7 @@ class BrowserService:
                 )
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
+                self._record_session_flags(data, session)
                 return data, vis, own, 0.0, None
 
         return await self._run_command(
@@ -806,6 +840,7 @@ class BrowserService:
         port: int | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             if ref is not None and (x is not None or y is not None):
@@ -818,6 +853,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
@@ -839,6 +875,7 @@ class BrowserService:
                     ownership=own,
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
+                self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
         return await self._run_command(
@@ -870,6 +907,7 @@ class BrowserService:
         port: int | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             pre_store = self.get_store(profile)
@@ -878,6 +916,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
@@ -899,6 +938,7 @@ class BrowserService:
                     ownership=own,
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
+                self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
         return await self._run_command(
@@ -924,6 +964,7 @@ class BrowserService:
         port: int | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             pre_store = self.get_store(profile)
@@ -932,6 +973,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
@@ -947,6 +989,7 @@ class BrowserService:
                     ownership=own,
                 )
                 data["window_count"] = await host.async_count_visible_windows(session=session)
+                self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
         return await self._run_command(
@@ -977,6 +1020,7 @@ class BrowserService:
         port: int | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         async def _op():
             pre_store = self.get_store(profile)
@@ -985,6 +1029,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 executor = self._make_executor(store, profile=profile)
@@ -1007,6 +1052,7 @@ class BrowserService:
                 page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
+                self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
         return await self._run_command(
@@ -1031,6 +1077,7 @@ class BrowserService:
         fast: bool | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         """Execute multiple validated steps over one CDP session and one profile lock."""
         async def _op():
@@ -1041,6 +1088,7 @@ class BrowserService:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 self._overlay.notify_action(profile, "batch", label="正在批量执行")
@@ -1059,6 +1107,7 @@ class BrowserService:
                     stop_on_error=stop_on_error,
                     clock=self._clock,
                 )
+                self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
         return await self._run_command(
@@ -1276,6 +1325,7 @@ class BrowserService:
         start_step: int = 0,
         after_takeover: AfterTakeoverPolicy = "handoff",
         stop_before_irreversible: bool = True,
+        skip_gates: bool = False,
         dry_run: bool = False,
         fast: bool | None = None,
         profile: str = "default",
@@ -1283,6 +1333,7 @@ class BrowserService:
         port: int | None = None,
         on_pause: PauseBehavior = "wait",
         pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> CommandResponse:
         """Execute a validated fixed-workflow recipe with 0 LLM tokens and safe takeover handling.
 
@@ -1343,6 +1394,7 @@ class BrowserService:
                             profile=profile,
                             cdp_http=cdp_http,
                             port=port,
+                            dialog_policy=dialog_policy,
                         ) as (store, _state, host, session, own):
                             self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
                             try:
@@ -1359,6 +1411,7 @@ class BrowserService:
                                     variables=variables,
                                     start_step=current_start,
                                     stop_before_irreversible=stop_before_irreversible,
+                                    skip_gates=skip_gates,
                                     dry_run=dry_run,
                                     fast=fast,
                                     visibility=visibility,
@@ -1368,6 +1421,7 @@ class BrowserService:
                                         profile, "recipe", label=lbl
                                     ),
                                 )
+                                self._record_session_flags(data, session)
                             finally:
                                 self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
                             total_paced += pw
@@ -1545,6 +1599,8 @@ class BrowserService:
                 if last_pacing and "next_recommended_cooldown_seconds" in last_pacing
                 else state.pacing.next_recommended_cooldown_seconds
             )
+            rec_dialogs = list(final_data.pop("_dialogs_handled", None) or ())
+            rec_mw_fb = bool(final_data.pop("_main_world_fallback", False))
             meta = CommandMeta(
                 visibility=visibility,
                 ownership=ownership,
@@ -1556,6 +1612,8 @@ class BrowserService:
                 window_count=int(final_data.get("window_count") or 0),
                 new_tabs_opened=[str(t) for t in final_data.get("new_tabs_opened") or ()],
                 resumed_from_pause=resumed_any,
+                main_world_fallback=rec_mw_fb,
+                dialogs_handled=rec_dialogs,
             )
             return CommandResponse(
                 ok=True,

@@ -21,7 +21,9 @@ from ..errors import (
     OoneBrowserError,
     TargetNotFoundError,
 )
+from ..models import DialogPolicy
 from .clock import Clock, DEFAULT_CLOCK
+from .redaction import redact_text, redact_url
 
 FORBIDDEN_CDP_METHODS: frozenset[str] = frozenset(
     {
@@ -131,10 +133,12 @@ class RawCdpSession:
         self._ws: CdpWebSocket | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_methods: dict[int, str] = {}
         self._mid = 0
         self._connect_lock = asyncio.Lock()
         self._network_lock = asyncio.Lock()
         self._page_lock = asyncio.Lock()
+        self._dialog_lock = asyncio.Lock()
         self._network_refcount = 0
         self._page_refcount = 0
 
@@ -153,6 +157,11 @@ class RawCdpSession:
         self._cursor_pos: tuple[float, float] | None = None
         self._focus_emulation_depth: int = 0
         self._isolated_world_ids: dict[tuple[str, str], int] = {}
+        self._dialog_policy: DialogPolicy = "dismiss"
+        self._active_dialog: dict[str, Any] | None = None
+        self._handled_dialogs: list[dict[str, Any]] = []
+        self._dialog_tasks: set[asyncio.Task[None]] = set()
+        self._main_world_fallback_used: bool = False
 
     @property
     def cdp_http(self) -> str:
@@ -173,6 +182,28 @@ class RawCdpSession:
     @property
     def is_focus_emulation_active(self) -> bool:
         return self._focus_emulation_depth > 0
+
+    @property
+    def dialog_policy(self) -> DialogPolicy:
+        return self._dialog_policy
+
+    def set_dialog_policy(self, policy: DialogPolicy | None) -> None:
+        if policy in {"dismiss", "accept", "manual"}:
+            self._dialog_policy = policy
+
+    @property
+    def active_dialog(self) -> dict[str, Any] | None:
+        return dict(self._active_dialog) if self._active_dialog is not None else None
+
+    def consume_handled_dialogs(self) -> list[dict[str, Any]]:
+        out = [dict(item) for item in self._handled_dialogs]
+        self._handled_dialogs.clear()
+        return out
+
+    def consume_main_world_fallback_flag(self) -> bool:
+        used = self._main_world_fallback_used
+        self._main_world_fallback_used = False
+        return used
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -247,6 +278,7 @@ class RawCdpSession:
         self._network_refcount = 0
         self._page_refcount = 0
         self._isolated_world_ids.clear()
+        self._active_dialog = None
         for cb in list(self._invalidation_listeners.values()):
             with suppress(Exception):
                 cb(old_sid)
@@ -313,6 +345,83 @@ class RawCdpSession:
             self._page_refcount = 0
             self._reader_task = asyncio.create_task(self._reader_loop())
 
+    def _build_dialog_error(self, dialog: dict[str, Any]) -> OoneBrowserError:
+        dtype = str(dialog.get("type") or "alert")
+        msg = str(dialog.get("message") or "")
+        safe_dialog = {k: v for k, v in dialog.items() if k != "session_id"}
+        return OoneBrowserError(
+            ErrorCode.JS_DIALOG_OPEN,
+            f"Page is blocked by an unhandled JavaScript {dtype} dialog: {msg!r}. "
+            "Handle it manually or re-run with `--dialog-policy dismiss` / `--dialog-policy accept`.",
+            recoverable=True,
+            details={"dialog": safe_dialog},
+        )
+
+    def _on_js_dialog_opening(self, data: dict[str, Any]) -> None:
+        params = data.get("params")
+        p = params if isinstance(params, dict) else {}
+        ev_sid = str(data.get("sessionId") or self.sid or "") or None
+        dialog_info: dict[str, Any] = {
+            "type": str(p.get("type") or "alert"),
+            "message": redact_text(str(p.get("message") or ""))[:500],
+            "url": redact_url(str(p.get("url") or "")),
+            "default_prompt": redact_text(str(p.get("defaultPrompt") or ""))[:200],
+            "has_browser_handler": bool(p.get("hasBrowserHandler", False)),
+            "session_id": ev_sid,
+        }
+        self._active_dialog = dialog_info
+        policy = self._dialog_policy
+
+        if policy == "manual":
+            err = self._build_dialog_error(dialog_info)
+            for mid, fut in list(self._pending.items()):
+                meth = self._pending_methods.get(mid, "")
+                if meth.startswith(("Target.", "Browser.")) or meth in {
+                    "Page.handleJavaScriptDialog",
+                    "Page.disable",
+                }:
+                    continue
+                if not fut.done():
+                    self._pending.pop(mid, None)
+                    self._pending_methods.pop(mid, None)
+                    fut.set_exception(err)
+            return
+
+        # Auto dismiss/accept so blocked Input/Accessibility calls unblock immediately (<50ms).
+        accept = policy == "accept"
+        record = {
+            **{k: v for k, v in dialog_info.items() if k != "session_id"},
+            "policy_applied": policy,
+            "handled": True,
+        }
+        self._handled_dialogs.append(record)
+        if len(self._handled_dialogs) > 32:
+            del self._handled_dialogs[:-32]
+
+        async def _auto_handle() -> None:
+            async with self._dialog_lock:
+                if self._active_dialog is not dialog_info:
+                    return
+                handle_params: dict[str, Any] = {"accept": accept}
+                if accept and dialog_info["type"] == "prompt" and dialog_info["default_prompt"]:
+                    handle_params["promptText"] = dialog_info["default_prompt"]
+                try:
+                    await self.send(
+                        "Page.handleJavaScriptDialog",
+                        handle_params,
+                        session_id=ev_sid,
+                        timeout=3.0,
+                    )
+                except Exception:
+                    record["handled"] = False
+                else:
+                    if self._active_dialog is dialog_info:
+                        self._active_dialog = None
+
+        task = asyncio.create_task(_auto_handle())
+        self._dialog_tasks.add(task)
+        task.add_done_callback(self._dialog_tasks.discard)
+
     async def _reader_loop(self) -> None:
         assert self._ws is not None
         try:
@@ -329,9 +438,15 @@ class RawCdpSession:
                 msg_id = data.get("id")
                 if msg_id is not None and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
+                    self._pending_methods.pop(msg_id, None)
                     if not fut.done():
                         fut.set_result(data)
                 elif "method" in data:
+                    ev_method = str(data.get("method") or "")
+                    if ev_method == "Page.javascriptDialogOpening":
+                        self._on_js_dialog_opening(data)
+                    elif ev_method == "Page.javascriptDialogClosed":
+                        self._active_dialog = None
                     self._events.append(data)
                     if len(self._events) > self._max_events:
                         del self._events[: self._trim_events]
@@ -354,6 +469,7 @@ class RawCdpSession:
                 if not fut.done():
                     fut.set_exception(err)
             self._pending.clear()
+            self._pending_methods.clear()
             self._ws = None
             self.invalidate_tab_session()
         else:
@@ -365,6 +481,7 @@ class RawCdpSession:
                 if not fut.done():
                     fut.set_exception(err)
             self._pending.clear()
+            self._pending_methods.clear()
             self._ws = None
             self.invalidate_tab_session()
 
@@ -388,6 +505,39 @@ class RawCdpSession:
                 code=ErrorCode.CDP_CONNECTION_FAILED,
             )
 
+        # Guard against sending page commands into an already-open blocking JS dialog.
+        if (
+            self._active_dialog is not None
+            and session_id
+            and not clean_method.startswith(("Target.", "Browser."))
+            and clean_method not in {"Page.handleJavaScriptDialog", "Page.disable", "Page.enable"}
+        ):
+            async with self._dialog_lock:
+                if self._active_dialog is not None:
+                    if self._dialog_policy == "manual":
+                        raise self._build_dialog_error(self._active_dialog)
+                    active_snap = self._active_dialog
+                    accept = self._dialog_policy == "accept"
+                    handle_params: dict[str, Any] = {"accept": accept}
+                    if accept and active_snap.get("type") == "prompt" and active_snap.get("default_prompt"):
+                        handle_params["promptText"] = str(active_snap["default_prompt"])
+                    with suppress(Exception):
+                        await self.send(
+                            "Page.handleJavaScriptDialog",
+                            handle_params,
+                            session_id=str(active_snap.get("session_id") or session_id),
+                            timeout=3.0,
+                        )
+                        self._handled_dialogs.append(
+                            {
+                                **{k: v for k, v in active_snap.items() if k != "session_id"},
+                                "policy_applied": self._dialog_policy,
+                                "handled": True,
+                            }
+                        )
+                    if self._active_dialog is active_snap:
+                        self._active_dialog = None
+
         self._mid += 1
         msg_id = self._mid
         payload: dict[str, Any] = {
@@ -401,6 +551,7 @@ class RawCdpSession:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[msg_id] = fut
+        self._pending_methods[msg_id] = clean_method
 
         try:
             try:
@@ -416,12 +567,14 @@ class RawCdpSession:
             )
         except TimeoutError as exc:
             self._pending.pop(msg_id, None)
+            self._pending_methods.pop(msg_id, None)
             raise ActionTimeoutError(
                 f"CDP command timed out: {clean_method}",
                 details={"method": clean_method},
             ) from exc
         except BaseException:
             self._pending.pop(msg_id, None)
+            self._pending_methods.pop(msg_id, None)
             raise
 
         if "error" in reply:
@@ -665,9 +818,14 @@ class RawCdpSession:
         await_promise: bool = True,
         return_by_value: bool = True,
         timeout: float | None = None,
-        allow_main_world_fallback: bool = True,
+        allow_main_world_fallback: bool = False,
     ) -> Any:
-        """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint)."""
+        """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint).
+
+        Main-world fallback is disabled by default so callers are never silently downgraded out of
+        the isolated world; when explicitly opted in via `allow_main_world_fallback=True`, any
+        actual fallback sets `consume_main_world_fallback_flag()` so responses mark it transparently.
+        """
         eff_timeout = timeout if timeout is not None else 4.0
         for attempt in range(2):
             ctx_id = await self._ensure_isolated_context(frame_id=frame_id, timeout=min(3.0, eff_timeout))
@@ -686,7 +844,9 @@ class RawCdpSession:
                     session_id=self.sid,
                     timeout=timeout,
                 )
-            except OoneBrowserError:
+            except OoneBrowserError as exc:
+                if exc.code == ErrorCode.JS_DIALOG_OPEN:
+                    raise
                 # Context may have been invalidated by a frame navigation; clear cache and retry once.
                 self._isolated_world_ids.clear()
                 if attempt == 0:
@@ -700,6 +860,7 @@ class RawCdpSession:
             return result_obj.get("value")
 
         if allow_main_world_fallback:
+            self._main_world_fallback_used = True
             return await self.evaluate(
                 expression,
                 await_promise=await_promise,
@@ -862,6 +1023,9 @@ class RawCdpSession:
 
     async def close(self) -> None:
         """Cancel background reader loop and close the WebSocket without closing the browser."""
+        for task in list(self._dialog_tasks):
+            task.cancel()
+        self._dialog_tasks.clear()
         if self._reader_task is not None:
             self._reader_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -875,6 +1039,7 @@ class RawCdpSession:
             if not fut.done():
                 fut.cancel()
         self._pending.clear()
+        self._pending_methods.clear()
         self.invalidate_tab_session()
 
     async def __aenter__(self) -> RawCdpSession:

@@ -37,6 +37,7 @@ from .errors import (
     TargetNotFoundError,
 )
 from .models import (
+    DialogPolicy,
     OwnershipMode,
     ProfileState,
     TabInfo,
@@ -827,6 +828,7 @@ class SessionManager:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        dialog_policy: DialogPolicy | None = None,
     ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
         """Acquire a warm reusable CDP session (when enabled) with automatic self-healing on disconnect."""
         if not self._keep_warm_sessions:
@@ -836,9 +838,17 @@ class SessionManager:
                 port=port,
             )
             session = opened[3]
+            session.set_dialog_policy(dialog_policy or "dismiss")
+            page_retained = False
+            with suppress(Exception):
+                await session.retain_page_domain()
+                page_retained = True
             try:
                 yield opened
             finally:
+                if page_retained and session.is_connected and session.sid:
+                    with suppress(Exception):
+                        await session.release_page_domain()
                 await session.close()
             return
 
@@ -880,6 +890,11 @@ class SessionManager:
             )
             if warm_session.cursor_pos is None and state.cursor_x is not None and state.cursor_y is not None:
                 warm_session.cursor_pos = (float(state.cursor_x), float(state.cursor_y))
+            warm_session.set_dialog_policy(dialog_policy or "dismiss")
+            page_retained = False
+            with suppress(Exception):
+                await warm_session.retain_page_domain()
+                page_retained = True
             try:
                 yield (store, state, host, warm_session, ownership)
             except Exception as exc:
@@ -897,6 +912,10 @@ class SessionManager:
                         entry_cur.last_used_mono = time.monotonic()
                 else:
                     await self.invalidate_warm_session(profile)
+            finally:
+                if page_retained and warm_session.is_connected and warm_session.sid:
+                    with suppress(Exception):
+                        await warm_session.release_page_domain()
             return
 
         if entry is not None:
@@ -913,6 +932,11 @@ class SessionManager:
             session=fresh_session,
             last_used_mono=time.monotonic(),
         )
+        fresh_session.set_dialog_policy(dialog_policy or "dismiss")
+        page_retained = False
+        with suppress(Exception):
+            await fresh_session.retain_page_domain()
+            page_retained = True
         try:
             yield (store, state, host, fresh_session, ownership)
         except Exception as exc:
@@ -930,6 +954,10 @@ class SessionManager:
                     entry_cur.last_used_mono = time.monotonic()
             else:
                 await self.invalidate_warm_session(profile)
+        finally:
+            if page_retained and fresh_session.is_connected and fresh_session.sid:
+                with suppress(Exception):
+                    await fresh_session.release_page_domain()
 
     async def status(
         self,
@@ -1116,6 +1144,7 @@ class SessionManager:
                 "previous_ownership": ownership,
                 "reason": str(shutdown_res.get("reason") or ""),
                 "terminated_pids": list(shutdown_res.get("terminated_pids") or []),
+                "skipped_unverified_pids": list(shutdown_res.get("skipped_unverified_pids") or []),
             },
             "unknown",
             "none",
@@ -1224,6 +1253,7 @@ class SessionManager:
         allow_url_new_tab: bool = False,
         wait_seconds: float = 0.0,
         quiet_tail_seconds: float = 2.0,
+        dialog_policy: DialogPolicy | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Navigate bound tab (or a guarded new tab) while suppressing watch self-triggers."""
         clean_url = str(url or "").strip()
@@ -1235,6 +1265,9 @@ class SessionManager:
             cdp_http=cdp_http,
             port=port,
         )
+        session.set_dialog_policy(dialog_policy or "dismiss")
+        with suppress(Exception):
+            await session.retain_page_domain()
         lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
         try:
             previous_url = ""
@@ -1263,18 +1296,23 @@ class SessionManager:
             page_info = await read_sanitized_page_info(session)
             visibility = await host.async_get_window_visibility_state(session=session)
             page_tab_count, window_count = await self.collect_runtime_counts(session, host)
-            return (
-                {
-                    "target_id": session.tab_id,
-                    "requested_url": redact_url(clean_url),
-                    "new_tab": bool(new_tab),
-                    "page_tab_count": page_tab_count,
-                    "window_count": window_count,
-                    **page_info,
-                },
-                visibility,
-                ownership,
-            )
+            dialogs_handled = session.consume_handled_dialogs()
+            mw_fallback = session.consume_main_world_fallback_flag()
+            payload_out: dict[str, Any] = {
+                "target_id": session.tab_id,
+                "requested_url": redact_url(clean_url),
+                "new_tab": bool(new_tab),
+                "page_tab_count": page_tab_count,
+                "window_count": window_count,
+                **page_info,
+            }
+            if dialogs_handled:
+                payload_out["dialogs_handled"] = dialogs_handled
+                payload_out["_dialogs_handled"] = dialogs_handled
+            if mw_fallback:
+                payload_out["main_world_fallback"] = True
+                payload_out["_main_world_fallback"] = True
+            return (payload_out, visibility, ownership)
         finally:
             store.release_suppression_lease(lease, trailing_seconds=quiet_tail_seconds)
             await session.close()

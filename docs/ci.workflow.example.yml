@@ -24,8 +24,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dev dependencies
-        run: uv sync --group dev
+      - name: Install dev and MCP dependencies
+        run: uv sync --extra mcp --group dev
+
+      - name: Verify CLI startup & help smoke test
+        run: uv run --extra mcp oone-browser --help
 
       - name: Run offline test suite
-        run: uv run pytest -q -s
+        run: uv run --extra mcp pytest -q -s

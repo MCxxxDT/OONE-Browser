@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+import base64
+import importlib
+import importlib.metadata
+import importlib.util
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import ErrorCode, OoneBrowserError
-from .models import AfterTakeoverPolicy, PaceMode, PauseBehavior
+from .models import AfterTakeoverPolicy, DialogPolicy, PaceMode, PauseBehavior
 from .screenshot import ImageFormat
-from .service import BrowserService
+
+if TYPE_CHECKING:
+    from .service import BrowserService
 
 MCP_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     {"name": "browser_start", "description": "Attach to an existing CDP debug port or launch a managed browser."},
@@ -47,19 +55,70 @@ def get_tool_definitions() -> list[dict[str, str]]:
     return [dict(item) for item in MCP_TOOL_CATALOG]
 
 
-def create_mcp_server(service: BrowserService | None = None) -> Any:
-    """Create a FastMCP server exposing BrowserService methods (requires optional `[mcp]` extra)."""
-    try:
-        from mcp.server.fastmcp import FastMCP
-    except ImportError as exc:
+def _load_mcp_server_class() -> tuple[Any, Any, Any]:
+    """Load FastMCP (mcp 1.x) or MCPServer (mcp 2.x), distinguishing missing vs incompatible installs."""
+    if importlib.util.find_spec("mcp") is None:
         raise OoneBrowserError(
             ErrorCode.MCP_DEPENDENCY_MISSING,
-            "Optional MCP dependency is not installed. Run `uv sync --extra mcp` to enable `oone-browser mcp`.",
+            "Optional MCP dependency is not installed. Run `uv sync --extra mcp` and launch with `uv run --extra mcp oone-browser mcp`.",
             recoverable=False,
-        ) from exc
+        )
 
-    svc = service or BrowserService(keep_warm_sessions=True)
-    mcp = FastMCP("oone-browser")
+    installed_ver = "unknown"
+    try:
+        installed_ver = importlib.metadata.version("mcp")
+    except Exception:
+        pass
+
+    server_cls = None
+    last_err: Exception | None = None
+    for mod_name, attr_name in (
+        ("mcp.server.fastmcp", "FastMCP"),
+        ("mcp.server.mcpserver", "MCPServer"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            candidate = getattr(mod, attr_name, None)
+            if candidate is not None:
+                server_cls = candidate
+                break
+        except Exception as exc:
+            last_err = exc
+
+    if server_cls is None:
+        raise OoneBrowserError(
+            ErrorCode.MCP_DEPENDENCY_INCOMPATIBLE,
+            f"Installed `mcp` package (version {installed_ver}) is incompatible with OONE Browser's MCP bridge. "
+            "Install a supported version (`mcp>=1.0,<2`) via `uv sync --extra mcp`.",
+            details={
+                "installed_version": installed_ver,
+                "error": f"{type(last_err).__name__}: {last_err}" if last_err else "server class not found",
+            },
+            recoverable=False,
+        ) from last_err
+
+    text_content_cls = None
+    image_content_cls = None
+    try:
+        types_mod = importlib.import_module("mcp.types")
+        text_content_cls = getattr(types_mod, "TextContent", None)
+        image_content_cls = getattr(types_mod, "ImageContent", None)
+    except Exception:
+        pass
+    return server_cls, text_content_cls, image_content_cls
+
+
+def create_mcp_server(service: BrowserService | None = None) -> Any:
+    """Create a FastMCP/MCPServer exposing BrowserService methods (requires optional `[mcp]` extra)."""
+    server_cls, text_content_cls, image_content_cls = _load_mcp_server_class()
+
+    if service is None:
+        from .service import BrowserService
+
+        svc = BrowserService(keep_warm_sessions=True)
+    else:
+        svc = service
+    mcp = server_cls("oone-browser")
 
     @mcp.tool(name="browser_start")
     async def browser_start(
@@ -199,21 +258,43 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
         image_format: ImageFormat = "png",
         quality: int | None = None,
         scale: float = 1.0,
+        include_image: bool = True,
         on_pause: PauseBehavior = "wait",
-    ) -> dict[str, Any]:
-        """Capture viewport, clipped region, or full-page screenshot."""
-        return (
-            await svc.screenshot(
-                profile=profile,
-                port=port,
-                clip=clip,
-                full_page=full_page,
-                image_format=image_format,
-                quality=quality,
-                scale=scale,
-                on_pause=on_pause,
-            )
-        ).model_dump()
+    ) -> Any:
+        """Capture viewport, clipped region, or full-page screenshot (returns image content + metadata)."""
+        resp = await svc.screenshot(
+            profile=profile,
+            port=port,
+            clip=clip,
+            full_page=full_page,
+            image_format=image_format,
+            quality=quality,
+            scale=scale,
+            on_pause=on_pause,
+        )
+        payload = resp.model_dump()
+        if (
+            resp.ok
+            and include_image
+            and text_content_cls is not None
+            and image_content_cls is not None
+            and isinstance(resp.data, dict)
+            and resp.data.get("path")
+        ):
+            img_path = Path(str(resp.data["path"]))
+            if img_path.is_file():
+                raw_bytes = img_path.read_bytes()
+                fmt = str(resp.data.get("format") or image_format).lower()
+                mime = "image/jpeg" if fmt in {"jpg", "jpeg"} else "image/png"
+                return [
+                    text_content_cls(type="text", text=json.dumps(payload, ensure_ascii=False)),
+                    image_content_cls(
+                        type="image",
+                        data=base64.b64encode(raw_bytes).decode("ascii"),
+                        mimeType=mime,
+                    ),
+                ]
+        return payload
 
     @mcp.tool(name="browser_click")
     async def browser_click(
@@ -473,8 +554,10 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
         start_step: int = 0,
         after_takeover: AfterTakeoverPolicy = "handoff",
         stop_before_irreversible: bool = True,
+        skip_gates: bool = False,
         dry_run: bool = False,
         on_pause: PauseBehavior = "wait",
+        dialog_policy: DialogPolicy | None = None,
         profile: str = "default",
         port: int | None = None,
     ) -> dict[str, Any]:
@@ -486,8 +569,10 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
                 start_step=start_step,
                 after_takeover=after_takeover,
                 stop_before_irreversible=stop_before_irreversible,
+                skip_gates=skip_gates,
                 dry_run=dry_run,
                 on_pause=on_pause,
+                dialog_policy=dialog_policy,
                 profile=profile,
                 port=port,
             )

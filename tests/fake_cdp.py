@@ -148,6 +148,10 @@ class FakeCdpBrowser:
             104: (220.0, 1500.0, 120.0, 36.0),  # offscreen below 860px viewport
         }
         self.open_new_tab_on_next_click: str | None = None
+        self.open_dialog_on_next_click: dict[str, Any] | None = None
+        self.fail_isolated_world: bool = False
+        self._dialog_blocked_replies: list[dict[str, Any]] = []
+        self.handled_dialogs: list[dict[str, Any]] = []
 
         self.received_commands: list[dict[str, Any]] = []
         self.fail_next_error: dict[str, dict[str, Any]] = {}
@@ -262,8 +266,24 @@ class FakeCdpBrowser:
             }
 
         if method == "Page.createIsolatedWorld":
+            if self.fail_isolated_world:
+                return {"id": msg_id, "error": {"code": -32000, "message": "Isolated world disabled"}}
             self._ctx_seq += 1
             return {"id": msg_id, "result": {"executionContextId": self._ctx_seq}}
+
+        if method == "Page.handleJavaScriptDialog":
+            self.handled_dialogs.append(dict(params))
+            self.push_event(
+                "Page.javascriptDialogClosed",
+                {"result": bool(params.get("accept", False)), "userInput": str(params.get("promptText") or "")},
+                session_id=sid,
+            )
+            blocked = list(self._dialog_blocked_replies)
+            self._dialog_blocked_replies.clear()
+            for pending_reply in blocked:
+                for ws in list(self._sockets):
+                    ws.push_message(pending_reply)
+            return {"id": msg_id, "result": {}}
 
         if method == "Accessibility.getFullAXTree":
             return {"id": msg_id, "result": {"nodes": list(self.ax_nodes)}}
@@ -357,6 +377,12 @@ class FakeCdpBrowser:
             return {"id": msg_id, "result": {}}
 
         if method == "Input.dispatchMouseEvent":
+            if params.get("type") == "mouseReleased" and self.open_dialog_on_next_click is not None:
+                dlg = dict(self.open_dialog_on_next_click)
+                self.open_dialog_on_next_click = None
+                self._dialog_blocked_replies.append({"id": msg_id, "result": {}})
+                self.push_event("Page.javascriptDialogOpening", dlg, session_id=sid)
+                return None  # Hold reply until Page.handleJavaScriptDialog arrives (just like real Chrome!)
             if params.get("type") == "mouseReleased" and self.open_new_tab_on_next_click:
                 new_url = self.open_new_tab_on_next_click
                 self.open_new_tab_on_next_click = None

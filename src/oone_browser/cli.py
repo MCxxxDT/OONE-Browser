@@ -9,21 +9,26 @@ from contextlib import suppress
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from .daemon import (
-    daemon_rpc_call,
-    ensure_daemon_running,
-    ping_daemon,
-    read_daemon_info,
-    stop_daemon,
-)
-from .errors import BrowserConnectionError, EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
-from .mcp_server import run_mcp_stdio
-from .models import CommandMeta, CommandResponse, ErrorPayload, WatchEvent
+from .errors import EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
 from .paths import BrowserPaths
-from .service import BrowserService
+
+if TYPE_CHECKING:
+    from .models import CommandResponse
+    from .service import BrowserService
+
+# Only pure read-only metadata queries are safe to re-run locally if a daemon reply times out mid-flight.
+_IDEMPOTENT_DAEMON_METHODS: frozenset[str] = frozenset(
+    {
+        "status",
+        "tabs",
+        "overlay_status",
+        "recipe_list",
+        "recipe_show",
+    }
+)
 
 
 def _ensure_utf8_stdio() -> None:
@@ -69,6 +74,12 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
         type=float,
         default=d_pwait,
         help="Max seconds to wait for user resume when --on-pause wait is active",
+    )
+    parser.add_argument(
+        "--dialog-policy",
+        choices=["dismiss", "accept", "manual"],
+        default=d_none,
+        help="How to handle JS alert/confirm/prompt dialogs (default: dismiss; 'manual' fast-fails with JS_DIALOG_OPEN)",
     )
 
 
@@ -278,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow executing steps marked irreversible:true without stopping first for confirmation",
     )
+    p_r_run.add_argument(
+        "--skip-gates",
+        action="store_true",
+        help="Explicitly bypass entry URL and precondition anchor gates when resuming a recipe (flagged in output)",
+    )
     p_r_run.add_argument("--dry-run", action="store_true", help="Validate variables, preconditions, and first anchor with 0 clicks")
 
     p_pause = sub.add_parser("pause", parents=[sub_common], help="Pause Agent control gate for manual user takeover")
@@ -398,18 +414,61 @@ async def _try_daemon_forward(
     *,
     timeout: float = 660.0,
 ) -> CommandResponse | None:
-    """Transparently route CLI command through a running profile daemon when present."""
+    """Transparently route CLI command through a running profile daemon when present.
+
+    Only falls back to local execution when the daemon could not be reached BEFORE the
+    request was sent (or for pure read-only idempotent methods). If a non-idempotent
+    command was already transmitted to the daemon and the reply timed out or dropped,
+    returns an explicit error response instead of re-executing the command locally.
+    """
+    from .daemon import (
+        DaemonDispatchUncertainError,
+        DaemonNotReachableError,
+        daemon_rpc_call,
+        read_daemon_info,
+    )
+    from .models import CommandMeta, CommandResponse, ErrorPayload
+
     if read_daemon_info(paths, profile) is None:
         return None
     try:
         reply = await daemon_rpc_call(paths, profile, method, params, timeout=timeout)
         if reply.get("ok") and isinstance(reply.get("response"), dict):
             return CommandResponse.model_validate(reply["response"])
-    except BrowserConnectionError:
+        # Daemon replied explicitly with a non-ok protocol error (e.g. unauthorized / unknown method).
+        err_obj = reply.get("error") if isinstance(reply.get("error"), dict) else {}
+        return CommandResponse(
+            ok=False,
+            command=method,
+            profile=profile,
+            meta=CommandMeta(),
+            error=ErrorPayload(
+                code=str(err_obj.get("code") or ErrorCode.DAEMON_UNAVAILABLE.value),
+                message=str(err_obj.get("message") or f"Daemon rejected RPC call '{method}'."),
+                recoverable=True,
+                details={"daemon_reply_error": True, "method": method},
+            ),
+        )
+    except DaemonNotReachableError:
         return None
-    except Exception:
-        return None
-    return None
+    except DaemonDispatchUncertainError as exc:
+        if method in _IDEMPOTENT_DAEMON_METHODS:
+            return None
+        return CommandResponse(
+            ok=False,
+            command=method,
+            profile=profile,
+            meta=CommandMeta(),
+            error=ErrorPayload(
+                code=ErrorCode.DAEMON_UNAVAILABLE.value,
+                message=(
+                    f"{exc.message} Refusing automatic local re-execution to prevent duplicate "
+                    "non-idempotent actions; run `status`, `read`, or `snapshot` to verify state."
+                ),
+                recoverable=True,
+                details={**exc.details, "retry_suppressed": True},
+            ),
+        )
 
 
 def _exit_code_for_response(resp: CommandResponse) -> int:
@@ -433,6 +492,8 @@ async def execute_cli_args(
     try:
         args = parser.parse_args(list(argv))
     except InvalidArgsError as exc:
+        from .models import CommandMeta, CommandResponse, ErrorPayload
+
         resp = CommandResponse(
             ok=False,
             command="cli",
@@ -449,13 +510,36 @@ async def execute_cli_args(
 
     paths = BrowserPaths(data_dir=args.data_dir)
     use_daemon = service is None and not bool(args.no_daemon)
-    svc = service or BrowserService(paths=paths)
+    _lazy_svc: BrowserService | None = service
+
+    def _get_service() -> BrowserService:
+        nonlocal _lazy_svc
+        if _lazy_svc is None:
+            from .service import BrowserService
+
+            _lazy_svc = BrowserService(paths=paths)
+        return _lazy_svc
+
     fast_flag: bool | None = True if args.fast else None
     cmd = str(args.command)
     on_pause = str(args.on_pause)
     pause_wait_timeout = float(args.pause_wait_timeout)
+    dialog_policy: str | None = str(args.dialog_policy) if getattr(args, "dialog_policy", None) else None
 
     async def _dispatch(method: str, params: dict[str, Any]) -> CommandResponse:
+        if dialog_policy is not None and method in {
+            "navigate",
+            "snapshot",
+            "read",
+            "screenshot",
+            "click",
+            "type_text",
+            "press_key",
+            "scroll",
+            "batch",
+            "recipe_run",
+        }:
+            params = {**params, "dialog_policy": dialog_policy}
         if use_daemon:
             extra_wait = float(params.get("timeout", 0.0) or 0.0)
             forwarded = await _try_daemon_forward(
@@ -467,10 +551,13 @@ async def execute_cli_args(
             )
             if forwarded is not None:
                 return forwarded
-        fn = getattr(svc, method)
+        fn = getattr(_get_service(), method)
         return await fn(**params)
 
     if cmd == "daemon":
+        from .daemon import ensure_daemon_running, ping_daemon, stop_daemon
+        from .models import CommandResponse, ErrorPayload
+
         action = str(args.daemon_action)
         try:
             if action == "start":
@@ -634,6 +721,8 @@ async def execute_cli_args(
         try:
             text_payload = _resolve_type_text(args, stdin_text=stdin_text)
         except OoneBrowserError as exc:
+            from .models import CommandMeta, CommandResponse, ErrorPayload
+
             resp = CommandResponse(
                 ok=False,
                 command="type",
@@ -701,6 +790,8 @@ async def execute_cli_args(
         try:
             batch_raw = _resolve_batch_payload(args, stdin_text=stdin_text)
         except OoneBrowserError as exc:
+            from .models import CommandMeta, CommandResponse, ErrorPayload
+
             resp = CommandResponse(
                 ok=False,
                 command="batch",
@@ -779,6 +870,7 @@ async def execute_cli_args(
                         "start_step": int(args.start_step),
                         "after_takeover": str(args.after_takeover),
                         "stop_before_irreversible": not bool(args.allow_irreversible),
+                        "skip_gates": bool(args.skip_gates),
                         "dry_run": bool(args.dry_run),
                         "fast": fast_flag,
                         "profile": args.profile,
@@ -789,6 +881,8 @@ async def execute_cli_args(
                     },
                 )
         except OoneBrowserError as exc:
+            from .models import CommandMeta, CommandResponse, ErrorPayload
+
             resp = CommandResponse(
                 ok=False,
                 command="recipe",
@@ -828,12 +922,12 @@ async def execute_cli_args(
     elif cmd == "watch":
         stream = ndjson_writer or sys.stdout
 
-        def _emit_ndjson(ev: WatchEvent) -> None:
+        def _emit_ndjson(ev: Any) -> None:
             if not args.exec_cmd and not args.exec_json:
                 stream.write(ev.model_dump_json() + "\n")
                 stream.flush()
 
-        resp = await svc.watch(
+        resp = await _get_service().watch(
             profile=args.profile,
             cdp_http=args.cdp_http,
             port=args.port,
@@ -853,8 +947,11 @@ async def execute_cli_args(
             on_event=_emit_ndjson,
         )
     elif cmd == "mcp":
+        from .mcp_server import run_mcp_stdio
+        from .models import CommandResponse, ErrorPayload
+
         try:
-            run_mcp_stdio(svc)
+            run_mcp_stdio(_get_service())
             resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
         except OoneBrowserError as exc:
             resp = CommandResponse(
@@ -865,6 +962,8 @@ async def execute_cli_args(
             )
             return resp, exc.exit_code
     else:
+        from .models import CommandResponse, ErrorPayload
+
         resp = CommandResponse(
             ok=False,
             command=cmd,
@@ -882,6 +981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         resp, code = asyncio.run(execute_cli_args(raw_argv))
     except KeyboardInterrupt:
+        from .models import CommandResponse, ErrorPayload
+
         resp = CommandResponse(
             ok=False,
             command="cli",

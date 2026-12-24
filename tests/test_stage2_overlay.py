@@ -45,6 +45,7 @@ class _FakeLoopbackOverlayServer:
         self._sock.settimeout(0.05)
         self.udp_port = int(self._sock.getsockname()[1])
         self._running = True
+        self._ready = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         write_overlay_info(
             paths,
@@ -60,8 +61,10 @@ class _FakeLoopbackOverlayServer:
             },
         )
         self._thread.start()
+        self._ready.wait(timeout=1.0)
 
     def _serve(self) -> None:
+        self._ready.set()
         while self._running:
             try:
                 raw, addr = self._sock.recvfrom(8192)
@@ -89,6 +92,10 @@ class _FakeLoopbackOverlayServer:
             elif kind == "stop":
                 self.events.append(msg)
                 self._running = False
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
             else:
                 self.events.append(msg)
 

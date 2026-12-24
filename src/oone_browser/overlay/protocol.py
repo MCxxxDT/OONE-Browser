@@ -272,6 +272,7 @@ def ping_overlay_udp(
         return None
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        sock.bind(("127.0.0.1", 0))
         sock.settimeout(max(0.1, float(timeout)))
         req = json.dumps({"token": token, "type": "ping"}).encode("utf-8")
         sock.sendto(req, ("127.0.0.1", port))
@@ -296,6 +297,7 @@ def stop_overlay_udp(
     profile: str = "default",
     *,
     wait_seconds: float = 1.5,
+    pid_identity_fn: Any = None,
 ) -> dict[str, Any]:
     """Request clean shutdown of the profile's overlay helper and clean stale metadata if dead."""
     info = read_overlay_info(paths, profile)
@@ -315,12 +317,28 @@ def stop_overlay_udp(
             return {"stopped": True, "was_running": True, "pid": info.get("pid")}
         time.sleep(0.08)
 
-    # Best-effort hard kill if helper refused to exit.
+    # Best-effort hard kill ONLY if PID identity still matches OONE's overlay helper (never kill reused PIDs!).
     pid = int(info.get("pid") or 0)
+    forced_killed = False
+    skipped_unverified = False
     if pid > 0:
-        with suppress(Exception):
-            import signal
+        from ..core.window_host import verify_pid_matches_overlay
 
-            os.kill(pid, signal.SIGTERM)
+        if verify_pid_matches_overlay(pid, profile, identity_fn=pid_identity_fn):
+            with suppress(Exception):
+                import signal
+
+                os.kill(pid, signal.SIGTERM)
+                forced_killed = True
+        else:
+            skipped_unverified = True
     remove_overlay_info(paths, profile, expected_token=token)
-    return {"stopped": True, "was_running": True, "pid": pid, "forced": True}
+    result: dict[str, Any] = {
+        "stopped": forced_killed or not skipped_unverified,
+        "was_running": True,
+        "pid": pid,
+        "forced": forced_killed,
+    }
+    if skipped_unverified:
+        result["skipped_unverified_pid"] = pid
+    return result

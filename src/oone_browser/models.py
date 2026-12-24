@@ -17,6 +17,7 @@ OwnershipMode = Literal["managed", "external", "none"]
 ControlStatus = Literal["running", "paused", "aborted"]
 PaceMode = Literal["auto", "none"]
 PauseBehavior = Literal["wait", "fail"]
+DialogPolicy = Literal["dismiss", "accept", "manual"]
 AfterTakeoverPolicy = Literal["handoff", "verify"]
 BrowserPreflightStatus = Literal[
     "ready",
@@ -114,6 +115,8 @@ class CommandMeta(BaseModel):
     window_count: int = 0
     new_tabs_opened: list[str] = Field(default_factory=list)
     resumed_from_pause: bool = False
+    main_world_fallback: bool = False
+    dialogs_handled: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ElementBounds(BaseModel):

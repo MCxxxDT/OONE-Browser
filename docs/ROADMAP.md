@@ -46,7 +46,15 @@
 - [x] **覆盖层视觉重构与活跃租约自动隐身（`v0.6.2`）**：
   1. 彻底替换厚重荧光外框与双行红蓝胶囊为 **1.5px 极细冰川蓝/香槟金发丝微光边 + 38px 单行灵动岛液态玻璃胶囊 + 悬停幽灵 `×` 按钮**（Windows / macOS 双端统一）；
   2. 新增活跃租约状态机（`OverlayVisibilityLease`）：仅在 Agent 真正执行命令或挂起等待交回时显示覆盖层，空闲 4 秒自动隐身且解除鼠标/双击 `Esc` 拦截（绝不再出现无 Agent 控制却长驻大黄框的幽灵残留），连续空闲 15 分钟自动退出伴生进程。
-- [ ] 后续持续迭代：Linux 原生 Wayland/X11 状态提示条完善与 Mac 真机社区/团队实测反馈打磨。
+
+### Stage 6（v0.7.0 — 已完成并验证）跨平台加固、安全门禁与 MCP/CLI 稳定性全量清零（GitHub Issue #1～#6）
+- [x] **跨平台零崩启动与三平台自动化 CI（Issue #1）**：Win32 专属 ctypes 定义按平台守卫（Linux/macOS 开箱零崩溃）；守护进程 Unix Domain Socket 超长路径自动缩短至临时目录并在受限时回退回环 TCP；正式启用 `.github/workflows/ci.yml`（Ubuntu / macOS / Windows 三平台全量测试）。
+- [x] **MCP 兼容修复、截图直出图像与 CLI 懒加载提速（Issue #2 + 体验优化）**：锁定 `mcp>=1.0,<2` 并兼容 `FastMCP` / `MCPServer` 探测，报错明确区分“未安装”与“版本不兼容”；`browser_screenshot` 直接返回图像内容 + 元数据供视觉模型直读；包入口与 CLI 全面懒加载大幅压缩冷启动耗时。
+- [x] **守护进程转发防重跑（Issue #3）**：明确区分“连接前不可达（可安全本地回退）”与“请求已发出后超时/断连（非幂等动作绝不自动本地重跑）”，并为守护 RPC 增加 `request_id` 幂等去重缓存。
+- [x] **配方严格网址边界校验与续跑门禁（Issue #4）**：重写网址匹配为严格 scheme + host 精确匹配、路径按段边界匹配并安全捕获畸形 URL；`--start-step > 0` 续跑默认保留网址与锚点门禁，显式 `--skip-gates` 才跳过并在输出标记 `gates_skipped: true`。
+- [x] **JavaScript 原生弹窗防卡死（Issue #5）**：监听 `Page.javascriptDialogOpening` / `Page.javascriptDialogClosed`，新增 `--dialog-policy dismiss|accept|manual`（默认 `dismiss` 毫秒级解除阻塞并上报弹窗内容，`manual` 快速失败返回 `JS_DIALOG_OPEN`）。
+- [x] **严格隔离世界执行与杀进程前身份验身（Issue #6）**：`evaluate_isolated` 默认禁止静默降级主世界（显式开启并在触发时于响应元数据标注 `main_world_fallback: true`）；`stop` 与 `overlay stop` 强杀持久化 PID 前跨平台校验进程名与命令行归属，杜绝 PID 复用误杀无关软件。
+- [ ] 后续持续迭代：Linux 原生 Wayland/X11 状态提示条完善与社区实测反馈打磨。
 
 ---
 

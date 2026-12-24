@@ -28,8 +28,9 @@
 # 安装依赖与开发工具
 uv sync --group dev
 
-# 可选：启用 MCP Server 依赖
+# 可选：启用并运行 MCP Server（注意使用 `uv run --extra mcp` 避免 uv 重新同步移除 extra）
 uv sync --extra mcp --group dev
+uv run --extra mcp oone-browser mcp
 
 # 0. 可选：启动本机轻量常驻守护（多步任务提速、减少终端闪现）
 uv run oone-browser daemon start

@@ -74,44 +74,109 @@ def render_recipe_template(template: str, variables: Mapping[str, str]) -> str:
     return _TEMPLATE_VAR_RE.sub(lambda m: str(variables[m.group(1)]), template)
 
 
+def _safe_urlparse(raw: str) -> Any | None:
+    """Parse URL safely, returning None on malformed host/IPv6/port syntax instead of raising ValueError."""
+    try:
+        parsed = urlparse(raw)
+        # Trigger port validation explicitly because urlparse defers malformed port ValueError until `.port`.
+        _ = parsed.port
+        return parsed
+    except ValueError:
+        return None
+
+
+def _normalize_netloc(parsed: Any) -> str:
+    """Normalize `host[:port]` lowercased and stripped of default scheme ports (80/443)."""
+    scheme = str(parsed.scheme or "").lower()
+    host = str(parsed.hostname or "").lower()
+    if not host:
+        return str(parsed.netloc or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return host
+    return f"{host}:{port}"
+
+
 def url_origin_and_path(url: str) -> str:
     """Normalize URL to `scheme://netloc/path` (dropping query/fragment) for takeover invariance checks."""
     clean = redact_url(str(url or "").strip())
-    parsed = urlparse(clean)
-    if not parsed.scheme or not parsed.netloc:
+    parsed = _safe_urlparse(clean)
+    if parsed is None or not parsed.scheme or not parsed.netloc:
         return clean
     path = parsed.path or "/"
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+    return f"{parsed.scheme.lower()}://{_normalize_netloc(parsed)}{path}"
+
+
+def _path_matches_prefix(current_path: str, pattern_path: str) -> bool:
+    """Match URL path by segment boundary (`/admin` matches `/admin` and `/admin/x`, NOT `/administrator`)."""
+    cur_p = current_path or "/"
+    pat_p = pattern_path or "/"
+    if pat_p == "/":
+        return True
+    pat_clean = pat_p.rstrip("/")
+    cur_clean = cur_p.rstrip("/")
+    return cur_clean == pat_clean or cur_clean.startswith(pat_clean + "/")
 
 
 def url_matches_pattern(current_url: str, pattern: str) -> bool:
-    """Match sanitized URL against either a literal prefix or a `*`-wildcard glob pattern."""
+    """Match sanitized URL by strict origin + segment-boundary path (or bounded wildcard globs)."""
     pat = str(pattern or "").strip()
     if not pat:
         return True
     cur = redact_url(str(current_url or "").strip())
     if not cur:
         return False
-    # Normalize scheme/host casing for reliable matching.
-    p_cur = urlparse(cur)
-    cur_norm = f"{p_cur.scheme.lower()}://{p_cur.netloc.lower()}{p_cur.path or '/'}"
-    if p_cur.query:
-        cur_norm = f"{cur_norm}?{p_cur.query}"
 
-    if "*" in pat or "?" in pat:
-        p_pat = urlparse(pat)
-        if p_pat.scheme and p_pat.netloc:
-            pat_norm = f"{p_pat.scheme.lower()}://{p_pat.netloc.lower()}{p_pat.path or '/'}"
-            if p_pat.query:
-                pat_norm = f"{pat_norm}?{p_pat.query}"
-            return fnmatchcase(cur_norm, pat_norm) or fnmatchcase(cur, pat)
-        return fnmatchcase(cur_norm, pat) or fnmatchcase(cur, pat)
+    p_cur = _safe_urlparse(cur)
+    if p_cur is None:
+        return False
+    cur_scheme = p_cur.scheme.lower()
+    cur_netloc = _normalize_netloc(p_cur)
+    cur_path = p_cur.path or "/"
+    cur_pq = f"{cur_path}?{p_cur.query}" if p_cur.query else cur_path
 
-    p_pat = urlparse(pat)
+    has_wildcard = ("*" in pat) or ("?" in pat)
+    if has_wildcard:
+        # Parse wildcard pattern carefully without letting path `*` match across host boundary.
+        if "://" in pat:
+            scheme_pat, rest = pat.split("://", 1)
+            if "/" in rest:
+                host_pat, path_rest = rest.split("/", 1)
+                path_pat = "/" + path_rest
+            elif "?" in rest:
+                host_pat, query_rest = rest.split("?", 1)
+                path_pat = "/?" + query_rest
+            else:
+                host_pat = rest
+                path_pat = "/*"
+            if not fnmatchcase(cur_scheme, scheme_pat.lower()):
+                return False
+            if not fnmatchcase(cur_netloc, host_pat.lower()):
+                return False
+            # Match path/query cleanly against path_pat.
+            if "?" in path_pat:
+                return fnmatchcase(cur_pq, path_pat)
+            return fnmatchcase(cur_path, path_pat) or fnmatchcase(cur_pq, path_pat)
+        cur_norm = f"{cur_scheme}://{cur_netloc}{cur_pq}"
+        return fnmatchcase(cur_norm, pat)
+
+    p_pat = _safe_urlparse(pat)
+    if p_pat is None:
+        return False
     if p_pat.scheme and p_pat.netloc:
-        pat_norm = f"{p_pat.scheme.lower()}://{p_pat.netloc.lower()}{p_pat.path or '/'}"
-        return cur_norm.startswith(pat_norm) or cur.startswith(pat)
-    return cur.startswith(pat)
+        if cur_scheme != p_pat.scheme.lower():
+            return False
+        if cur_netloc != _normalize_netloc(p_pat):
+            return False
+        if not _path_matches_prefix(cur_path, p_pat.path or "/"):
+            return False
+        if p_pat.query:
+            return p_cur.query == p_pat.query or p_cur.query.startswith(p_pat.query + "&")
+        return True
+    # Relative path-only pattern (must match on path segment boundary).
+    return _path_matches_prefix(cur_path, p_pat.path or pat)
 
 
 def validate_anchor_has_selector(anchor: RecipeAnchor | None, *, context: str) -> None:
@@ -398,6 +463,7 @@ async def execute_recipe_on_session(
     variables: Mapping[str, str] | None = None,
     start_step: int = 0,
     stop_before_irreversible: bool = True,
+    skip_gates: bool = False,
     dry_run: bool = False,
     fast: bool | None = None,
     visibility: WindowVisibilityState = "unknown",
@@ -425,19 +491,25 @@ async def execute_recipe_on_session(
     page_info = await read_sanitized_page_info(session)
     cur_url = str(page_info.get("url") or "")
 
-    # Gate 1: Strict start precondition check (prevents hijacking unrelated/ad-hoc pages!).
-    if start_step == 0:
-        if recipe.start_url_pattern and not url_matches_pattern(cur_url, recipe.start_url_pattern):
+    # Gate 1: Strict precondition check on BOTH start_step == 0 AND start_step > 0 (unless --skip-gates is explicit!).
+    if not skip_gates:
+        entry_url_pattern = (
+            recipe.steps[start_step].url_pattern
+            if (start_step > 0 and recipe.steps[start_step].url_pattern)
+            else recipe.start_url_pattern
+        )
+        if entry_url_pattern and not url_matches_pattern(cur_url, entry_url_pattern):
             raise OoneBrowserError(
                 ErrorCode.RECIPE_PRECONDITION_MISMATCH,
-                f"Current URL does not match recipe '{recipe.name}' start_url_pattern '{recipe.start_url_pattern}'. "
-                "Aborting recipe with 0 clicks so Agent can handle this task normally.",
+                f"Current URL does not match recipe '{recipe.name}' URL gate '{entry_url_pattern}' "
+                f"(start_step={start_step}). Aborting recipe with 0 clicks so Agent can handle this task normally.",
                 recoverable=True,
                 details={
                     "recipe": recipe.name,
+                    "start_step": start_step,
                     "fallback_to_agent": True,
-                    "reason": "start_url_mismatch",
-                    "expected_url_pattern": recipe.start_url_pattern,
+                    "reason": "start_url_mismatch" if start_step == 0 else "resume_url_mismatch",
+                    "expected_url_pattern": entry_url_pattern,
                     "current_url": cur_url,
                 },
             )
@@ -455,11 +527,12 @@ async def execute_recipe_on_session(
                 if elem is None:
                     raise OoneBrowserError(
                         ErrorCode.RECIPE_PRECONDITION_MISMATCH,
-                        f"Recipe '{recipe.name}' precondition anchor #{a_idx} failed ({reason}). "
+                        f"Recipe '{recipe.name}' precondition anchor #{a_idx} failed ({reason}, start_step={start_step}). "
                         "Aborting recipe with 0 clicks so Agent can handle this task normally.",
                         recoverable=True,
                         details={
                             "recipe": recipe.name,
+                            "start_step": start_step,
                             "fallback_to_agent": True,
                             "reason": f"precondition_{reason}",
                             "precondition_index": a_idx,
@@ -509,7 +582,8 @@ async def execute_recipe_on_session(
                 "recipe": recipe.name,
                 "status": "dry_run_ok" if first_anchor_ok else "dry_run_anchor_mismatch",
                 "dry_run": True,
-                "preconditions_ok": True,
+                "preconditions_ok": not skip_gates,
+                "gates_skipped": bool(skip_gates),
                 "start_step": start_step,
                 "total_steps": len(recipe.steps),
                 "first_step_anchor_ok": first_anchor_ok,
@@ -546,6 +620,7 @@ async def execute_recipe_on_session(
                     "recipe": recipe.name,
                     "status": "awaiting_confirmation",
                     "stopped_before_irreversible": True,
+                    "gates_skipped": bool(skip_gates),
                     "next_step_index": idx,
                     "completed_steps": len(outcomes),
                     "total_steps": len(recipe.steps),
@@ -805,6 +880,7 @@ async def execute_recipe_on_session(
             "recipe": recipe.name,
             "status": "completed",
             "zero_token_replay": True,
+            "gates_skipped": bool(skip_gates),
             "start_step": start_step,
             "completed_steps": len(outcomes),
             "total_steps": len(recipe.steps),

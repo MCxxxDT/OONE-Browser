@@ -4,26 +4,57 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from contextlib import suppress
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+import uuid
 
 from .core.clock import DEFAULT_CLOCK, ensure_utc
 from .errors import BrowserConnectionError, ErrorCode
 from .models import CommandResponse, ErrorPayload
 from .paths import BrowserPaths
 from .platform import DaemonTransportKind, get_platform_adapter
-from .service import BrowserService
+
+if TYPE_CHECKING:
+    from .service import BrowserService
 
 _MAX_RPC_LINE_BYTES = 16 * 1024 * 1024  # 16 MB cap for large batch/snapshot payloads
+_MAX_UDS_PATH_BYTES = 96  # Conservative cross-platform AF_UNIX limit (104B macOS / 108B Linux)
 _WIN32_DAEMON_FLAGS = 0x08000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 _WIN32_BREAKAWAY = 0x01000000
+
+
+class DaemonNotReachableError(BrowserConnectionError):
+    """Raised before any RPC request leaves the client (safe for local fallback)."""
+
+
+class DaemonDispatchUncertainError(BrowserConnectionError):
+    """Raised after RPC request bytes were written to the daemon but no valid reply arrived.
+
+    Callers MUST NOT automatically re-run non-idempotent commands locally because the daemon
+    may have already executed or be executing the action.
+    """
+
+
+def resolve_uds_socket_path(paths: BrowserPaths, profile: str) -> Path | None:
+    """Return a valid AF_UNIX socket path <= 96 UTF-8 bytes, shortening via tempdir if needed."""
+    primary = paths.daemon_socket_path(profile)
+    if len(str(primary).encode("utf-8")) <= _MAX_UDS_PATH_BYTES:
+        return primary
+    digest = hashlib.sha256(str(primary).encode("utf-8")).hexdigest()[:16]
+    short_path = Path(tempfile.gettempdir()) / f"oone-d-{digest}.sock"
+    if len(str(short_path).encode("utf-8")) <= _MAX_UDS_PATH_BYTES:
+        return short_path
+    return None
 
 
 def _chmod_0600(path: Path) -> None:
@@ -56,10 +87,12 @@ def _write_daemon_info(paths: BrowserPaths, profile: str, payload: dict[str, Any
 
 def _remove_daemon_files(paths: BrowserPaths, profile: str, *, expected_token: str | None = None) -> None:
     info_path = paths.daemon_info_path(profile)
-    if expected_token is not None:
-        current = read_daemon_info(paths, profile)
-        if current and current.get("token") != expected_token:
-            return
+    current = read_daemon_info(paths, profile)
+    if expected_token is not None and current and current.get("token") != expected_token:
+        return
+    if current and current.get("socket_path"):
+        with suppress(OSError):
+            Path(str(current["socket_path"])).unlink(missing_ok=True)
     with suppress(OSError):
         info_path.unlink(missing_ok=True)
     sock_path = paths.daemon_socket_path(profile)
@@ -99,40 +132,98 @@ async def daemon_rpc_call(
     *,
     timeout: float = 660.0,
     connect_timeout: float = 2.0,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Send a single authenticated JSON-line RPC call to a profile's running daemon."""
+    """Send a single authenticated JSON-line RPC call to a profile's running daemon.
+
+    Raises `DaemonNotReachableError` if connection failed BEFORE sending request bytes (safe
+    to fall back locally), and `DaemonDispatchUncertainError` if request bytes were already
+    sent to the daemon but the reply timed out or connection dropped (NEVER auto-retry
+    non-idempotent actions).
+    """
     info = read_daemon_info(paths, profile)
     if not info or not info.get("token"):
-        raise BrowserConnectionError(
+        raise DaemonNotReachableError(
             f"No active daemon found for profile '{profile}'.",
             code=ErrorCode.DAEMON_UNAVAILABLE,
         )
     try:
         reader, writer = await _open_daemon_connection(info, timeout=connect_timeout)
     except Exception as exc:
-        raise BrowserConnectionError(
+        raise DaemonNotReachableError(
             f"Daemon for profile '{profile}' is unreachable: {type(exc).__name__}: {exc}",
             code=ErrorCode.DAEMON_UNAVAILABLE,
         ) from exc
 
+    req_id = request_id or uuid.uuid4().hex
+    dispatched = False
     try:
         req = {
             "token": str(info["token"]),
+            "request_id": req_id,
             "method": str(method),
             "params": dict(params or {}),
         }
-        writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        await writer.drain()
-        raw_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        if not raw_line:
-            raise BrowserConnectionError(
-                f"Daemon closed connection before replying to '{method}'.",
+        try:
+            writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+            dispatched = True
+        except Exception as exc:
+            raise DaemonNotReachableError(
+                f"Failed to send '{method}' to daemon before dispatch completed: {type(exc).__name__}: {exc}",
                 code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": False, "request_id": req_id, "method": method},
+            ) from exc
+
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        except TimeoutError as exc:
+            raise DaemonDispatchUncertainError(
+                f"Timed out waiting for daemon reply to '{method}' after request was sent.",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method, "timeout": True},
+            ) from exc
+        except Exception as exc:
+            raise DaemonDispatchUncertainError(
+                f"Daemon connection interrupted after sending '{method}': {type(exc).__name__}: {exc}",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method},
+            ) from exc
+
+        if not raw_line:
+            raise DaemonDispatchUncertainError(
+                f"Daemon closed connection before replying to '{method}' after request was sent.",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method},
             )
-        parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+        try:
+            parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise DaemonDispatchUncertainError(
+                f"Invalid JSON reply from daemon for '{method}' after request was sent.",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method},
+            ) from exc
         if not isinstance(parsed, dict):
-            raise BrowserConnectionError("Invalid JSON reply from daemon.", code=ErrorCode.DAEMON_UNAVAILABLE)
+            raise DaemonDispatchUncertainError(
+                f"Malformed non-object reply from daemon for '{method}'.",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method},
+            )
         return parsed
+    except (DaemonNotReachableError, DaemonDispatchUncertainError):
+        raise
+    except Exception as exc:
+        if dispatched:
+            raise DaemonDispatchUncertainError(
+                f"Unexpected error waiting for daemon reply to '{method}': {type(exc).__name__}: {exc}",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+                details={"request_dispatched": True, "request_id": req_id, "method": method},
+            ) from exc
+        raise DaemonNotReachableError(
+            f"Unexpected daemon connection error before dispatch: {type(exc).__name__}: {exc}",
+            code=ErrorCode.DAEMON_UNAVAILABLE,
+        ) from exc
     finally:
         writer.close()
         with suppress(Exception):
@@ -240,6 +331,7 @@ class ProfileDaemonServer:
         self._bound_info: dict[str, Any] = {}
         self._idle_task: asyncio.Task[None] | None = None
         self._active_requests: int = 0
+        self._recent_replies: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     @property
     def info(self) -> dict[str, Any]:
@@ -247,25 +339,35 @@ class ProfileDaemonServer:
 
     async def start(self) -> dict[str, Any]:
         self._service.paths.ensure_profile_dirs(self._profile)
+        uds_bound = False
         if self._transport == "uds":
-            sock_path = self._service.paths.daemon_socket_path(self._profile)
-            with suppress(OSError):
-                sock_path.unlink(missing_ok=True)
-            self._server = await asyncio.start_unix_server(
-                self._handle_client,
-                path=str(sock_path),
-                limit=_MAX_RPC_LINE_BYTES,
-            )
-            _chmod_0600(sock_path)
-            self._bound_info = {
-                "profile": self._profile,
-                "pid": os.getpid(),
-                "transport": "uds",
-                "socket_path": str(sock_path),
-                "token": self._token,
-                "started_at_utc": self._started_at_utc,
-            }
-        else:
+            sock_path = resolve_uds_socket_path(self._service.paths, self._profile)
+            if sock_path is not None:
+                with suppress(OSError):
+                    sock_path.unlink(missing_ok=True)
+                try:
+                    self._server = await asyncio.start_unix_server(
+                        self._handle_client,
+                        path=str(sock_path),
+                        limit=_MAX_RPC_LINE_BYTES,
+                    )
+                    _chmod_0600(sock_path)
+                    self._bound_info = {
+                        "profile": self._profile,
+                        "pid": os.getpid(),
+                        "transport": "uds",
+                        "socket_path": str(sock_path),
+                        "token": self._token,
+                        "started_at_utc": self._started_at_utc,
+                    }
+                    uds_bound = True
+                except OSError:
+                    # Fall back cleanly to authenticated loopback TCP if AF_UNIX path/perms fail.
+                    self._transport = "tcp"
+            else:
+                self._transport = "tcp"
+
+        if not uds_bound:
             self._server = await asyncio.start_server(
                 self._handle_client,
                 host="127.0.0.1",
@@ -329,6 +431,13 @@ class ProfileDaemonServer:
 
             method = str(req.get("method") or "").strip()
             params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            req_id = str(req.get("request_id") or "").strip()
+
+            if req_id and req_id in self._recent_replies:
+                cached = self._recent_replies[req_id]
+                writer.write((json.dumps(cached, ensure_ascii=False) + "\n").encode("utf-8"))
+                await writer.drain()
+                return
 
             if method == "ping":
                 reply = {
@@ -362,6 +471,10 @@ class ProfileDaemonServer:
                         error=ErrorPayload(code=ErrorCode.INVALID_ARGS.value, message=str(exc)),
                     )
                     reply = {"ok": True, "response": err_resp.model_dump()}
+                if req_id:
+                    self._recent_replies[req_id] = reply
+                    while len(self._recent_replies) > 64:
+                        self._recent_replies.popitem(last=False)
             else:
                 reply = {
                     "ok": False,
@@ -468,6 +581,8 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--idle-timeout", type=float, default=1800.0)
     args = parser.parse_args(argv)
+
+    from .service import BrowserService
 
     paths = BrowserPaths(data_dir=args.data_dir)
     service = BrowserService(paths=paths, keep_warm_sessions=True)

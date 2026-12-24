@@ -120,14 +120,9 @@ def test_mcp_tool_catalog_and_missing_optional_dependency(monkeypatch: pytest.Mo
         "browser_await_resume",
     }.issubset(names)
 
-    real_import = builtins.__import__
+    import importlib.util
 
-    def _block_mcp(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "mcp" or name.startswith("mcp."):
-            raise ImportError("simulated missing mcp extra")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _block_mcp)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "mcp" else object())
     with pytest.raises(OoneBrowserError) as exc_info:
         create_mcp_server()
     assert exc_info.value.code == ErrorCode.MCP_DEPENDENCY_MISSING

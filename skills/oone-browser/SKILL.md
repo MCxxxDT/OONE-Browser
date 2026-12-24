@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   owner: OONE
 ---
 
@@ -105,8 +105,9 @@ oone-browser daemon stop
 
 ## 响应结构与错误处理
 
-- 每条命令均在 `stdout` 输出单一 UTF-8 JSON 对象：`{ok, command, profile, data, meta, error}`；`meta` 始终包含 `visibility`、`ownership`、`page_tab_count`、`window_count`、`new_tabs_opened`、`resumed_from_pause`。
-- 常见退出码：`0` 成功、`2` 参数错误、`10` 浏览器/守护未启动或端口冲突、`11` 标签页或快照 `@eN` 失效、`12` 动作或截图超时、`13` 人工暂停/中止或策略拦截（含 `NEW_TAB_BLOCKED`）、`14` 并发锁超时。
+- 每条命令均在 `stdout` 输出单一 UTF-8 JSON 对象：`{ok, command, profile, data, meta, error}`；`meta` 始终包含 `visibility`、`ownership`、`page_tab_count`、`window_count`、`new_tabs_opened`、`resumed_from_pause`、`main_world_fallback`、`dialogs_handled`。
+- 原生 JS 弹窗（`alert`/`confirm`/`prompt`）默认按 `--dialog-policy dismiss` 毫秒级自动取消并在 `meta.dialogs_handled` 中上报弹窗内容（可选 `--dialog-policy accept` 或 `--dialog-policy manual` 快速失败返回 `JS_DIALOG_OPEN`），避免页面卡死超时。
+- 常见退出码：`0` 成功、`2` 参数错误、`10` 浏览器/守护未启动或端口冲突、`11` 标签页或快照 `@eN` 失效、`12` 动作或截图超时、`13` 人工暂停/中止或策略拦截（含 `NEW_TAB_BLOCKED`、`JS_DIALOG_OPEN`、`RECIPE_PRECONDITION_MISMATCH`）、`14` 并发锁超时。
 - 完整参数与回调配方请按需查阅：
   - `references/cli-reference.md`
   - `references/watch-recipes.md`
