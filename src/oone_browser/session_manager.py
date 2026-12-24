@@ -30,6 +30,7 @@ from .core.window_host import (
     parse_cdp_port,
 )
 from .errors import (
+    ActionTimeoutError,
     BrowserConnectionError,
     ErrorCode,
     InvalidArgsError,
@@ -157,44 +158,84 @@ async def _wait_for_navigation_commit(
     previous_url: str = "",
     timeout: float = 8.0,
     clock: Clock | None = None,
-) -> None:
-    """Wait briefly for a requested non-blank navigation to commit without enabling Runtime."""
+) -> dict[str, Any]:
+    """Wait for a requested non-blank navigation to commit and report structured commit status."""
     clean_expected = str(expected_url or "").strip()
     if not clean_expected or clean_expected.lower() == "about:blank":
-        return
+        return {"committed": True, "timed_out": False, "error_page": False, "ready_state": "complete", "current_url": clean_expected, "elapsed_seconds": 0.0}
     if not session.is_connected or not session.sid:
-        return
+        return {"committed": False, "timed_out": True, "error_page": False, "ready_state": "", "current_url": "", "elapsed_seconds": 0.0}
 
     clk = clock or DEFAULT_CLOCK
+    start_mono = float(clk.monotonic())
     total_wait = max(0.2, float(timeout))
-    deadline = float(clk.monotonic()) + total_wait
+    deadline = start_mono + total_wait
     wall_elapsed = 0.0
     norm_prev = _normalize_url_for_compare(previous_url)
     expect_url_change = bool(norm_prev) and norm_prev != _normalize_url_for_compare(clean_expected)
     committed_wall: float | None = None
+    last_url = ""
+    last_ready_state = ""
 
     while float(clk.monotonic()) < deadline and wall_elapsed < total_wait:
         meta = await _read_raw_page_meta(session, timeout=min(2.0, total_wait))
         cur_url = str(meta.get("url") or "").strip()
         ready_state = str(meta.get("ready_state") or "").strip().lower()
         cur_norm = _normalize_url_for_compare(cur_url)
+        last_url = cur_url
+        last_ready_state = ready_state
+        elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
+
+        if cur_norm.startswith("chrome-error://"):
+            return {
+                "committed": False,
+                "timed_out": False,
+                "error_page": True,
+                "ready_state": ready_state,
+                "current_url": cur_url,
+                "elapsed_seconds": elapsed,
+            }
 
         committed = bool(cur_url) and cur_norm != "about:blank"
         if committed and expect_url_change and cur_norm == norm_prev:
             committed = False
 
         if committed:
-            if not ready_state or ready_state == "complete" or cur_norm.startswith("chrome-error://"):
-                return
+            if not ready_state or ready_state == "complete":
+                return {
+                    "committed": True,
+                    "timed_out": False,
+                    "error_page": False,
+                    "ready_state": ready_state or "complete",
+                    "current_url": cur_url,
+                    "elapsed_seconds": elapsed,
+                }
             if committed_wall is None:
                 committed_wall = wall_elapsed
             elif (wall_elapsed - committed_wall) >= 2.0 and ready_state == "interactive":
-                return
+                return {
+                    "committed": True,
+                    "timed_out": False,
+                    "error_page": False,
+                    "ready_state": ready_state,
+                    "current_url": cur_url,
+                    "elapsed_seconds": elapsed,
+                }
 
         before_mono = float(clk.monotonic())
         await asyncio.sleep(0.2)
         if float(clk.monotonic()) <= before_mono:
             wall_elapsed += 0.2
+
+    elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
+    return {
+        "committed": False,
+        "timed_out": True,
+        "error_page": False,
+        "ready_state": last_ready_state,
+        "current_url": last_url,
+        "elapsed_seconds": elapsed,
+    }
 
 
 async def read_viewport_metrics(
@@ -689,8 +730,9 @@ class SessionManager:
                         finally:
                             store.release_suppression_lease(lease, trailing_seconds=1.5)
 
+            nav_commit: dict[str, Any] | None = None
             if navigated and url and url.strip().lower() != "about:blank":
-                await _wait_for_navigation_commit(
+                nav_commit = await _wait_for_navigation_commit(
                     session,
                     expected_url=url,
                     previous_url=previous_url,
@@ -724,6 +766,12 @@ class SessionManager:
             "window_count": window_count,
             **page_info,
         }
+        if nav_commit is not None:
+            data["navigation_committed"] = bool(nav_commit["committed"])
+            if nav_commit["timed_out"]:
+                data["navigation_timed_out"] = True
+            if nav_commit["error_page"]:
+                data["navigation_error_page"] = True
         return data, visibility, ownership
 
     async def resolve_active_endpoint(
@@ -1252,10 +1300,11 @@ class SessionManager:
         new_tab: bool = False,
         allow_url_new_tab: bool = False,
         wait_seconds: float = 0.0,
+        wait_timeout: float = 8.0,
         quiet_tail_seconds: float = 2.0,
         dialog_policy: DialogPolicy | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
-        """Navigate bound tab (or a guarded new tab) while suppressing watch self-triggers."""
+        """Navigate bound tab (or a guarded new tab) and verify commit instead of silently succeeding on timeout."""
         clean_url = str(url or "").strip()
         if not clean_url:
             raise InvalidArgsError("Navigation URL must be non-empty.")
@@ -1284,13 +1333,43 @@ class SessionManager:
                 previous_url = str((await _read_raw_page_meta(session, timeout=1.5)).get("url") or "")
                 await session.navigate(clean_url)
             store.clear_snapshot()
-            await _wait_for_navigation_commit(
+            commit_info = await _wait_for_navigation_commit(
                 session,
                 expected_url=clean_url,
                 previous_url=previous_url,
-                timeout=8.0,
+                timeout=max(0.2, float(wait_timeout)),
                 clock=self._clock,
             )
+            if commit_info["error_page"]:
+                cur_redacted = redact_url(str(commit_info.get("current_url") or ""))
+                raise ActionTimeoutError(
+                    f"Navigation to {redact_url(clean_url)} landed on a browser error page ({cur_redacted}).",
+                    code=ErrorCode.ACTION_TIMEOUT,
+                    details={
+                        "requested_url": redact_url(clean_url),
+                        "current_url": cur_redacted,
+                        "committed": False,
+                        "timed_out": False,
+                        "error_page": True,
+                        "elapsed_seconds": commit_info["elapsed_seconds"],
+                    },
+                )
+            if commit_info["timed_out"]:
+                cur_redacted = redact_url(str(commit_info.get("current_url") or ""))
+                raise ActionTimeoutError(
+                    f"Navigation to {redact_url(clean_url)} timed out after {float(wait_timeout):.1f}s without committing "
+                    f"(current: {cur_redacted or 'unknown'}, ready_state={commit_info['ready_state'] or 'unknown'}).",
+                    code=ErrorCode.ACTION_TIMEOUT,
+                    details={
+                        "requested_url": redact_url(clean_url),
+                        "current_url": cur_redacted,
+                        "ready_state": str(commit_info.get("ready_state") or ""),
+                        "committed": False,
+                        "timed_out": True,
+                        "error_page": False,
+                        "elapsed_seconds": commit_info["elapsed_seconds"],
+                    },
+                )
             if wait_seconds > 0:
                 await asyncio.sleep(float(wait_seconds))
             page_info = await read_sanitized_page_info(session)
@@ -1302,6 +1381,9 @@ class SessionManager:
                 "target_id": session.tab_id,
                 "requested_url": redact_url(clean_url),
                 "new_tab": bool(new_tab),
+                "committed": True,
+                "ready_state": str(commit_info.get("ready_state") or "complete"),
+                "navigation_elapsed_seconds": commit_info["elapsed_seconds"],
                 "page_tab_count": page_tab_count,
                 "window_count": window_count,
                 **page_info,

@@ -55,12 +55,13 @@
 - [x] **JavaScript 原生弹窗防卡死（Issue #5）**：监听 `Page.javascriptDialogOpening` / `Page.javascriptDialogClosed`，新增 `--dialog-policy dismiss|accept|manual`（默认 `dismiss` 毫秒级解除阻塞并上报弹窗内容，`manual` 快速失败返回 `JS_DIALOG_OPEN`）。
 - [x] **严格隔离世界执行与杀进程前身份验身（Issue #6）**：`evaluate_isolated` 默认禁止静默降级主世界（显式开启并在触发时于响应元数据标注 `main_world_fallback: true`）；`stop` 与 `overlay stop` 强杀持久化 PID 前跨平台校验进程名与命令行归属，杜绝 PID 复用误杀无关软件。
 - [x] **覆盖层探活可观测诊断与三平台 CI 稳定化（`v0.7.1`）**：为覆盖层本机 UDP 探活补齐窗口内重试与结构化故障诊断（不再静默吞掉权限/超时等底层异常且绝不泄露令牌）；三平台 CI 切换 `macos-15-intel` 并加入并发去重与手动触发，避免 GitHub ARM64 托管机排队超时取消。
+- [x] **架构瘦身与命令注册表单一事实源（`v0.7.2`，回应 Issue #7）**：新增轻量级 `command_registry.py` 单一事实源统一驱动 CLI 解析分发、MCP 29 个工具动态注册、守护进程白名单、幂等集合与弹窗策略集合；将 338 行配方回放引擎独立拆为 `recipe_runner.py`；抽取 `actions.py` 公共目标解析与守卫执行层；清理约 190 行真死代码与冗余 CI 示例副本，并全量补齐 Skill 命令参考手册（29 个统一命令 + 3 个 CLI 专属命令）。
 
-### Stage 7（v0.8.0 — 规划中）社区实测建议与通用交互能力补齐
-- [ ] **快照排序与阅读体验融合**：按 DOM/视觉阅读顺序优化 `snapshot` 控件排序，防长列表淹没表单项，并统一 `snapshot` 与 `read` 的互补叙事。
-- [ ] **点击前置校验与动作结果回读**：`click` 拦截禁用态（`disabled`）控件与遮挡命中检测（hit-test）；`type` / `scroll` / `navigate` 补齐确定性结果核验。
-- [ ] **文件与会话状态能力**：通用文件上传/下载支持，以及 Cookie / Web Storage 安全导入导出。
-- [ ] **只读观测增强与 Linux 提示条**：浏览器 Console / 网络请求摘要采集（零主世界注入），以及 Linux 原生 Wayland/X11 状态提示条完善。
+### Stage 7（v0.8.0 — 已落地第一阶段交互准确度升级，持续演进）
+- [x] **快照视觉阅读顺序与表单防淹没（`v0.8.0`）**：`snapshot` 统一按真实视觉阅读顺序（12px 水平行带自上而下、从左到右）编排 `@eN` 编号，截断至 `max_elements` 时优先保护表单输入与提交控件不被长列表/导航链接淹没。
+- [x] **点击禁用拦截、遮挡命中检测与动作结果回读核验（`v0.8.0`）**：`click` 前置拦截快照/实时 DOM 禁用态（`ELEMENT_DISABLED`）与弹窗/蒙层遮挡（`ELEMENT_OCCLUDED`，支持显式 `--force` 覆盖）；`type` 拦截禁用框并附带零明文回显的长度变更核验；`scroll` 返回真实观测滚动位移与触顶/触底边界；`navigate` 提交超时或落入浏览器错误页显式返回 `ACTION_TIMEOUT` 绝不静默成功。
+- [ ] **文件与会话状态能力（下一阶段）**：通用文件上传/下载支持，以及 Cookie / Web Storage 安全导入导出。
+- [ ] **只读观测增强与架构边界收口（下一阶段）**：浏览器 Console / 网络请求摘要采集（零主世界注入）、`window_host` 与 `platform/` 双向延迟导入整理，以及 Linux 原生 Wayland/X11 状态提示条完善。
 
 ---
 

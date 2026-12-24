@@ -56,8 +56,5 @@ class FakeClock:
         self._now = self._now + timedelta(seconds=delta)
         self._mono += delta
 
-    def set_now(self, dt: datetime) -> None:
-        self._now = ensure_utc(dt)
-
 
 DEFAULT_CLOCK: Clock = SystemClock()

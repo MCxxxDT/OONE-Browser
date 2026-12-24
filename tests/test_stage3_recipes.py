@@ -223,7 +223,7 @@ async def test_recipe_zero_token_replay_irreversible_guard_and_self_healing(
         assert r_fail.error.code == ErrorCode.RECIPE_STEP_FAILED.value
         assert r_fail.error.details["status"] == "needs_agent_heal"
         assert r_fail.error.details["failed_step_index"] == 1
-        assert '@e1 button "保存简历"' in r_fail.error.details["current_snapshot_text"]
+        assert 'button "保存简历"' in r_fail.error.details["current_snapshot_text"]
 
         # Patch broken step #1 and resume cleanly from step #1!
         r_patch, c_patch = await execute_cli_args(

@@ -381,60 +381,6 @@ def build_chrome_launch_args(
     return args
 
 
-def _enum_cdp_chrome_hwnds_checked(port: int) -> tuple[bool, set[int], list[int]]:
-    if os.name != "nt":
-        return False, set(), []
-    if listening_pids_on_port is not _ORIGINAL_LISTENING_PIDS_ON_PORT:
-        probe_ok, pids = True, listening_pids_on_port(port)
-    else:
-        probe_ok, pids = _query_listening_pids_checked(port)
-    if not probe_ok:
-        return False, set(), []
-    if not pids:
-        return True, set(), []
-
-    user32 = None
-    hdesk = None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        hdesk = user32.OpenDesktopW("Default", 0, False, 0x0040)
-        hwnds: list[int] = []
-        wndenumproc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-        def _enum_cb(hwnd: int, _lparam: int) -> bool:
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in pids:
-                cls_buff = ctypes.create_unicode_buffer(256)
-                user32.GetClassNameW(hwnd, cls_buff, 256)
-                matched = cls_buff.value == "Chrome_WidgetWin_1"
-                if not matched:
-                    length = user32.GetWindowTextLengthW(hwnd)
-                    buff = ctypes.create_unicode_buffer(length + 1)
-                    user32.GetWindowTextW(hwnd, buff, length + 1)
-                    lowered = buff.value.lower()
-                    matched = any(tok in lowered for tok in _BROWSER_TITLE_TOKENS)
-                if matched:
-                    hwnds.append(hwnd)
-            return True
-
-        cb_ref = wndenumproc(_enum_cb)
-        if hdesk:
-            user32.EnumDesktopWindows(hdesk, cb_ref, 0)
-        else:
-            user32.EnumWindows(cb_ref, 0)
-        return True, pids, hwnds
-    except Exception:
-        return False, pids, []
-    finally:
-        if user32 is not None and hdesk:
-            with suppress(Exception):
-                user32.CloseDesktop(hdesk)
-
-
 def query_win32_window_visibility(port: int) -> WindowVisibilityState:
     """Inspect OS window visibility/foreground state without stealing OS focus (cross-platform)."""
     adapter = get_platform_adapter(listening_pids_fn=listening_pids_on_port)

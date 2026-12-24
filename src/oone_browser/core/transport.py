@@ -146,8 +146,6 @@ class RawCdpSession:
         self.sid: str | None = None
         self.is_reused_tab: bool = False
         self._events: list[dict[str, Any]] = []
-        self._event_base_seq: int = 0
-        self._event_signal = asyncio.Event()
         self._event_subscribers: dict[int, asyncio.Queue[dict[str, Any]]] = {}
         self._sub_seq = 0
         self._invalidation_listeners: dict[int, Callable[[str | None], None]] = {}
@@ -208,18 +206,6 @@ class RawCdpSession:
     @property
     def events(self) -> list[dict[str, Any]]:
         return list(self._events)
-
-    @property
-    def event_cursor(self) -> int:
-        return self._event_base_seq + len(self._events)
-
-    def events_since(self, cursor: int) -> list[dict[str, Any]]:
-        start = max(0, int(cursor) - self._event_base_seq)
-        return list(self._events[start:])
-
-    def clear_events(self) -> None:
-        self._event_base_seq += len(self._events)
-        self._events.clear()
 
     def subscribe_events(
         self,
@@ -450,14 +436,12 @@ class RawCdpSession:
                     self._events.append(data)
                     if len(self._events) > self._max_events:
                         del self._events[: self._trim_events]
-                        self._event_base_seq += self._trim_events
                     for queue in list(self._event_subscribers.values()):
                         if queue.full():
                             with suppress(asyncio.QueueEmpty):
                                 queue.get_nowait()
                         with suppress(asyncio.QueueFull):
                             queue.put_nowait(data)
-                    self._event_signal.set()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -596,35 +580,6 @@ class RawCdpSession:
             )
         result = reply.get("result")
         return dict(result) if isinstance(result, dict) else {}
-
-    async def drain_events(self, duration: float) -> list[dict[str, Any]]:
-        """Wait up to `duration` seconds for buffered CDP events without sending commands."""
-        total_duration = float(duration)
-        if total_duration <= 0:
-            await asyncio.sleep(0)
-            return list(self._events)
-
-        deadline = self._clock.monotonic() + total_duration
-        wall_elapsed = 0.0
-        while True:
-            remaining = deadline - self._clock.monotonic()
-            if remaining <= 0 or wall_elapsed >= total_duration:
-                break
-            step = min(0.2, remaining, max(0.0, total_duration - wall_elapsed))
-            if step <= 0:
-                break
-            self._event_signal.clear()
-            before_clock = self._clock.monotonic()
-            before_wall = time.monotonic()
-            try:
-                await asyncio.wait_for(self._event_signal.wait(), timeout=step)
-            except TimeoutError:
-                if self._clock.monotonic() <= before_clock:
-                    wall_elapsed += step
-                continue
-            if self._clock.monotonic() <= before_clock:
-                wall_elapsed += max(0.0, time.monotonic() - before_wall)
-        return list(self._events)
 
     async def get_page_targets(self) -> list[dict[str, Any]]:
         """Return all open page-type targets."""
@@ -922,29 +877,6 @@ class RawCdpSession:
             return None
         return result_obj.get("value")
 
-    async def focus_emulation(self, enabled: bool) -> None:
-        """Refcounted native CDP focus emulation without main-world JS patching."""
-        if enabled:
-            was_inactive = self._focus_emulation_depth == 0
-            self._focus_emulation_depth += 1
-            if was_inactive and self.sid:
-                await self.send(
-                    "Emulation.setFocusEmulationEnabled",
-                    {"enabled": True},
-                    session_id=self.sid,
-                )
-        else:
-            if self._focus_emulation_depth == 0:
-                return
-            self._focus_emulation_depth -= 1
-            if self._focus_emulation_depth == 0 and self.sid:
-                with suppress(Exception):
-                    await self.send(
-                        "Emulation.setFocusEmulationEnabled",
-                        {"enabled": False},
-                        session_id=self.sid,
-                    )
-
     async def find_page_window_id(self) -> int | None:
         if self.tab_id:
             with suppress(Exception):
@@ -996,30 +928,6 @@ class RawCdpSession:
                     },
                 )
         return True
-
-    async def minimize_window(self) -> bool:
-        win_id = await self.find_page_window_id()
-        if win_id is None:
-            return False
-        try:
-            await self.send(
-                "Browser.setWindowBounds",
-                {"windowId": win_id, "bounds": {"windowState": "minimized"}},
-            )
-            return True
-        except Exception:
-            return False
-
-    async def close_tab(self) -> None:
-        """Detach from reused tabs without closing them; close only tabs created by this session."""
-        if self.is_reused_tab:
-            self.invalidate_tab_session()
-            return
-        if self.tab_id:
-            tid = self.tab_id
-            with suppress(Exception):
-                await self.send("Target.closeTarget", {"targetId": tid})
-            self.invalidate_tab_session()
 
     async def close(self) -> None:
         """Cancel background reader loop and close the WebSocket without closing the browser."""

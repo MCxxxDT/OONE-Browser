@@ -18,6 +18,7 @@ import time
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from .command_registry import DAEMON_DISPATCHABLE_METHODS
 from .core.clock import DEFAULT_CLOCK, ensure_utc
 from .errors import BrowserConnectionError, ErrorCode
 from .models import CommandResponse, ErrorPayload
@@ -275,39 +276,7 @@ async def stop_daemon(
 class ProfileDaemonServer:
     """Warm per-profile asyncio RPC server dispatching cleanly into one BrowserService instance."""
 
-    _DISPATCHABLE_METHODS: frozenset[str] = frozenset(
-        {
-            "start",
-            "status",
-            "show",
-            "stop",
-            "tabs",
-            "select_tab",
-            "navigate",
-            "snapshot",
-            "read",
-            "screenshot",
-            "click",
-            "type_text",
-            "press_key",
-            "scroll",
-            "wait",
-            "batch",
-            "pause",
-            "resume",
-            "abort",
-            "await_resume",
-            "overlay_start",
-            "overlay_status",
-            "overlay_stop",
-            "recipe_save",
-            "recipe_list",
-            "recipe_show",
-            "recipe_delete",
-            "recipe_patch_step",
-            "recipe_run",
-        }
-    )
+    _DISPATCHABLE_METHODS: frozenset[str] = DAEMON_DISPATCHABLE_METHODS
 
     def __init__(
         self,

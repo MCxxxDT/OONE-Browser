@@ -66,7 +66,7 @@ Honest version, including where OONE loses:
 | Takeover | **Native overlay, click-to-stop, double-Esc, zero-token wait** | Dashboard viewing | Space hand-off | Headed viewing | — |
 | Replay | **Semantic recipe + irreversible-step gate, 0 tokens** | Saved flows (experimental) | Scripts | — | Test scripts |
 | Debugging (console/network/perf) | — | Partial | Partial | **Best in class** | Strong (trace/mock) |
-| Parallel tasks | Single instance by design | Named sessions | **Spaces** | — | Grid/CI |
+| Parallel tasks | Single instance per profile (`--profile` for isolated multi-profile) | Named sessions | **Spaces** | — | Grid/CI |
 | Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
 | License | Source-available, non-commercial | Apache-2.0 | MIT repo, closed browser | Apache-2.0 | Apache-2.0 |
 
@@ -95,9 +95,8 @@ If you need a debugger, use Chrome DevTools MCP. If you need parallel task works
 
 ## Status
 
-Actively developed; CI runs the test suite on Windows, macOS and Ubuntu. Known gaps, in the open: file upload/download, cookie/storage import-export, lightweight console/network logs, parallel task isolation, one-command install. Issues and PRs welcome.
+Actively developed; CI runs the test suite on Windows, macOS and Ubuntu. Known gaps, in the open: file upload/download, cookie/storage import-export, lightweight console/network logs, built-in multi-tab workspace orchestration, one-command install. Issues and PRs welcome.
 
 ## License
 
 Source-available under a personal non-commercial license — see [LICENSE](LICENSE). This is not an OSI open-source license; commercial use needs the author's permission.
-
