@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import json
 from typing import Any
 from uuid import uuid4
 
@@ -177,6 +178,8 @@ def _format_compact_snapshot(
             parts.append(f'"{el.name}"')
         if el.value and el.value != el.name:
             parts.append(f'val="{el.value}"')
+        if el.description and el.description != el.name and el.description != el.value:
+            parts.append(f'info="{el.description}"')
         flags: list[str] = []
         if el.disabled:
             flags.append("disabled")
@@ -189,6 +192,148 @@ def _format_compact_snapshot(
         parts.append(f"[{int(round(b.x))},{int(round(b.y))},{int(round(b.width))},{int(round(b.height))}]")
         lines.append(" ".join(parts))
     return "\n".join(lines)
+
+
+_DOM_SUPPLEMENT_JS_TEMPLATE = r"""
+(() => {
+  const INCLUDE_OFFSCREEN = __INCLUDE_OFFSCREEN__;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+    const op = parseFloat(st.opacity || '1');
+    if (!Number.isNaN(op) && op < 0.05) return false;
+    return true;
+  };
+  const inVp = (rc) => rc.right > 0 && rc.bottom > 0 && rc.left < vw && rc.top < vh;
+  const isTopmost = (el, rc) => {
+    if (!inVp(rc)) return true;
+    const cx = Math.max(1, Math.min(vw - 2, rc.left + rc.width / 2));
+    const cy = Math.max(1, Math.min(vh - 2, rc.top + rc.height / 2));
+    const top = document.elementFromPoint(cx, cy);
+    if (!top) return true;
+    return top === el || el.contains(top) || top.contains(el);
+  };
+
+  const clickables = [];
+  const cards = [];
+  const nodes = document.querySelectorAll(
+    'li, div, span, label, p, article, section, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [contenteditable="true"], [tabindex]'
+  );
+  const NATIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
+  const MAX_SCAN = 2500;
+  const step = nodes.length > MAX_SCAN ? Math.ceil(nodes.length / MAX_SCAN) : 1;
+
+  for (let i = 0; i < nodes.length; i += step) {
+    const el = nodes[i];
+    if (NATIVE_TAGS.has(el.tagName)) continue;
+    const rc = el.getBoundingClientRect();
+    if (rc.width < 16 || rc.height < 14) continue;
+    if (rc.width > vw * 0.96 && rc.height > vh * 0.72) continue;
+    if (!INCLUDE_OFFSCREEN && !inVp(rc)) continue;
+    if (!isVisible(el)) continue;
+
+    const st = window.getComputedStyle(el);
+    const cursor = st.cursor || '';
+    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+    const isCE = el.getAttribute('contenteditable') === 'true' || el.isContentEditable;
+    const tabIdx = el.getAttribute('tabindex');
+    const hasInteractiveHint =
+      cursor === 'pointer' ||
+      isCE ||
+      ['button', 'tab', 'menuitem', 'option', 'switch', 'checkbox', 'radio'].includes(roleAttr) ||
+      (tabIdx !== null && tabIdx !== '-1') ||
+      el.hasAttribute('onclick');
+
+    const txt = cleanText(el.innerText);
+    if (!txt) continue;
+
+    // 1. Capture visible list/card containers (for enriching AX links with salary/meta OR capturing Vue chat rows)
+    if (
+      (el.tagName === 'LI' || el.tagName === 'ARTICLE' || (cursor === 'pointer' && el.tagName === 'DIV')) &&
+      rc.width >= 110 &&
+      rc.height >= 36 &&
+      rc.height <= 280 &&
+      txt.length >= 4 &&
+      txt.length <= 220
+    ) {
+      if (isTopmost(el, rc)) {
+        cards.push({
+          x: Math.round(rc.left * 10) / 10,
+          y: Math.round(rc.top * 10) / 10,
+          w: Math.round(rc.width * 10) / 10,
+          h: Math.round(rc.height * 10) / 10,
+          text: txt.slice(0, 140),
+          clickable: hasInteractiveHint,
+        });
+      }
+      if (cards.length >= 90) continue;
+    }
+
+    if (!hasInteractiveHint) continue;
+    if (rc.height > 120 || txt.length > 90) continue;
+    // Skip wrapper elements that contain multiple distinct child clickables unless this is a compact leaf control
+    if (el.children.length > 0 && el.querySelectorAll('a, button, input, li').length >= 2) continue;
+    if (!isTopmost(el, rc)) continue;
+
+    clickables.push({
+      role: isCE ? 'textbox' : (roleAttr || 'clickable'),
+      x: Math.round(rc.left * 10) / 10,
+      y: Math.round(rc.top * 10) / 10,
+      w: Math.round(rc.width * 10) / 10,
+      h: Math.round(rc.height * 10) / 10,
+      text: txt.slice(0, 90),
+      disabled: el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/i.test(String(el.className || '')),
+    });
+    if (clickables.length >= 120) break;
+  }
+
+  return JSON.stringify({ clickables, cards });
+})()
+"""
+
+
+def _bounds_overlap_ratio(a: ElementBounds, b: ElementBounds) -> float:
+    ix1 = max(a.x, b.x)
+    iy1 = max(a.y, b.y)
+    ix2 = min(a.x + a.width, b.x + b.width)
+    iy2 = min(a.y + a.height, b.y + b.height)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    min_area = max(1.0, min(a.width * a.height, b.width * b.height))
+    return inter / min_area
+
+
+def _bounds_contains_center(container: ElementBounds, inner: ElementBounds) -> bool:
+    return (
+        container.x - 4.0 <= inner.center_x <= container.x + container.width + 4.0
+        and container.y - 4.0 <= inner.center_y <= container.y + container.height + 4.0
+    )
+
+
+async def _collect_dom_clickable_supplement(
+    session: RawCdpSession,
+    *,
+    include_offscreen: bool,
+    timeout: float = 2.5,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read-only isolated-world visual DOM scan for Vue/React `cursor:pointer` items & card metadata."""
+    expr = _DOM_SUPPLEMENT_JS_TEMPLATE.replace(
+        "__INCLUDE_OFFSCREEN__", "true" if include_offscreen else "false"
+    )
+    with suppress(Exception):
+        raw = await session.evaluate_isolated(expr, timeout=timeout)
+        if isinstance(raw, str) and raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                clickables = [c for c in (parsed.get("clickables") or ()) if isinstance(c, dict)]
+                cards = [c for c in (parsed.get("cards") or ()) if isinstance(c, dict)]
+                return clickables, cards
+    return [], []
 
 
 async def capture_ax_snapshot(
@@ -330,6 +475,136 @@ async def capture_ax_snapshot(
                 checked=cand["checked"],
                 expanded=cand["expanded"],
                 frame_id=cand["frame_id"],
+            )
+        )
+
+    # Read-only isolated-world supplement: catch Vue/React `cursor:pointer` controls & card metadata
+    # (e.g. chat list rows, filter pills, job salary/experience tags) without main-world JS or DOM mutation.
+    dom_clickables, dom_cards = await _collect_dom_clickable_supplement(
+        session,
+        include_offscreen=include_offscreen,
+        timeout=min(2.5, timeout),
+    )
+
+    # 1. Enrich AX link/button elements that sit inside a richer card (e.g., job title link + salary/tags).
+    parsed_cards: list[tuple[dict[str, Any], ElementBounds]] = []
+    for card in dom_cards:
+        try:
+            cx, cy = float(card["x"]), float(card["y"])
+            cw, ch = float(card["w"]), float(card["h"])
+            if cw < 20.0 or ch < 16.0:
+                continue
+            cb = ElementBounds(
+                x=round(cx, 1),
+                y=round(cy, 1),
+                width=round(cw, 1),
+                height=round(ch, 1),
+                center_x=round(cx + cw / 2.0, 1),
+                center_y=round(cy + ch / 2.0, 1),
+            )
+            parsed_cards.append((card, cb))
+        except Exception:
+            continue
+
+    # Match innermost containing card to AX links lacking salary/meta descriptions.
+    parsed_cards.sort(key=lambda pair: pair[1].width * pair[1].height)
+    enriched_card_indices: set[int] = set()
+    for el in elements:
+        if el.role not in {"link", "button"} or not el.name or el.description:
+            continue
+        for c_idx, (card, cb) in enumerate(parsed_cards):
+            if not _bounds_contains_center(cb, el.bounds):
+                continue
+            card_txt = redact_text(str(card.get("text") or "").strip())
+            if not card_txt or len(card_txt) <= len(el.name) + 3:
+                continue
+            extra = card_txt.replace(el.name, "").strip(" ·|-/\t\n")
+            if extra:
+                el.description = extra[:90]
+                enriched_card_indices.add(c_idx)
+            break
+
+    def _is_duplicate_of_existing(cand_bounds: ElementBounds, cand_text: str) -> bool:
+        low_txt = cand_text.lower()
+        for ex in elements:
+            dist_center = abs(ex.bounds.center_x - cand_bounds.center_x) + abs(
+                ex.bounds.center_y - cand_bounds.center_y
+            )
+            ov = _bounds_overlap_ratio(ex.bounds, cand_bounds)
+            if dist_center <= 16.0 or ov >= 0.65:
+                ex_txt = (ex.name or "").lower()
+                if not low_txt or not ex_txt or low_txt == ex_txt or low_txt in ex_txt or ex_txt in low_txt:
+                    return True
+        return False
+
+    # 2. Append uncaptured clickable Vue/React controls (filter pills, icon buttons, custom tabs).
+    for item in dom_clickables:
+        if len(elements) >= max_elements:
+            truncated = True
+            break
+        try:
+            ix, iy = float(item["x"]), float(item["y"])
+            iw, ih = float(item["w"]), float(item["h"])
+            if iw < 12.0 or ih < 12.0:
+                continue
+            ib = ElementBounds(
+                x=round(ix, 1),
+                y=round(iy, 1),
+                width=round(iw, 1),
+                height=round(ih, 1),
+                center_x=round(ix + iw / 2.0, 1),
+                center_y=round(iy + ih / 2.0, 1),
+            )
+        except Exception:
+            continue
+        if not include_offscreen and not _is_in_viewport(ib, vp_w, vp_h):
+            offscreen_count += 1
+            continue
+        txt = redact_text(str(item.get("text") or "").strip())[:100]
+        if not txt or _is_duplicate_of_existing(ib, txt):
+            continue
+        role = str(item.get("role") or "clickable").strip().lower()
+        elements.append(
+            SnapshotElement(
+                ref=f"@e{len(elements) + 1}",
+                role=role,
+                name=txt,
+                bounds=ib,
+                focusable=True,
+                disabled=bool(item.get("disabled")),
+            )
+        )
+
+    # 3. Append clickable list/chat cards that had NO AX link/button inside them (e.g. Vue chat rows!).
+    for c_idx, (card, cb) in enumerate(parsed_cards):
+        if len(elements) >= max_elements:
+            truncated = True
+            break
+        if c_idx in enriched_card_indices or not bool(card.get("clickable")):
+            continue
+        if not include_offscreen and not _is_in_viewport(cb, vp_w, vp_h):
+            offscreen_count += 1
+            continue
+        txt = redact_text(str(card.get("text") or "").strip())[:120]
+        if not txt:
+            continue
+        # Skip card if any existing AX/clickable element inside it already covers nearly the same text.
+        if any(
+            _bounds_contains_center(cb, ex.bounds)
+            and ex.name
+            and (ex.name in txt and len(ex.name) >= len(txt) * 0.65)
+            for ex in elements
+        ):
+            continue
+        if _is_duplicate_of_existing(cb, txt):
+            continue
+        elements.append(
+            SnapshotElement(
+                ref=f"@e{len(elements) + 1}",
+                role="card",
+                name=txt,
+                bounds=cb,
+                focusable=True,
             )
         )
 

@@ -255,6 +255,7 @@ class RecipeStep(BaseModel):
     seconds: float | None = None
     url_pattern: str | None = None
     include_offscreen: bool = False
+    wait_for_anchor_seconds: float = 3.0
     pace: PaceMode = "auto"
     irreversible: bool = False
 

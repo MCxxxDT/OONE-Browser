@@ -475,12 +475,12 @@ def test_soft_enforced_rest_and_phase1_sqlite_forward_migration(
     fake_clock: FakeClock,
     fake_rng: random.Random,
 ) -> None:
-    # Soft-enforced breather triggers at multiples of 10 nonstop actions when elapsed < 8s.
-    assert compute_soft_enforced_rest(9, 1000.0, 1002.0, rng=fake_rng) == 0.0
-    breather = compute_soft_enforced_rest(10, 1000.0, 1002.0, rng=fake_rng)
-    assert 3.0 <= breather <= 6.5
+    # Soft-enforced breather triggers at multiples of 15 nonstop actions when elapsed < 8s.
+    assert compute_soft_enforced_rest(14, 1000.0, 1002.0, rng=fake_rng) == 0.0
+    breather = compute_soft_enforced_rest(15, 1000.0, 1002.0, rng=fake_rng)
+    assert 1.5 <= breather <= 3.5
     # If caller already rested >= 8s, no redundant extra wait is added.
-    assert compute_soft_enforced_rest(10, 1000.0, 1012.0, rng=fake_rng) == 0.0
+    assert compute_soft_enforced_rest(15, 1000.0, 1012.0, rng=fake_rng) == 0.0
 
     # Forward-migrate a legacy Phase 1 state.db lacking Stage 1 columns without losing state.
     legacy_db = tmp_path / "legacy" / "state.db"

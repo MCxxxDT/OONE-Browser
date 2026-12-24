@@ -13,6 +13,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from fnmatch import fnmatchcase
@@ -26,6 +27,7 @@ from pydantic import ValidationError
 
 from .actions import ActionExecutor
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
+from .core.human_input import is_fast_mode
 from .core.redaction import redact_url
 from .core.transport import RawCdpSession
 from .core.window_host import ChromeWindowHost
@@ -216,6 +218,8 @@ def check_takeover_invariance(
         return False, "no_remaining_step"
     if next_step.irreversible:
         return False, "next_step_irreversible"
+    if next_step.op == "type" and not next_step.clear_first:
+        return False, "type_step_not_idempotent_without_clear"
 
     before_tid = str(before_page.get("target_id") or "")
     after_tid = str(after_page.get("target_id") or "")
@@ -471,15 +475,32 @@ async def execute_recipe_on_session(
         first_anchor_reason = "no_anchor"
         first_ref: str | None = None
         if first_step.anchor is not None:
+            # Match precondition_anchors offscreen consistency for assert_anchor & dry-run discovery.
+            check_offscreen = bool(first_step.include_offscreen or first_step.op == "assert_anchor")
             snap = await capture_ax_snapshot(
                 session,
-                interactive_only=True,
-                include_offscreen=first_step.include_offscreen,
+                interactive_only=(first_step.op != "assert_anchor"),
+                include_offscreen=check_offscreen,
                 page_tab_count=page_count,
                 clock=clock,
             )
             store.save_snapshot(snap)
             el, reason, _cnt = resolve_anchor_in_snapshot(snap, first_step.anchor)
+            if el is None and not check_offscreen:
+                # Fallback check offscreen so dry-run reports that the anchor exists (will auto-scroll).
+                snap_off = await capture_ax_snapshot(
+                    session,
+                    interactive_only=True,
+                    include_offscreen=True,
+                    page_tab_count=page_count,
+                    clock=clock,
+                )
+                el_off, reason_off, _ = resolve_anchor_in_snapshot(snap_off, first_step.anchor)
+                if el_off is not None:
+                    el = el_off
+                    reason = "ok_offscreen_will_scroll"
+                else:
+                    reason = reason_off
             first_anchor_ok = el is not None
             first_anchor_reason = reason
             first_ref = el.ref if el is not None else None
@@ -557,15 +578,70 @@ async def execute_recipe_on_session(
         matched_el: SnapshotElement | None = None
         if step.anchor is not None:
             interactive_only = step.op != "assert_anchor"
-            snap = await capture_ax_snapshot(
-                session,
-                interactive_only=interactive_only,
-                include_offscreen=step.include_offscreen,
-                page_tab_count=len(pre_targets),
-                clock=clock,
-            )
-            store.save_snapshot(snap)
-            matched_el, anchor_reason, cand_count = resolve_anchor_in_snapshot(snap, step.anchor)
+            want_offscreen = bool(step.include_offscreen or step.op == "assert_anchor")
+            eff_fast = is_fast_mode(fast)
+            max_wait_s = 0.0 if eff_fast else max(0.0, float(step.wait_for_anchor_seconds))
+            poll_deadline = time.monotonic() + max_wait_s
+            scrolled_attempts = 0
+            anchor_reason = "anchor_not_found"
+            cand_count = 0
+
+            while True:
+                snap = await capture_ax_snapshot(
+                    session,
+                    interactive_only=interactive_only,
+                    include_offscreen=want_offscreen,
+                    page_tab_count=len(pre_targets),
+                    clock=clock,
+                )
+                store.save_snapshot(snap)
+                matched_el, anchor_reason, cand_count = resolve_anchor_in_snapshot(snap, step.anchor)
+                if matched_el is not None:
+                    break
+
+                # If actionable step missed in-viewport, check if the anchor exists offscreen and auto-scroll!
+                if not want_offscreen and anchor_reason == "anchor_not_found" and scrolled_attempts < 2:
+                    snap_off = await capture_ax_snapshot(
+                        session,
+                        interactive_only=interactive_only,
+                        include_offscreen=True,
+                        page_tab_count=len(pre_targets),
+                        clock=clock,
+                    )
+                    off_el, _off_reason, _off_cnt = resolve_anchor_in_snapshot(snap_off, step.anchor)
+                    if off_el is not None:
+                        vp_h = float(snap_off.viewport.height or 720.0)
+                        dy_needed = off_el.bounds.center_y - (vp_h * 0.45)
+                        dy_clamped = max(-650.0, min(650.0, dy_needed))
+                        if abs(dy_clamped) >= 20.0:
+                            scrolled_attempts += 1
+                            await executor.scroll(
+                                session,
+                                store,
+                                profile=profile,
+                                delta_y=dy_clamped,
+                                pace="none",
+                                fast=fast,
+                                visibility=visibility,
+                                ownership=ownership,
+                            )
+                            continue
+
+                # Bounded short wait for async SPA modals / drawers to finish rendering.
+                if anchor_reason in {"anchor_not_found", "anchor_disabled"} and time.monotonic() < poll_deadline:
+                    # Respect pause/abort immediately during polling wait.
+                    if executor._control_gate is not None:  # noqa: SLF001
+                        from .hooks import enforce_control_gate
+
+                        await enforce_control_gate(
+                            executor._control_gate,  # noqa: SLF001
+                            profile=profile,
+                            command="recipe",
+                        )
+                    await asyncio.sleep(0.28)
+                    continue
+                break
+
             if matched_el is None:
                 raise OoneBrowserError(
                     ErrorCode.RECIPE_STEP_FAILED,

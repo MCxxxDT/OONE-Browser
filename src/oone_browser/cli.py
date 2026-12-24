@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from . import __version__
 from .daemon import (
     daemon_rpc_call,
     ensure_daemon_running,
@@ -76,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oone-browser",
         description="General-purpose human-paced raw CDP browser CLI for multimodal Coding Agents.",
     )
+    parser.add_argument("--version", action="version", version=f"oone-browser {__version__}")
     _add_global_args(parser, suppress_defaults=False)
 
     sub_common = argparse.ArgumentParser(add_help=False)

@@ -78,11 +78,11 @@ def compute_burst_throttle_wait(
     last_action_at_utc: float,
     recent_timestamps_utc: Sequence[float],
     *,
-    delay_range: tuple[float, float] = (0.8, 2.2),
+    delay_range: tuple[float, float] = (0.25, 0.70),
     fast_mode: bool = False,
     rng: random.Random | None = None,
 ) -> float:
-    """Compute cross-process short natural throttle respecting elapsed time since last CLI call."""
+    """Compute brisk, natural cross-process short throttle respecting elapsed time since last call."""
     if fast_mode:
         return 0.0
     r = rng or random
@@ -99,17 +99,17 @@ def compute_burst_throttle_wait(
     target_delay = max(lo * 0.5, r.gauss(mean, std))
     base_sleep = max(0.0, target_delay - elapsed) if elapsed < target_delay else 0.0
 
-    # 5% probability of brief natural hesitation (+1.5s ~ 3.5s) only when acting in quick succession.
-    if elapsed < 10.0 and r.random() < 0.05:
-        base_sleep += r.uniform(1.5, 3.5)
+    # 3% probability of brief natural hesitation (+0.6s ~ 1.4s) when acting in rapid succession.
+    if elapsed < 6.0 and r.random() < 0.03:
+        base_sleep += r.uniform(0.6, 1.4)
 
     r_15s = sum(1 for ts in recent_timestamps_utc if 0.0 <= (now - float(ts)) <= 15.0)
     r_45s = sum(1 for ts in recent_timestamps_utc if 0.0 <= (now - float(ts)) <= 45.0)
     burst_penalty = 0.0
-    if r_45s >= 6:
-        burst_penalty = r.uniform(3.0, 6.0)
-    elif r_15s >= 3:
-        burst_penalty = r.uniform(1.0, 2.5)
+    if r_45s >= 10:
+        burst_penalty = r.uniform(2.0, 4.0)
+    elif r_15s >= 4:
+        burst_penalty = r.uniform(0.9, 1.8)
 
     return round(max(0.0, base_sleep + burst_penalty), 3)
 
@@ -119,9 +119,9 @@ def compute_soft_enforced_rest(
     last_action_at_utc: float,
     now_utc_ts: float,
     *,
-    every_n_actions: int = 10,
-    min_rest: float = 3.0,
-    max_rest: float = 6.5,
+    every_n_actions: int = 15,
+    min_rest: float = 1.5,
+    max_rest: float = 3.5,
     fast_mode: bool = False,
     rng: random.Random | None = None,
 ) -> float:

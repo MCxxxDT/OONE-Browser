@@ -1,4 +1,4 @@
-# oone-browser CLI 参考手册（v0.4.0）
+# oone-browser CLI 参考手册（v0.4.1）
 
 ## 全局选项
 
@@ -83,3 +83,38 @@
 | `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程，防不固定任务误跑固定配方） |
 | `13` | `EXECUTION_PAUSED` / `EXECUTION_ABORTED` | 人工已暂停或中止执行；`paused` 时可执行 `await-resume` 等待交还，`aborted` 时彻底停止 |
 | `14` | `LOCK_TIMEOUT` | 同 profile 正有其他命令执行中（默认 60s 超时），等待片刻后再试 |
+
+## Stage 3 `recipe save` JSON 结构规范
+
+仅用于**用户明确确认的高频固定流程**（不固定/探索性任务严禁使用）：
+
+```json
+{
+  "name": "daily_export",
+  "description": "固定报表导出流程",
+  "start_url_pattern": "https://portal.example.com/reports/*",
+  "precondition_anchors": [
+    {"role": "button", "name_contains": "导出"}
+  ],
+  "steps": [
+    {
+      "op": "type",
+      "label": "填写日期",
+      "anchor": {"role": "textbox", "name": "日期"},
+      "text_template": "{{date}}",
+      "clear_first": true
+    },
+    {
+      "op": "click",
+      "label": "点击导出按钮",
+      "anchor": {"role": "button", "name_contains": "导出"},
+      "wait_for_anchor_seconds": 3.0,
+      "irreversible": true
+    }
+  ]
+}
+```
+
+- 支持的 `op`：`click`、`type`、`key`、`scroll`、`wait`、`assert_anchor`、`assert_url`。
+- 语义锚点 `anchor` 支持字段：`role`（如 `button`/`link`/`textbox`/`clickable`/`card`）、`name`（精确匹配）、`name_contains`（包含匹配，推荐用于带动态数字的按钮如 `未读(99+)`）、`nth`（多匹配时的 0 基索引）、`allow_disabled`（默认 `false`）。
+- 若目标按钮掉出当前视口，回放引擎会自动平滑滚动将其带入视野再点击；异步弹窗默认最多短等待 `wait_for_anchor_seconds: 3.0` 秒。

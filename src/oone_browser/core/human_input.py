@@ -176,9 +176,9 @@ def bezier_mouse_path(
     if dist < 1.0:
         return [(round(ex, 1), round(ey, 1))]
 
-    n_steps = max(8, min(28, int(dist / 28.0) + 8)) if steps is None else max(2, int(steps))
+    n_steps = max(6, min(14, int(dist / 65.0) + 6)) if steps is None else max(2, int(steps))
     nx, ny = -dy / dist, dx / dist
-    spread = min(90.0, max(8.0, dist * 0.18))
+    spread = min(72.0, max(6.0, dist * 0.14))
     dev1 = r.uniform(-spread, spread)
     dev2 = r.uniform(-spread * 0.75, spread * 0.75)
     t1 = r.uniform(0.22, 0.42)
@@ -325,15 +325,21 @@ class HumanInput:
             start = (round(r.uniform(120.0, 480.0), 1), round(r.uniform(100.0, 320.0), 1))
 
         target = (round(float(x), 1), round(float(y), 1))
-        for idx, (px, py) in enumerate(bezier_mouse_path(start, target, rng=self._rng)):
-            if idx % 6 == 0:
+        pts = bezier_mouse_path(start, target, rng=self._rng)
+        total_pts = max(1, len(pts))
+        for idx, (px, py) in enumerate(pts):
+            if idx % 5 == 0:
                 await self._check_control()
             self._emit_cursor(px, py, "正在移动光标")
             await self._dispatch_input(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseMoved", "x": px, "y": py},
             )
-            await self._pause(gauss_delay(0.006, 0.018, rng=self._rng))
+            progress = (idx + 1) / total_pts
+            if progress >= 0.78:
+                await self._pause(gauss_delay(0.005, 0.012, rng=self._rng))
+            else:
+                await self._pause(gauss_delay(0.002, 0.006, rng=self._rng))
 
         self._session.cursor_pos = target
         return target
@@ -360,7 +366,7 @@ class HumanInput:
         async with ctx:
             await self.move(tx, ty)
             self._emit_cursor(tx, ty, "正在点击目标")
-            await self._pause(gauss_delay(0.025, 0.075, rng=self._rng))
+            await self._pause(gauss_delay(0.014, 0.042, rng=self._rng))
             for idx in range(1, max(1, int(click_count)) + 1):
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
@@ -372,7 +378,7 @@ class HumanInput:
                         "clickCount": idx,
                     },
                 )
-                await self._pause(gauss_delay(0.045, 0.125, rng=self._rng))
+                await self._pause(gauss_delay(0.030, 0.078, rng=self._rng))
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
                     {
@@ -384,7 +390,7 @@ class HumanInput:
                     },
                 )
                 if idx < click_count:
-                    await self._pause(gauss_delay(0.05, 0.11, rng=self._rng))
+                    await self._pause(gauss_delay(0.035, 0.08, rng=self._rng))
         return (tx, ty)
 
     async def press_key(
@@ -426,7 +432,7 @@ class HumanInput:
                     char_params["modifiers"] = eff_mod
                 await self._dispatch_input("Input.dispatchKeyEvent", char_params)
 
-            await self._pause(gauss_delay(0.025, 0.075, rng=self._rng))
+            await self._pause(gauss_delay(0.015, 0.042, rng=self._rng))
 
             up_params: dict[str, Any] = {
                 "type": "keyUp",
@@ -459,7 +465,7 @@ class HumanInput:
         content = str(text or "")
         seg_count = 0
         chars_since_breath = 0
-        next_breath_at = r.randint(55, 90)
+        next_breath_at = r.randint(75, 115)
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
             if self._session.cursor_pos is not None:
@@ -467,44 +473,44 @@ class HumanInput:
             if clear_first:
                 await self._check_control()
                 await self.select_all_and_clear()
-                await self._pause(gauss_delay(0.04, 0.1, rng=self._rng))
+                await self._pause(gauss_delay(0.025, 0.06, rng=self._rng))
 
             for kind, run in segment_text_runs(content):
                 await self._check_control()
                 if kind == "newline":
                     mod = 8 if newline_mode == "shift-enter" else 0
                     await self.press_key("Enter", modifiers=mod, focus=False)
-                    await self._pause(gauss_delay(0.05, 0.13, rng=self._rng))
+                    await self._pause(gauss_delay(0.03, 0.08, rng=self._rng))
                     seg_count += 1
                     chars_since_breath += 1
                 elif kind == "ascii":
                     for ch in run:
                         await self._check_control()
                         await self.press_key(ch, focus=False)
-                        await self._pause(gauss_delay(0.035, 0.11, rng=self._rng))
+                        await self._pause(gauss_delay(0.018, 0.055, rng=self._rng))
                         seg_count += 1
                         chars_since_breath += 1
                         if chars_since_breath >= next_breath_at:
-                            await self._pause(gauss_delay(0.35, 0.85, rng=self._rng))
+                            await self._pause(gauss_delay(0.22, 0.55, rng=self._rng))
                             chars_since_breath = 0
-                            next_breath_at = r.randint(55, 90)
+                            next_breath_at = r.randint(75, 115)
                 else:
                     idx = 0
                     while idx < len(run):
                         await self._check_control()
-                        step = min(len(run) - idx, r.randint(1, 3))
+                        step = min(len(run) - idx, r.randint(2, 5))
                         chunk = run[idx : idx + step]
                         await self._dispatch_input("Input.insertText", {"text": chunk})
                         idx += step
                         seg_count += 1
                         chars_since_breath += step
-                        await self._pause(gauss_delay(0.06, 0.16, rng=self._rng))
+                        await self._pause(gauss_delay(0.042, 0.105, rng=self._rng))
                         if idx < len(run) and chars_since_breath >= next_breath_at:
-                            await self._pause(gauss_delay(0.35, 0.90, rng=self._rng))
+                            await self._pause(gauss_delay(0.22, 0.58, rng=self._rng))
                             chars_since_breath = 0
-                            next_breath_at = r.randint(55, 90)
-                        elif idx < len(run) and r.random() < 0.06:
-                            await self._pause(gauss_delay(0.18, 0.42, rng=self._rng))
+                            next_breath_at = r.randint(75, 115)
+                        elif idx < len(run) and r.random() < 0.05:
+                            await self._pause(gauss_delay(0.12, 0.28, rng=self._rng))
 
         return {"ok": True, "chars": len(content), "segments": seg_count}
 
@@ -526,13 +532,13 @@ class HumanInput:
         cur = self._session.cursor_pos
         if x is not None and y is not None:
             wx, wy = round(float(x), 1), round(float(y), 1)
-        elif cur is not None:
+        elif cur is not None and float(cur[1]) >= 85.0:
             wx, wy = round(float(cur[0]), 1), round(float(cur[1]), 1)
         else:
-            wx = round(r.uniform(360.0, 760.0), 1)
-            wy = round(r.uniform(260.0, 520.0), 1)
+            wx = round(r.uniform(420.0, 740.0), 1)
+            wy = round(r.uniform(280.0, 480.0), 1)
 
-        n_steps = max(2, int(steps)) if steps is not None else r.randint(3, 7)
+        n_steps = max(2, int(steps)) if steps is not None else r.randint(3, 5)
         raw_weights = [
             math.sin(math.pi * (i + 0.5) / n_steps) * r.uniform(0.85, 1.15)
             for i in range(n_steps)
@@ -543,6 +549,12 @@ class HumanInput:
 
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
+            if cur is None or abs(float(cur[0]) - wx) > 2.0 or abs(float(cur[1]) - wy) > 2.0:
+                await self._dispatch_input(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": wx, "y": wy},
+                )
+                self._session.cursor_pos = (wx, wy)
             self._emit_cursor(wx, wy, "正在滚动页面")
             for step_dy in chunks:
                 if step_dy == 0:
@@ -558,7 +570,7 @@ class HumanInput:
                         "deltaY": step_dy,
                     },
                 )
-                await self._pause(gauss_delay(0.035, 0.095, rng=self._rng))
+                await self._pause(gauss_delay(0.016, 0.042, rng=self._rng))
         return total_dy
 
     async def wheel_in_box(
