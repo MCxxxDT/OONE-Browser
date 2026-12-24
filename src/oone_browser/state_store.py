@@ -115,30 +115,6 @@ class CrossProcessFileLock:
             raise
         return fd
 
-    @contextmanager
-    def acquire_sync(self) -> Iterator[None]:
-        fd = self._open_lock_fd()
-        acquired = False
-        deadline = self._clock.monotonic() + self._timeout
-        wall_deadline = time.monotonic() + self._timeout
-        try:
-            while True:
-                if self._try_acquire_fd(fd):
-                    acquired = True
-                    break
-                if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
-                    raise LockTimeoutError(
-                        f"Timed out waiting for profile execution lock: {self._path.name}",
-                        details={"lock_path": str(self._path), "timeout_seconds": self._timeout},
-                    )
-                time.sleep(self._poll_interval)
-            yield
-        finally:
-            if acquired:
-                self._release_fd(fd)
-            with suppress(OSError):
-                os.close(fd)
-
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[None]:
         fd = self._open_lock_fd()
@@ -427,21 +403,6 @@ class ProfileStateStore:
                 (tail_until, now_ts),
             )
         return tail_until
-
-    def extend_suppression(self, seconds: float) -> float:
-        now_ts = self._now_ts()
-        until = now_ts + max(0.0, float(seconds))
-        with self._write_tx() as conn:
-            conn.execute(
-                """
-                UPDATE profile_state
-                SET suppressed_until_utc = MAX(suppressed_until_utc, ?),
-                    updated_at_utc = ?
-                WHERE id = 1
-                """,
-                (until, now_ts),
-            )
-        return until
 
     def is_suppressed_now(self) -> tuple[bool, float]:
         """Read-only check whether any cross-process lease or trailing quiet window is active."""

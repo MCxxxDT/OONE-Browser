@@ -55,6 +55,7 @@
 - [x] **JavaScript 原生弹窗防卡死（Issue #5）**：监听 `Page.javascriptDialogOpening` / `Page.javascriptDialogClosed`，新增 `--dialog-policy dismiss|accept|manual`（默认 `dismiss` 毫秒级解除阻塞并上报弹窗内容，`manual` 快速失败返回 `JS_DIALOG_OPEN`）。
 - [x] **严格隔离世界执行与杀进程前身份验身（Issue #6）**：`evaluate_isolated` 默认禁止静默降级主世界（显式开启并在触发时于响应元数据标注 `main_world_fallback: true`）；`stop` 与 `overlay stop` 强杀持久化 PID 前跨平台校验进程名与命令行归属，杜绝 PID 复用误杀无关软件。
 - [x] **覆盖层探活可观测诊断与三平台 CI 稳定化（`v0.7.1`）**：为覆盖层本机 UDP 探活补齐窗口内重试与结构化故障诊断（不再静默吞掉权限/超时等底层异常且绝不泄露令牌）；三平台 CI 切换 `macos-15-intel` 并加入并发去重与手动触发，避免 GitHub ARM64 托管机排队超时取消。
+- [x] **架构瘦身与命令注册表单一事实源（`v0.7.2`，回应 Issue #7）**：新增轻量级 `command_registry.py` 单一事实源统一驱动 CLI 解析分发、MCP 29 个工具动态注册、守护进程白名单、幂等集合与弹窗策略集合；将 338 行配方回放引擎独立拆为 `recipe_runner.py`；抽取 `actions.py` 公共目标解析与守卫执行层；清理约 190 行真死代码与冗余 CI 示例副本，并全量补齐 Skill 命令参考手册（29 个统一命令 + 3 个 CLI 专属命令）。
 
 ### Stage 7（v0.8.0 — 规划中）社区实测建议与通用交互能力补齐
 - [ ] **快照排序与阅读体验融合**：按 DOM/视觉阅读顺序优化 `snapshot` 控件排序，防长列表淹没表单项，并统一 `snapshot` 与 `read` 的互补叙事。

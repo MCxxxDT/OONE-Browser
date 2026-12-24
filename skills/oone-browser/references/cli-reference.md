@@ -1,4 +1,6 @@
-# oone-browser CLI 参考手册（v0.4.1）
+# oone-browser CLI 与 MCP 全量参考手册（v0.7.2）
+
+> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **29 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
 ## 全局选项
 
@@ -9,6 +11,7 @@
 - `--no-daemon`：绕过已运行的本机 profile 守护进程，直接执行。
 - `--on-pause <wait|fail>`：遇到用户人工介入暂停时，默认 `wait`（释放锁并零 Token 静默等待交还，不断对话）；传入 `fail` 则立即返回退出码 `13`。
 - `--pause-wait-timeout <seconds>`：`--on-pause wait` 最大静默等待时长（默认 `600` 秒）。
+- `--dialog-policy <dismiss|accept|manual>`：遇到网页原生 `alert`/`confirm`/`prompt` 弹窗时的处置策略（默认 `dismiss` 毫秒级自动取消并脱敏上报弹窗内容；`manual` 立即报错 `JS_DIALOG_OPEN` 退出码 `13` 绝不卡死）。
 
 ## 统一 JSON 输出格式
 
@@ -30,7 +33,9 @@
     "page_tab_count": 1,
     "window_count": 1,
     "new_tabs_opened": [],
-    "resumed_from_pause": false
+    "resumed_from_pause": false,
+    "main_world_fallback": false,
+    "dialogs_handled": []
   },
   "error": null
 }
@@ -58,29 +63,88 @@
 }
 ```
 
-## Stage 1 & Stage 2 核心子命令速查
+## 全部 29 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | 零 `Runtime.enable` 紧凑 AX 树快照，生成 `@eN` 文本列表并持久化精确 CSS 包围盒至 `state.db`（默认省略冗长 `elements` 明细数组再省 ~90% Token，需要时加 `--include-elements`） |
-| `oone-browser click/type/scroll --ref eN` | 按最新快照编号执行拟人贝塞尔物理操作（自动带框内微抖动并同步驱动原生光标覆盖层；Windows PowerShell 中请写 `--ref e3` 或单引号 `'@e3'`，勿裸写 `@e3`） |
-| `oone-browser batch --stdin \| --steps <json> \| --steps-file <path> [--continue-on-error]` | 单进程、单 WebSocket、单互斥锁顺序执行多步动作流（支持中途被人工接管秒停并等待恢复） |
-| `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 跨平台本地轻守护（macOS/Linux 用 `0600` Unix Domain Socket，Windows 用 `127.0.0.1` 随机端口+令牌） |
-| `oone-browser overlay start \| status \| stop [--no-click-takeover]` | Windows / macOS 原生零 DOM 注入可视化覆盖层（发光蓝边、移动光标标签、可拖动「接管 / 交回 Agent / 终止任务」胶囊、一碰即停；`start` 时桌面端自动启用，可用 `--no-overlay` 关闭） |
-| `oone-browser recipe save \| list \| show \| delete \| patch \| run` | 高频固定流程 0 Token 配方管理与拟人回放（默认强校验前置网址与语义锚点、不可逆步停手确认；人工接管交回默认 `--after-takeover handoff` 交由 AI 复核，绝不盲跑旧计划） |
-| `oone-browser pause / resume / abort / await-resume` | 人工接管控制门管理与零 Token 静默等待唤醒 |
+### 1. 会话与标签页管理（7 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser start [--url <url>] [--attach \| --managed] [--browser-exe <path>] [--wait-timeout 10] [--new-tab] [--allow-url-new-tab] [--overlay \| --no-overlay]` | `browser_start` | 复用当前 profile 或探测已有调试口，必要时拉起独立托管窗口（单实例防多窗） |
+| `oone-browser status` | `browser_status` | 纯只读查询连接状态、窗口可见性、脱敏 URL/标题、视口、`page_tab_count`、`window_count` 与节拍 |
+| `oone-browser show` | `browser_show` | 显式将浏览器窗口与绑定标签页切到前台（用于请用户人工登录/操作） |
+| `oone-browser stop [--force] [--include-external]` | `browser_stop` | 优雅关闭托管浏览器（杀进程前跨平台核验 PID 身份防误杀）或从外部浏览器干净断开 |
+| `oone-browser tabs` | `browser_tabs` | 列出全部已打开页面标签（自动脱敏 URL 与标题） |
+| `oone-browser tab <target_id>` | `browser_select_tab` | 绑定并激活指定标签页（不抢系统焦点，同步唤醒合成面） |
+| `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签） |
+
+### 2. 页面感知与读取（3 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照，输出 `@eN` 控件列表与页面世代栅栏（默认省 ~90% Token，需要全量数组加 `--include-elements`） |
+| `oone-browser read [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读并自动脱敏，免去为读正文/弹窗反复截屏 |
+| `oone-browser screenshot [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（滚动页 `--clip` 自动对齐当前视口；MCP 默认直出图片内容 + 元数据） |
+
+### 3. 拟人交互与批处理（6 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser click [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--pace auto\|none]` | `browser_click` | 拟人贝塞尔点击（带页面世代栅栏防旧坐标误点、视口边缘夹紧；PowerShell 下写 `e1` 或 `'@e1'`） |
+| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--pace auto\|none]` | `browser_type` | 拟人中英混排逐字输入与长文本换气停顿（返回体绝不回显明文） |
+| `oone-browser key --key <name> [--modifiers ctrl,shift,alt,meta] [--pace auto\|none]` | `browser_key` | 发送原生键盘按键或组合快捷键 |
+| `oone-browser scroll --dy <px> [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器） |
+| `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--continue-on-error]` | `browser_batch` | 单进程单连接批执行，支持批内语义 `match`、`wait_text`、`assert_text` 与 `read`，遇接管/过期/断言失败立即撤单 |
+| `oone-browser wait [--seconds N \| --reading-chars N \| --cooldown] [--dry-run]` | `browser_wait` | 自然阅读停顿、显式等待或节拍冷却 |
+
+### 4. 人工接管控制门（4 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser pause [--reason <text>]` | `browser_pause` | 挂起控制门，让人工接管浏览器 |
+| `oone-browser resume` | `browser_resume` | 将控制权交回 Agent 并唤醒等待中的命令 |
+| `oone-browser abort [--reason <text>]` | `browser_abort` | 彻底终止当前 profile 的 Agent 任务 |
+| `oone-browser await-resume [--timeout 600]` | `browser_await_resume` | 零 LLM Token 静默等待用户交回并返回最新页面状态 |
+
+### 5. 原生零 DOM 注入覆盖层（3 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser overlay start [--no-click-takeover]` | `browser_overlay_start` | 启动 Windows / macOS 原生发丝微光边、拟人光标与 38px 灵动岛接管胶囊（空闲 4 秒自动隐身） |
+| `oone-browser overlay status` | `browser_overlay_status` | 查看覆盖层运行状态、平台能力及探活诊断信息（`probe_error`） |
+| `oone-browser overlay stop` | `browser_overlay_stop` | 停止原生覆盖层（不关闭浏览器，强杀前校验进程身份） |
+
+### 6. Stage 3 固定流程 0 Token 配方（6 个）
+
+| CLI 命令 | 对应 MCP 工具 | 说明 |
+| :--- | :--- | :--- |
+| `oone-browser recipe save (--json <str> \| --file <path> \| --stdin)` | `browser_recipe_save` | 校验并保存带严格网址边界与语义锚点的固定流程配方 |
+| `oone-browser recipe list` | `browser_recipe_list` | 列出已保存配方及变量清单 |
+| `oone-browser recipe show <name>` | `browser_recipe_show` | 查看指定配方的完整定义 |
+| `oone-browser recipe delete <name>` | `browser_recipe_delete` | 删除指定配方 |
+| `oone-browser recipe patch <name> --step <idx> [--anchor-json <json>] [--label <str>] [--text-template <str>] [--url-pattern <str>]` | `browser_recipe_patch_step` | 单步自愈修补改版后的配方步骤并自增版本号 |
+| `oone-browser recipe run <name> [--var K=V] [--vars-json <json>] [--start-step 0] [--after-takeover handoff\|verify] [--allow-irreversible] [--skip-gates] [--dry-run]` | `browser_recipe_run` | 0 Token 拟人回放固定流程（默认保留全部门禁与不可逆确认，人工接管后默认交回 AI 复核） |
+
+## CLI 专属命令（不注册为 MCP 工具）
+
+| 命令 | 说明 | 为何仅限 CLI |
+| :--- | :--- | :--- |
+| `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS 且自动处理超长路径，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
+| `oone-browser watch [--modes nav,title,dom_digest] [--url-contains <str>] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗页面变化监听器，支持持续输出 NDJSON 或触发外部回调脚本 | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
+| `oone-browser mcp [--transport stdio]` | 启动 stdio MCP Server（需先安装 `uv sync --extra mcp`，用 `uv run --extra mcp oone-browser mcp` 启动） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议
 
 | 退出码 | 错误码 | 含义与推荐恢复动作 |
 | :--- | :--- | :--- |
 | `2` | `INVALID_ARGS` | 参数、坐标、裁剪区或 `--ref` 编号不合法，修正后重试（如重新 `snapshot`） |
-| `10` | `BROWSER_NOT_RUNNING` / `CDP_CONNECTION_FAILED` / `DAEMON_UNAVAILABLE` | 浏览器或守护未启动/已断连，执行 `oone-browser start` 或 `daemon start` |
+| `10` | `BROWSER_NOT_RUNNING` / `CDP_CONNECTION_FAILED` / `DAEMON_UNAVAILABLE` | 浏览器或守护未启动/已断连（若报错含 `retry_suppressed: true` 说明请求已发出但未收到回包，先 `status`/`read`/`snapshot` 核实切勿盲目重跑） |
 | `10` | `BROWSER_MISSING` | 未找到本机 Chrome/Edge/Brave/Chromium/Arc，传入 `--browser-exe <path>` |
 | `10` | `PORT_CONFLICT` | 端口被占用，或同 `profile` 已有存活 Chrome 锁定配置目录（请省略 `--port` 直接复用，或先 `stop`） |
-| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、快照失效，或配方某步语义锚点在当前页缺失/歧义（`RECIPE_STEP_FAILED` 会附带最新 `current_snapshot_text` 与 `remaining_steps` 供 AI 自愈并 `recipe patch`） |
-| `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `snapshot`/`screenshot` 核实现状 |
-| `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程，防不固定任务误跑固定配方） |
+| `10` | `MCP_DEPENDENCY_MISSING` / `MCP_DEPENDENCY_INCOMPATIBLE` | 未安装 `[mcp]` 扩展或版本不兼容，请执行 `uv sync --extra mcp` 并用 `uv run --extra mcp oone-browser mcp` 启动 |
+| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期，或配方某步锚点缺失/歧义（`RECIPE_STEP_FAILED` 附带最新快照供 AI 自愈并 `recipe patch`） |
+| `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `read`/`snapshot` 核实现状 |
+| `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
+| `13` | `JS_DIALOG_OPEN` | 在 `--dialog-policy manual` 下检测到未处理的浏览器原生弹窗（`alert`/`confirm`/`prompt`），可切回 `dismiss`/`accept` 或交由人工处理 |
 | `13` | `EXECUTION_PAUSED` / `EXECUTION_ABORTED` | 人工已暂停或中止执行；`paused` 时可执行 `await-resume` 等待交还，`aborted` 时彻底停止 |
 | `14` | `LOCK_TIMEOUT` | 同 profile 正有其他命令执行中（默认 60s 超时），等待片刻后再试 |
 
@@ -116,5 +180,5 @@
 ```
 
 - 支持的 `op`：`click`、`type`、`key`、`scroll`、`wait`、`assert_anchor`、`assert_url`。
-- 语义锚点 `anchor` 支持字段：`role`（如 `button`/`link`/`textbox`/`clickable`/`card`）、`name`（精确匹配）、`name_contains`（包含匹配，推荐用于带动态数字的按钮如 `未读(99+)`）、`nth`（多匹配时的 0 基索引）、`allow_disabled`（默认 `false`）。
+- 语义锚点 `anchor` 支持字段：`role`（如 `button`/`link`/`textbox`/`clickable`/`card`）、`name`（精确匹配）、`name_contains`（包含匹配，推荐用于带动态数字的按钮）、`nth`（多匹配时的 0 基索引）、`allow_disabled`（默认 `false`）。
 - 若目标按钮掉出当前视口，回放引擎会自动平滑滚动将其带入视野再点击；异步弹窗默认最多短等待 `wait_for_anchor_seconds: 3.0` 秒。

@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.7.1"
+  version: "0.7.2"
   owner: OONE
 ---
 

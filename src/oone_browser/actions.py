@@ -181,25 +181,21 @@ class ActionExecutor:
         store.record_pacing(updated)
         return info
 
-    async def click(
+    async def _resolve_target_box(
         self,
         session: RawCdpSession,
         store: ProfileStateStore,
         *,
-        profile: str,
-        x: float | None = None,
-        y: float | None = None,
-        ref: str | None = None,
-        width: float = 0.0,
-        height: float = 0.0,
-        button: Literal["left", "right", "middle"] = "left",
-        click_count: int = 1,
-        jitter: bool = True,
-        pace: PaceMode = "auto",
-        fast: bool | None = None,
-        visibility: WindowVisibilityState = "unknown",
-        ownership: OwnershipMode = "none",
-    ) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        x: float | None,
+        y: float | None,
+        ref: str | None,
+        width: float,
+        height: float,
+        required: bool,
+        partial_coords_msg: str,
+        negative_coords_msg: str,
+    ) -> tuple[float | None, float | None, float, float, str | None]:
+        """Validate and resolve `--ref @eN` (with page-fence + viewport clamp) or explicit `(x, y)`."""
         resolved_ref: str | None = None
         if ref is not None:
             if x is not None or y is not None:
@@ -222,38 +218,130 @@ class ActionExecutor:
                 vp_h,
             )
             resolved_ref = elem.ref
-        elif x is None or y is None:
+        elif required and (x is None or y is None):
             raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
+        elif (x is None) != (y is None):
+            raise InvalidArgsError(partial_coords_msg)
 
-        if x < 0 or y < 0 or width < 0 or height < 0:
-            raise InvalidArgsError("Click coordinates and box dimensions must be non-negative.")
-        if click_count < 1 or click_count > 3:
-            raise InvalidArgsError("click_count must be between 1 and 3.")
+        if x is not None and y is not None and (x < 0 or y < 0 or width < 0 or height < 0):
+            raise InvalidArgsError(negative_coords_msg)
+        return x, y, width, height, resolved_ref
+
+    async def _execute_guarded_action(
+        self,
+        session: RawCdpSession,
+        store: ProfileStateStore,
+        *,
+        profile: str,
+        command: str,
+        overlay_label: str,
+        pace: PaceMode,
+        fast: bool | None,
+        visibility: WindowVisibilityState,
+        ownership: OwnershipMode,
+        lease_ttl: float,
+        track_tabs: bool,
+        before_x: float | None = None,
+        before_y: float | None = None,
+        run_fn: Callable[[HumanInput], Awaitable[tuple[dict[str, Any], float | None, float | None]]],
+    ) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        """Shared control-gate, pacing, observer, tab-diff, and suppression-lease wrapper."""
         eff_fast = is_fast_mode(fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="click")
+        await enforce_control_gate(self._control_gate, profile=profile, command=command)
 
         paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="click")
+        await enforce_control_gate(self._control_gate, profile=profile, command=command)
 
         await self._observer.emit(
             ActionEvent(
                 event_type="action.before",
                 profile=profile,
-                command="click",
+                command=command,
                 visibility=visibility,
                 ownership=ownership,
-                target_x=float(x),
-                target_y=float(y),
+                target_x=before_x,
+                target_y=before_y,
             )
         )
-        before_tabs = await self._list_page_target_ids(session)
-        self._notify_action("click", f"正在点击 {resolved_ref}" if resolved_ref else "正在点击目标")
-        lease = store.acquire_suppression_lease(reason="click", ttl_seconds=60.0)
+        before_tabs = await self._list_page_target_ids(session) if track_tabs else []
+        self._notify_action(command, overlay_label)
+        lease = store.acquire_suppression_lease(reason=command, ttl_seconds=lease_ttl)
         try:
-            hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="click")
+            hi = self._make_human_input(session, fast=eff_fast, profile=profile, command=command)
+            result_data, after_x, after_y = await run_fn(hi)
+            if track_tabs:
+                after_tabs = await self._list_page_target_ids(session)
+                result_data["page_tab_count"] = len(after_tabs)
+                result_data["new_tabs_opened"] = [tid for tid in after_tabs if tid not in before_tabs]
+            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="action.after",
+                    profile=profile,
+                    command=command,
+                    visibility=visibility,
+                    ownership=ownership,
+                    target_x=after_x,
+                    target_y=after_y,
+                    ok=True,
+                )
+            )
+            return result_data, paced_wait, pacing_info
+        except OoneBrowserError as exc:
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="action.error",
+                    profile=profile,
+                    command=command,
+                    visibility=visibility,
+                    ownership=ownership,
+                    ok=False,
+                    error_code=exc.code.value,
+                )
+            )
+            raise
+        finally:
+            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+
+    async def click(
+        self,
+        session: RawCdpSession,
+        store: ProfileStateStore,
+        *,
+        profile: str,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        button: Literal["left", "right", "middle"] = "left",
+        click_count: int = 1,
+        jitter: bool = True,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        visibility: WindowVisibilityState = "unknown",
+        ownership: OwnershipMode = "none",
+    ) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+            session,
+            store,
+            x=x,
+            y=y,
+            ref=ref,
+            width=width,
+            height=height,
+            required=True,
+            partial_coords_msg="Provide either --ref @eN or both --x and --y.",
+            negative_coords_msg="Click coordinates and box dimensions must be non-negative.",
+        )
+        assert rx is not None and ry is not None
+        if click_count < 1 or click_count > 3:
+            raise InvalidArgsError("click_count must be between 1 and 3.")
+
+        async def _do_click(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             tx, ty = await hi.click(
-                x,
-                y,
+                rx,
+                ry,
                 width=width,
                 height=height,
                 button=button,
@@ -264,53 +352,34 @@ class ActionExecutor:
             repeated_zero_jitter = store.check_and_record_click_point(
                 tx, ty, no_jitter=(not jitter)
             )
-            after_tabs = await self._list_page_target_ids(session)
-            new_tabs = [tid for tid in after_tabs if tid not in before_tabs]
-            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.after",
-                    profile=profile,
-                    command="click",
-                    visibility=visibility,
-                    ownership=ownership,
-                    target_x=tx,
-                    target_y=ty,
-                    ok=True,
-                )
-            )
             result_data: dict[str, Any] = {
                 "x": tx,
                 "y": ty,
                 "button": button,
                 "click_count": click_count,
-                "page_tab_count": len(after_tabs),
-                "new_tabs_opened": new_tabs,
             }
             if resolved_ref is not None:
                 result_data["ref"] = resolved_ref
             if repeated_zero_jitter:
                 result_data["zero_jitter_warning"] = True
-            return (
-                result_data,
-                paced_wait,
-                pacing_info,
-            )
-        except OoneBrowserError as exc:
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.error",
-                    profile=profile,
-                    command="click",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=False,
-                    error_code=exc.code.value,
-                )
-            )
-            raise
-        finally:
-            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+            return result_data, tx, ty
+
+        return await self._execute_guarded_action(
+            session,
+            store,
+            profile=profile,
+            command="click",
+            overlay_label=f"正在点击 {resolved_ref}" if resolved_ref else "正在点击目标",
+            pace=pace,
+            fast=fast,
+            visibility=visibility,
+            ownership=ownership,
+            lease_ttl=60.0,
+            track_tabs=True,
+            before_x=float(rx),
+            before_y=float(ry),
+            run_fn=_do_click,
+        )
 
     async def type_text(
         self,
@@ -331,60 +400,25 @@ class ActionExecutor:
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
-        resolved_ref: str | None = None
-        if ref is not None:
-            if x is not None or y is not None:
-                raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
-            live_fence = await read_page_fence(session)
-            elem = resolve_ref_target(
-                store,
-                ref,
-                active_target_id=session.tab_id,
-                live_fence=live_fence,
-            )
-            vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
-            vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
-            x, y, width, height = clamp_box_to_viewport(
-                elem.bounds.center_x,
-                elem.bounds.center_y,
-                elem.bounds.width,
-                elem.bounds.height,
-                vp_w,
-                vp_h,
-            )
-            resolved_ref = elem.ref
-        if (x is None) != (y is None):
-            raise InvalidArgsError("Both --x and --y must be provided together when focusing before typing.")
-        if x is not None and y is not None and (x < 0 or y < 0 or width < 0 or height < 0):
-            raise InvalidArgsError("Coordinates and box dimensions must be non-negative.")
-
-        eff_fast = is_fast_mode(fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="type")
-
-        paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="type")
-
-        await self._observer.emit(
-            ActionEvent(
-                event_type="action.before",
-                profile=profile,
-                command="type",
-                visibility=visibility,
-                ownership=ownership,
-                target_x=x,
-                target_y=y,
-            )
+        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+            session,
+            store,
+            x=x,
+            y=y,
+            ref=ref,
+            width=width,
+            height=height,
+            required=False,
+            partial_coords_msg="Both --x and --y must be provided together when focusing before typing.",
+            negative_coords_msg="Coordinates and box dimensions must be non-negative.",
         )
-        before_tabs = await self._list_page_target_ids(session)
-        self._notify_action("type", f"正在输入到 {resolved_ref}" if resolved_ref else "正在输入文本")
-        lease = store.acquire_suppression_lease(reason="type", ttl_seconds=120.0)
-        try:
-            hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="type")
+
+        async def _do_type(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             clicked_coords: tuple[float, float] | None = None
-            if x is not None and y is not None:
+            if rx is not None and ry is not None:
                 clicked_coords = await hi.click(
-                    x,
-                    y,
+                    rx,
+                    ry,
                     width=width,
                     height=height,
                     focus=True,
@@ -395,51 +429,40 @@ class ActionExecutor:
                 newline_mode=newline_mode,
                 focus=True,
             )
-            after_tabs = await self._list_page_target_ids(session)
-            new_tabs = [tid for tid in after_tabs if tid not in before_tabs]
-            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.after",
-                    profile=profile,
-                    command="type",
-                    visibility=visibility,
-                    ownership=ownership,
-                    target_x=clicked_coords[0] if clicked_coords else None,
-                    target_y=clicked_coords[1] if clicked_coords else None,
-                    ok=True,
-                )
-            )
             # Never echo typed text back in JSON output or logs (protects secrets/PII).
             data: dict[str, Any] = {
                 "chars": int(typed["chars"]),
                 "segments": int(typed["segments"]),
                 "cleared": bool(clear_first),
                 "clicked": clicked_coords is not None,
-                "page_tab_count": len(after_tabs),
-                "new_tabs_opened": new_tabs,
             }
             if resolved_ref is not None:
                 data["ref"] = resolved_ref
             if clicked_coords is not None:
                 data["x"] = clicked_coords[0]
                 data["y"] = clicked_coords[1]
-            return data, paced_wait, pacing_info
-        except OoneBrowserError as exc:
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.error",
-                    profile=profile,
-                    command="type",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=False,
-                    error_code=exc.code.value,
-                )
+            return (
+                data,
+                clicked_coords[0] if clicked_coords else None,
+                clicked_coords[1] if clicked_coords else None,
             )
-            raise
-        finally:
-            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+
+        return await self._execute_guarded_action(
+            session,
+            store,
+            profile=profile,
+            command="type",
+            overlay_label=f"正在输入到 {resolved_ref}" if resolved_ref else "正在输入文本",
+            pace=pace,
+            fast=fast,
+            visibility=visibility,
+            ownership=ownership,
+            lease_ttl=120.0,
+            track_tabs=True,
+            before_x=rx,
+            before_y=ry,
+            run_fn=_do_type,
+        )
 
     async def press_key(
         self,
@@ -458,65 +481,25 @@ class ActionExecutor:
         if not clean_key:
             raise InvalidArgsError("Key name must be non-empty.")
         mod_mask = parse_modifiers(modifiers)
-        eff_fast = is_fast_mode(fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="key")
 
-        paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="key")
-
-        await self._observer.emit(
-            ActionEvent(
-                event_type="action.before",
-                profile=profile,
-                command="key",
-                visibility=visibility,
-                ownership=ownership,
-            )
-        )
-        before_tabs = await self._list_page_target_ids(session)
-        self._notify_action("key", f"正在按键 {clean_key}")
-        lease = store.acquire_suppression_lease(reason="key", ttl_seconds=60.0)
-        try:
-            hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="key")
+        async def _do_key(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             await hi.press_key(clean_key, modifiers=mod_mask, focus=True)
-            after_tabs = await self._list_page_target_ids(session)
-            new_tabs = [tid for tid in after_tabs if tid not in before_tabs]
-            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.after",
-                    profile=profile,
-                    command="key",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=True,
-                )
-            )
-            return (
-                {
-                    "key": clean_key,
-                    "modifiers": mod_mask,
-                    "page_tab_count": len(after_tabs),
-                    "new_tabs_opened": new_tabs,
-                },
-                paced_wait,
-                pacing_info,
-            )
-        except OoneBrowserError as exc:
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.error",
-                    profile=profile,
-                    command="key",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=False,
-                    error_code=exc.code.value,
-                )
-            )
-            raise
-        finally:
-            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+            return {"key": clean_key, "modifiers": mod_mask}, None, None
+
+        return await self._execute_guarded_action(
+            session,
+            store,
+            profile=profile,
+            command="key",
+            overlay_label=f"正在按键 {clean_key}",
+            pace=pace,
+            fast=fast,
+            visibility=visibility,
+            ownership=ownership,
+            lease_ttl=60.0,
+            track_tabs=True,
+            run_fn=_do_key,
+        )
 
     async def scroll(
         self,
@@ -536,58 +519,24 @@ class ActionExecutor:
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
-        resolved_ref: str | None = None
-        if ref is not None:
-            if x is not None or y is not None:
-                raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
-            live_fence = await read_page_fence(session)
-            elem = resolve_ref_target(
-                store,
-                ref,
-                active_target_id=session.tab_id,
-                live_fence=live_fence,
-            )
-            vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
-            vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
-            x, y, width, height = clamp_box_to_viewport(
-                elem.bounds.center_x,
-                elem.bounds.center_y,
-                elem.bounds.width,
-                elem.bounds.height,
-                vp_w,
-                vp_h,
-            )
-            resolved_ref = elem.ref
-        if (x is None) != (y is None):
-            raise InvalidArgsError("Both --x and --y must be provided together when targeting a scroll box.")
-        if x is not None and y is not None and (x < 0 or y < 0 or width < 0 or height < 0):
-            raise InvalidArgsError("Scroll coordinates and box dimensions must be non-negative.")
-
-        eff_fast = is_fast_mode(fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="scroll")
-
-        paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast)
-        await enforce_control_gate(self._control_gate, profile=profile, command="scroll")
-
-        await self._observer.emit(
-            ActionEvent(
-                event_type="action.before",
-                profile=profile,
-                command="scroll",
-                visibility=visibility,
-                ownership=ownership,
-                target_x=x,
-                target_y=y,
-            )
+        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+            session,
+            store,
+            x=x,
+            y=y,
+            ref=ref,
+            width=width,
+            height=height,
+            required=False,
+            partial_coords_msg="Both --x and --y must be provided together when targeting a scroll box.",
+            negative_coords_msg="Scroll coordinates and box dimensions must be non-negative.",
         )
-        lease = store.acquire_suppression_lease(reason="scroll", ttl_seconds=60.0)
-        self._notify_action("scroll", "正在滚动页面")
-        try:
-            hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="scroll")
-            if x is not None and y is not None:
+
+        async def _do_scroll(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
+            if rx is not None and ry is not None:
                 scrolled = await hi.wheel_in_box(
-                    x,
-                    y,
+                    rx,
+                    ry,
                     width,
                     height,
                     delta_y,
@@ -596,43 +545,30 @@ class ActionExecutor:
                 )
             else:
                 scrolled = await hi.wheel(delta_y, steps=steps, focus=True)
-            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.after",
-                    profile=profile,
-                    command="scroll",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=True,
-                )
-            )
             data: dict[str, Any] = {
                 "delta_y": scrolled,
                 "cursor": list(session.cursor_pos) if session.cursor_pos else None,
             }
             if resolved_ref is not None:
                 data["ref"] = resolved_ref
-            return (
-                data,
-                paced_wait,
-                pacing_info,
-            )
-        except OoneBrowserError as exc:
-            await self._observer.emit(
-                ActionEvent(
-                    event_type="action.error",
-                    profile=profile,
-                    command="scroll",
-                    visibility=visibility,
-                    ownership=ownership,
-                    ok=False,
-                    error_code=exc.code.value,
-                )
-            )
-            raise
-        finally:
-            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+            return data, None, None
+
+        return await self._execute_guarded_action(
+            session,
+            store,
+            profile=profile,
+            command="scroll",
+            overlay_label="正在滚动页面",
+            pace=pace,
+            fast=fast,
+            visibility=visibility,
+            ownership=ownership,
+            lease_ttl=60.0,
+            track_tabs=False,
+            before_x=rx,
+            before_y=ry,
+            run_fn=_do_scroll,
+        )
 
     async def wait(
         self,
