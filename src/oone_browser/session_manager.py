@@ -1190,8 +1190,11 @@ class SessionManager:
             # Wake Chrome's tab compositor inside the tab strip so subsequent screenshots/reads never stall.
             with suppress(Exception):
                 await session.activate_tab()
-            page_info = await read_sanitized_page_info(session)
-            visibility = await host.async_get_window_visibility_state(session=session)
+            page_info, visibility, (page_tab_count, window_count) = await asyncio.gather(
+                read_sanitized_page_info(session),
+                host.async_get_window_visibility_state(session=session),
+                self.collect_runtime_counts(session, host),
+            )
 
         store.update_session(
             cdp_http=target_http,
@@ -1199,7 +1202,16 @@ class SessionManager:
             ownership=ownership,
             active_target_id=attached_id,
         )
-        return {"target_id": attached_id, **page_info}, visibility, ownership
+        return (
+            {
+                "target_id": attached_id,
+                "page_tab_count": page_tab_count,
+                "window_count": window_count,
+                **page_info,
+            },
+            visibility,
+            ownership,
+        )
 
     async def navigate(
         self,

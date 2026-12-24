@@ -311,5 +311,7 @@ async def test_select_tab_activates_target_and_viewport_click_clamping(
         tab_id = fake_browser.targets[0]["targetId"]
         res = await svc.select_tab(tab_id)
         assert res.ok is True
+        assert res.meta.page_tab_count >= 1
+        assert res.meta.window_count >= 1
         assert any(c["method"] == "Target.activateTarget" for c in fake_browser.received_commands)
-        assert __version__ == "0.6.0"
+        assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 6)

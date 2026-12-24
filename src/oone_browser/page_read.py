@@ -41,6 +41,51 @@ _READ_TEXT_JS_TEMPLATE = r"""
   };
 
   const hiddenCache = new WeakMap();
+  const clipCache = new WeakMap();
+  const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+
+  const getClippedRect = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    if (clipCache.has(el)) return clipCache.get(el);
+    let box = null;
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 12) {
+      depth++;
+      const st = window.getComputedStyle(cur);
+      if (st && (CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow))) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.width > 0 && cr.height > 0) {
+          if (!box) {
+            box = { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom };
+          } else {
+            box = {
+              left: Math.max(box.left, cr.left),
+              top: Math.max(box.top, cr.top),
+              right: Math.min(box.right, cr.right),
+              bottom: Math.min(box.bottom, cr.bottom),
+            };
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    clipCache.set(el, box);
+    return box;
+  };
+
+  const intersectWithClip = (rc, parentEl) => {
+    if (!rc || (rc.width <= 0 && rc.height <= 0)) return null;
+    const cb = getClippedRect(parentEl);
+    if (!cb) return rc;
+    const left = Math.max(rc.left, cb.left);
+    const top = Math.max(rc.top, cb.top);
+    const right = Math.min(rc.right, cb.right);
+    const bottom = Math.min(rc.bottom, cb.bottom);
+    if (right <= left || bottom <= top) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top };
+  };
+
   const isHiddenEl = (el) => {
     if (!el || el.nodeType !== 1) return false;
     if (hiddenCache.has(el)) return hiddenCache.get(el);
@@ -126,13 +171,15 @@ _READ_TEXT_JS_TEMPLATE = r"""
         if (txt) {
           let keep = FULL_PAGE && !REGION;
           if (!keep) {
+            const pel = node.parentElement;
             try {
               range.selectNodeContents(node);
-              const rc = range.getBoundingClientRect();
-              keep = intersects(rc);
+              const rawRc = range.getBoundingClientRect();
+              const visRc = intersectWithClip(rawRc, pel);
+              keep = visRc ? intersects(visRc) : false;
             } catch (_e) {
-              const pel = node.parentElement;
-              keep = pel ? intersects(pel.getBoundingClientRect()) : false;
+              const visRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel) : null;
+              keep = visRc ? intersects(visRc) : false;
             }
           }
           if (keep) {
