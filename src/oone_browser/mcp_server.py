@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from .errors import ErrorCode, OoneBrowserError
-from .models import PaceMode, PauseBehavior
+from .models import AfterTakeoverPolicy, PaceMode, PauseBehavior
 from .screenshot import ImageFormat
 from .service import BrowserService
 
@@ -32,6 +32,12 @@ MCP_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     {"name": "browser_overlay_start", "description": "Start OS-native zero-DOM-injection visual overlay (glow border, cursor, takeover pill)."},
     {"name": "browser_overlay_status", "description": "Inspect native visual overlay status and platform capabilities."},
     {"name": "browser_overlay_stop", "description": "Stop native visual overlay without closing the browser."},
+    {"name": "browser_recipe_save", "description": "Save a validated fixed-workflow Stage 3 recipe with semantic AX anchors."},
+    {"name": "browser_recipe_list", "description": "List saved Stage 3 recipes."},
+    {"name": "browser_recipe_show", "description": "Inspect a saved Stage 3 recipe definition."},
+    {"name": "browser_recipe_delete", "description": "Delete a saved Stage 3 recipe."},
+    {"name": "browser_recipe_patch_step", "description": "Self-heal a single broken step in a saved recipe."},
+    {"name": "browser_recipe_run", "description": "Replay a fixed-workflow recipe with 0 LLM tokens, strict preconditions, and safe post-takeover handoff."},
 )
 
 
@@ -391,6 +397,79 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
     async def browser_overlay_stop(profile: str = "default") -> dict[str, Any]:
         """Stop native visual overlay without closing the browser."""
         return (await svc.overlay_stop(profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_recipe_save")
+    async def browser_recipe_save(
+        recipe: dict[str, Any],
+        profile: str = "default",
+    ) -> dict[str, Any]:
+        """Save a validated fixed-workflow Stage 3 recipe with semantic AX anchors."""
+        return (await svc.recipe_save(recipe, profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_recipe_list")
+    async def browser_recipe_list(profile: str = "default") -> dict[str, Any]:
+        """List saved Stage 3 recipes."""
+        return (await svc.recipe_list(profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_recipe_show")
+    async def browser_recipe_show(name: str, profile: str = "default") -> dict[str, Any]:
+        """Inspect a saved Stage 3 recipe definition."""
+        return (await svc.recipe_show(name, profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_recipe_delete")
+    async def browser_recipe_delete(name: str, profile: str = "default") -> dict[str, Any]:
+        """Delete a saved Stage 3 recipe."""
+        return (await svc.recipe_delete(name, profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_recipe_patch_step")
+    async def browser_recipe_patch_step(
+        name: str,
+        step_index: int,
+        anchor: dict[str, Any] | None = None,
+        label: str | None = None,
+        text_template: str | None = None,
+        url_pattern: str | None = None,
+        profile: str = "default",
+    ) -> dict[str, Any]:
+        """Self-heal a single broken step in a saved recipe."""
+        return (
+            await svc.recipe_patch_step(
+                name,
+                step_index,
+                anchor=anchor,
+                label=label,
+                text_template=text_template,
+                url_pattern=url_pattern,
+                profile=profile,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_recipe_run")
+    async def browser_recipe_run(
+        name: str,
+        variables: dict[str, str] | None = None,
+        start_step: int = 0,
+        after_takeover: AfterTakeoverPolicy = "handoff",
+        stop_before_irreversible: bool = True,
+        dry_run: bool = False,
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Replay a fixed-workflow recipe with 0 LLM tokens, strict preconditions, and safe post-takeover handoff."""
+        return (
+            await svc.recipe_run(
+                name,
+                variables=variables,
+                start_step=start_step,
+                after_takeover=after_takeover,
+                stop_before_irreversible=stop_before_irreversible,
+                dry_run=dry_run,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
 
     return mcp
 

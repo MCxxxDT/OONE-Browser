@@ -26,6 +26,7 @@ from .hooks import (
     resolve_telemetry_sink,
 )
 from .models import (
+    AfterTakeoverPolicy,
     BatchStep,
     BatchStepResult,
     BrowserPreflightResult,
@@ -39,6 +40,10 @@ from .models import (
     PacingSnapshot,
     PauseBehavior,
     ProfileState,
+    RecipeAnchor,
+    RecipeDefinition,
+    RecipeStep,
+    RecipeStepOutcome,
     SnapshotElement,
     SnapshotPayload,
     TabInfo,
@@ -48,13 +53,15 @@ from .models import (
 )
 from .overlay import OverlayManager
 from .paths import BrowserPaths
+from .recipes import RecipeStore
 from .service import BrowserService
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ActionEvent",
     "ActionTimeoutError",
+    "AfterTakeoverPolicy",
     "BatchStep",
     "BatchStepResult",
     "BrowserConnectionError",
@@ -83,6 +90,11 @@ __all__ = [
     "PacingSnapshot",
     "PauseBehavior",
     "ProfileState",
+    "RecipeAnchor",
+    "RecipeDefinition",
+    "RecipeStep",
+    "RecipeStepOutcome",
+    "RecipeStore",
     "SnapshotElement",
     "SnapshotPayload",
     "StateStoreControlGate",

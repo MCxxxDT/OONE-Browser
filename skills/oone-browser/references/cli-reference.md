@@ -1,4 +1,4 @@
-# oone-browser CLI 参考手册（v0.3.0）
+# oone-browser CLI 参考手册（v0.4.0）
 
 ## 全局选项
 
@@ -67,6 +67,7 @@
 | `oone-browser batch --stdin \| --steps <json> \| --steps-file <path> [--continue-on-error]` | 单进程、单 WebSocket、单互斥锁顺序执行多步动作流（支持中途被人工接管秒停并等待恢复） |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 跨平台本地轻守护（macOS/Linux 用 `0600` Unix Domain Socket，Windows 用 `127.0.0.1` 随机端口+令牌） |
 | `oone-browser overlay start \| status \| stop [--no-click-takeover]` | Windows / macOS 原生零 DOM 注入可视化覆盖层（发光蓝边、移动光标标签、可拖动「接管 / 交回 Agent / 终止任务」胶囊、一碰即停；`start` 时桌面端自动启用，可用 `--no-overlay` 关闭） |
+| `oone-browser recipe save \| list \| show \| delete \| patch \| run` | 高频固定流程 0 Token 配方管理与拟人回放（默认强校验前置网址与语义锚点、不可逆步停手确认；人工接管交回默认 `--after-takeover handoff` 交由 AI 复核，绝不盲跑旧计划） |
 | `oone-browser pause / resume / abort / await-resume` | 人工接管控制门管理与零 Token 静默等待唤醒 |
 
 ## 错误码与恢复建议
@@ -77,8 +78,8 @@
 | `10` | `BROWSER_NOT_RUNNING` / `CDP_CONNECTION_FAILED` / `DAEMON_UNAVAILABLE` | 浏览器或守护未启动/已断连，执行 `oone-browser start` 或 `daemon start` |
 | `10` | `BROWSER_MISSING` | 未找到本机 Chrome/Edge/Brave/Chromium/Arc，传入 `--browser-exe <path>` |
 | `10` | `PORT_CONFLICT` | 端口被占用，或同 `profile` 已有存活 Chrome 锁定配置目录（请省略 `--port` 直接复用，或先 `stop`） |
-| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` | 目标标签关闭或快照所属标签已变更，重新 `tabs` / `snapshot` |
+| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、快照失效，或配方某步语义锚点在当前页缺失/歧义（`RECIPE_STEP_FAILED` 会附带最新 `current_snapshot_text` 与 `remaining_steps` 供 AI 自愈并 `recipe patch`） |
 | `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `snapshot`/`screenshot` 核实现状 |
-| `13` | `NEW_TAB_BLOCKED` | 默认拦截“已有活跃页时通过 URL 直接新开第 2 个标签页”；请改为点击页内链接，或确需时显式传 `--allow-url-new-tab` |
+| `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程，防不固定任务误跑固定配方） |
 | `13` | `EXECUTION_PAUSED` / `EXECUTION_ABORTED` | 人工已暂停或中止执行；`paused` 时可执行 `await-resume` 等待交还，`aborted` 时彻底停止 |
 | `14` | `LOCK_TIMEOUT` | 同 profile 正有其他命令执行中（默认 60s 超时），等待片刻后再试 |

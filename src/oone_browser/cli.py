@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from contextlib import suppress
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -207,6 +208,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable physical click-on-browser auto-pause (keep bottom control pill active)",
     )
 
+    p_recipe = sub.add_parser(
+        "recipe",
+        parents=[sub_common],
+        help="Manage and replay Stage 3 zero-Token fixed-workflow recipes (strict explicit opt-in)",
+    )
+    recipe_sub = p_recipe.add_subparsers(dest="recipe_action", required=True)
+
+    p_r_save = recipe_sub.add_parser("save", parents=[sub_common], help="Save a validated recipe JSON")
+    p_r_save.add_argument("--json", dest="recipe_json", default=None, help="Inline recipe JSON string")
+    p_r_save.add_argument("--file", dest="recipe_file", default=None, help="Path to recipe JSON file")
+    p_r_save.add_argument("--stdin", action="store_true", help="Read recipe JSON from stdin")
+
+    recipe_sub.add_parser("list", parents=[sub_common], help="List saved recipes")
+
+    p_r_show = recipe_sub.add_parser("show", parents=[sub_common], help="Inspect a saved recipe")
+    p_r_show.add_argument("name", help="Recipe name")
+
+    p_r_del = recipe_sub.add_parser("delete", parents=[sub_common], help="Delete a saved recipe")
+    p_r_del.add_argument("name", help="Recipe name")
+
+    p_r_patch = recipe_sub.add_parser("patch", parents=[sub_common], help="Self-heal a single broken step in a recipe")
+    p_r_patch.add_argument("name", help="Recipe name")
+    p_r_patch.add_argument("--step", type=int, required=True, help="0-based step index to patch")
+    p_r_patch.add_argument("--anchor-json", default=None, help="Updated anchor JSON (role/name/name_contains/nth)")
+    p_r_patch.add_argument("--label", default=None, help="Updated step label")
+    p_r_patch.add_argument("--text-template", default=None, help="Updated text_template")
+    p_r_patch.add_argument("--url-pattern", default=None, help="Updated url_pattern")
+
+    p_r_run = recipe_sub.add_parser("run", parents=[sub_common], help="Replay a fixed-workflow recipe with 0 LLM tokens")
+    p_r_run.add_argument("name", help="Recipe name")
+    p_r_run.add_argument("--var", dest="vars_kv", action="append", default=[], help="Template variable KEY=VALUE (repeatable)")
+    p_r_run.add_argument("--vars-json", default=None, help="JSON object of template variables")
+    p_r_run.add_argument("--start-step", type=int, default=0, help="Resume from 0-based step index")
+    p_r_run.add_argument(
+        "--after-takeover",
+        choices=["handoff", "verify"],
+        default="handoff",
+        help="Safe policy after manual takeover resumes: 'handoff' to AI (default, never blindly continues) or 'verify' strict invariance",
+    )
+    p_r_run.add_argument(
+        "--allow-irreversible",
+        action="store_true",
+        help="Allow executing steps marked irreversible:true without stopping first for confirmation",
+    )
+    p_r_run.add_argument("--dry-run", action="store_true", help="Validate variables, preconditions, and first anchor with 0 clicks")
+
     p_pause = sub.add_parser("pause", parents=[sub_common], help="Pause Agent control gate for manual user takeover")
     p_pause.add_argument("--reason", default="user_takeover", help="Optional pause reason")
 
@@ -279,6 +326,42 @@ def _resolve_batch_payload(args: argparse.Namespace, stdin_text: str | None = No
     if stdin_text is not None:
         return stdin_text
     return sys.stdin.read()
+
+
+def _resolve_recipe_payload(args: argparse.Namespace, stdin_text: str | None = None) -> str:
+    sources = int(args.recipe_json is not None) + int(args.recipe_file is not None) + int(bool(args.stdin))
+    if sources != 1:
+        raise InvalidArgsError("Provide exactly one of --json, --file, or --stdin.")
+    if args.recipe_json is not None:
+        return str(args.recipe_json)
+    if args.recipe_file is not None:
+        p = Path(args.recipe_file).expanduser().resolve()
+        if not p.is_file():
+            raise InvalidArgsError(f"--file not found: {p}")
+        return p.read_text(encoding="utf-8")
+    if stdin_text is not None:
+        return stdin_text
+    return sys.stdin.read()
+
+
+def _resolve_recipe_vars(args: argparse.Namespace) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    if args.vars_json:
+        try:
+            parsed = json.loads(str(args.vars_json))
+        except json.JSONDecodeError as exc:
+            raise InvalidArgsError(f"Invalid --vars-json: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise InvalidArgsError("--vars-json must decode to a JSON object.")
+        for k, v in parsed.items():
+            merged[str(k)] = str(v)
+    for item in args.vars_kv or ():
+        text = str(item)
+        if "=" not in text:
+            raise InvalidArgsError(f"Invalid --var entry (expected KEY=VALUE): {text!r}")
+        k, v = text.split("=", 1)
+        merged[k.strip()] = v
+    return merged
 
 
 async def _try_daemon_forward(
@@ -613,6 +696,65 @@ async def execute_cli_args(
             resp = await _dispatch("overlay_status", {"profile": args.profile})
         else:
             resp = await _dispatch("overlay_stop", {"profile": args.profile})
+    elif cmd == "recipe":
+        r_action = str(args.recipe_action)
+        try:
+            if r_action == "save":
+                raw_rec = _resolve_recipe_payload(args, stdin_text=stdin_text)
+                resp = await _dispatch("recipe_save", {"recipe": raw_rec, "profile": args.profile})
+            elif r_action == "list":
+                resp = await _dispatch("recipe_list", {"profile": args.profile})
+            elif r_action == "show":
+                resp = await _dispatch("recipe_show", {"name": args.name, "profile": args.profile})
+            elif r_action == "delete":
+                resp = await _dispatch("recipe_delete", {"name": args.name, "profile": args.profile})
+            elif r_action == "patch":
+                anc_obj = None
+                if args.anchor_json:
+                    try:
+                        anc_obj = json.loads(str(args.anchor_json))
+                    except json.JSONDecodeError as exc:
+                        raise InvalidArgsError(f"Invalid --anchor-json: {exc}") from exc
+                resp = await _dispatch(
+                    "recipe_patch_step",
+                    {
+                        "name": args.name,
+                        "step_index": int(args.step),
+                        "anchor": anc_obj,
+                        "label": args.label,
+                        "text_template": args.text_template,
+                        "url_pattern": args.url_pattern,
+                        "profile": args.profile,
+                    },
+                )
+            else:  # run
+                vars_map = _resolve_recipe_vars(args)
+                resp = await _dispatch(
+                    "recipe_run",
+                    {
+                        "name": args.name,
+                        "variables": vars_map,
+                        "start_step": int(args.start_step),
+                        "after_takeover": str(args.after_takeover),
+                        "stop_before_irreversible": not bool(args.allow_irreversible),
+                        "dry_run": bool(args.dry_run),
+                        "fast": fast_flag,
+                        "profile": args.profile,
+                        "cdp_http": args.cdp_http,
+                        "port": args.port,
+                        "on_pause": on_pause,
+                        "pause_wait_timeout": pause_wait_timeout,
+                    },
+                )
+        except OoneBrowserError as exc:
+            resp = CommandResponse(
+                ok=False,
+                command="recipe",
+                profile=args.profile,
+                meta=CommandMeta(),
+                error=ErrorPayload(code=exc.code.value, message=exc.message, details=exc.details),
+            )
+            return resp, exc.exit_code
     elif cmd == "pause":
         resp = await _dispatch("pause", {"profile": args.profile, "reason": args.reason})
     elif cmd == "resume":

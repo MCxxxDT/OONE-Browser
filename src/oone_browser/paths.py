@@ -97,6 +97,18 @@ class BrowserPaths:
     def bin_dir(self) -> Path:
         return self._root / "bin"
 
+    @property
+    def recipes_dir(self) -> Path:
+        return self._root / "recipes"
+
+    def recipe_path(self, name: str) -> Path:
+        safe = validate_profile_name(name)
+        recipes_root = self.recipes_dir.resolve()
+        target = (recipes_root / f"{safe}.json").resolve()
+        if not target.is_relative_to(recipes_root):
+            raise InvalidArgsError(f"recipe name escapes recipes directory: {name!r}")
+        return target
+
     def ensure_profile_dirs(self, profile: str = "default") -> Path:
         """Idempotently create profile, chrome-profile, and screenshots directories."""
         pdir = self.profile_dir(profile)

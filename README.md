@@ -14,7 +14,8 @@
 - **省 Token、提速、高准度三合一**：
   - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 输出超紧凑 `@eN` 控件列表与精准包围盒，配合 `click --ref @eN` / `type --ref @eN` 解决密集控件点偏并大幅节省视觉 Token；
   - `batch`：单进程单连接连续执行多步表单操作，支持同批内动态引用 `@eN`，减少多轮对话往返；
-  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），显著降低 CLI 冷启开销并消除 Windows 控制台闪现。
+  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），显著降低 CLI 冷启开销并消除 Windows 控制台闪现；
+  - `recipe`：高频固定流程 0 Token 语义配方回放（严格显式调用 + 前置网址/锚点门禁防误用于非固定任务 + 改版自动停手附带最新快照交回 AI 自愈 + 人工接管交回默认转交 AI 复核绝不盲跑旧计划）。
 - **原生零 DOM 注入覆盖层、一碰即停与零 Token 无缝等待**：
   - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件；
   - 物理鼠标点击浏览器页面（一碰即停）或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。

@@ -208,6 +208,12 @@ class ProfileDaemonServer:
             "overlay_start",
             "overlay_status",
             "overlay_stop",
+            "recipe_save",
+            "recipe_list",
+            "recipe_show",
+            "recipe_delete",
+            "recipe_patch_step",
+            "recipe_run",
         }
     )
 

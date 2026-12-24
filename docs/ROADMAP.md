@@ -25,9 +25,11 @@
   - macOS (`macos_overlay.swift` + `macos_backend.py`)：原生 AppKit + CoreGraphics 双窗伴生程序（按源码 SHA-256 自动编译缓存、`NSWindow.order(.above, relativeTo:)` Z 轴贴合、零权限底部按钮、授权后自动开启全局点击自停）；
   - Linux (`linux_backend.py`)：Wayland/X11/无头环境自动优雅降级，绝不阻塞核心流程。
 
-### Stage 3（远期规划）高频流程轻量加速与零 Token 回放
-- [ ] 可选动作录制与步骤缓存（重复固定步骤减少 LLM 规划消耗，遇到页面改版自动回退 `snapshot` + 视觉兜底）。
-- [ ] Linux 原生 Wayland/X11 状态提示条完善与多端真机自动化回归矩阵。
+### Stage 3（v0.4.0 — 已完成并验证）高频固定流程 0 Token 配方回放、防误用门禁与接管防打乱机制
+- [x] **零误用防线（保护不固定任务）**：配方严格显式调用（永不隐式劫持常规探索任务）；执行第 0 步前强制校验 `start_url_pattern` 与 `precondition_anchors`，不符则零点击拦截 `RECIPE_PRECONDITION_MISMATCH` 退回常规 AI 流程；每步只按实时无障碍语义锚点消歧匹配（缺失/多匹配歧义/置灰均立即停手，绝不盲点像素）。
+- [x] **0 Token 拟人回放 + 单步改版自愈**：支持参数化模板变量 `{{var}}`（入参预校验且输出零明文回显）、不可逆提交步前自动停手确认（`irreversible: true`）、改版失败时返回最新紧凑快照与剩余步骤，配合 `recipe patch --step N` 与 `--start-step N` 实现单步修补续跑。
+- [x] **人工接管防打乱双策略**：回放期间完整支持“一碰即停”与底部胶囊一键接管；点「交回 Agent」后，默认 `--after-takeover handoff` 绝不盲跑旧计划，而是返回接管前后页面差异、已完成/剩余步骤与最新快照交由 AI 重审；显式 `--after-takeover verify` 仅在四重不变性（同标签 + 同网址 + 下步非不可逆 + 锚点唯一可用）全部成立时才继续 0 Token 回放，否则自动降级交回 AI。
+- [ ] 后续持续迭代：Linux 原生 Wayland/X11 状态提示条完善与 Mac 真机社区/团队实测反馈打磨。
 
 ---
 

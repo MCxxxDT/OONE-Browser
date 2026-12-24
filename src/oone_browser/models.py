@@ -17,6 +17,7 @@ OwnershipMode = Literal["managed", "external", "none"]
 ControlStatus = Literal["running", "paused", "aborted"]
 PaceMode = Literal["auto", "none"]
 PauseBehavior = Literal["wait", "fail"]
+AfterTakeoverPolicy = Literal["handoff", "verify"]
 BrowserPreflightStatus = Literal[
     "ready",
     "launchable",
@@ -216,6 +217,74 @@ class BatchStepResult(BaseModel):
     skipped: bool = False
     data: dict[str, Any] | None = None
     error: ErrorPayload | None = None
+    elapsed_ms: int = 0
+
+
+class RecipeAnchor(BaseModel):
+    """Deterministic AX semantic anchor used by Stage 3 recipes (never fragile blind pixel coords)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = ""
+    name: str = ""
+    name_contains: str = ""
+    nth: int | None = None
+    allow_disabled: bool = False
+
+
+class RecipeStep(BaseModel):
+    """Single parameterized step in a reusable Stage 3 zero-Token recipe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["click", "type", "key", "scroll", "wait", "assert_anchor", "assert_url"]
+    label: str = ""
+    anchor: RecipeAnchor | None = None
+    text_template: str | None = Field(default=None, validation_alias=AliasChoices("text_template", "text"))
+    clear_first: bool = Field(default=False, validation_alias=AliasChoices("clear_first", "clear"))
+    newline_mode: Literal["shift-enter", "enter"] = Field(
+        default="shift-enter", validation_alias=AliasChoices("newline_mode", "newline")
+    )
+    button: Literal["left", "right", "middle"] = "left"
+    click_count: int = Field(default=1, validation_alias=AliasChoices("click_count", "count"))
+    key: str | None = None
+    modifiers: str | list[str] | None = None
+    delta_y: float | None = Field(default=None, validation_alias=AliasChoices("delta_y", "dy"))
+    steps: int | None = None
+    seconds: float | None = None
+    url_pattern: str | None = None
+    include_offscreen: bool = False
+    pace: PaceMode = "auto"
+    irreversible: bool = False
+
+
+class RecipeDefinition(BaseModel):
+    """Stored fixed-workflow recipe with strict preconditions and parameterized variables."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str = ""
+    start_url_pattern: str = ""
+    precondition_anchors: list[RecipeAnchor] = Field(default_factory=list)
+    variables: list[str] = Field(default_factory=list)
+    steps: list[RecipeStep] = Field(default_factory=list)
+    created_at_utc: str = ""
+    updated_at_utc: str = ""
+    version: int = 1
+
+
+class RecipeStepOutcome(BaseModel):
+    """Per-step execution record emitted by zero-Token recipe replay."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int
+    op: str
+    label: str = ""
+    ok: bool
+    matched_ref: str | None = None
+    data: dict[str, Any] | None = None
     elapsed_ms: int = 0
 
 

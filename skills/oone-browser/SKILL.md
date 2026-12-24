@@ -4,9 +4,9 @@ description: >-
   面向多模态 Coding Agent 的跨平台（Windows / macOS / Linux）原生 CDP 浏览器交互工具与操作纪律规范。
   支持零 Runtime.enable 隔离世界防风控、紧凑 AX 语义快照与 @eN 拟人点击、单进程 batch 批执行、
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
-  零 Token 人工接管等待续跑，以及通用页面变化监听。
+  零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
   owner: OONE
 ---
 
@@ -40,7 +40,11 @@ metadata:
    - 用户直接点击浏览器页面（一碰即停）或点底部 `接管` 按钮时，工具 100ms 内平滑停手并进入零 Token 静默挂起等待；点底部 `交回 Agent` 按钮即可唤醒原对话继续执行。
    - 遇到**登录、扫码、二次认证、人机校验、支付/资金确认或高风险提交**时，立即停手，调用 `oone-browser show` 置前、执行 `oone-browser pause --reason "manual_step"`，告知用户需完成的操作并执行 `oone-browser await-resume` 静默等待（零 Token 消耗、不断对话）。
    - **一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**
-6. **单轮轻量退出（防长驻空转）**：
+6. **高频固定流程配方（`recipe`）严格白名单纪律（严禁误用于不固定任务！）**：
+   - **严禁把 `recipe` 用于不固定、探索性、一次性或结构多变的任务**！面对非固定任务，一律使用正常的 `snapshot` / `batch` / `screenshot` 实时决策流程。
+   - 只有当用户明确确认属于**高频重复、结构稳定的固定流程**（如每日固定报表导出、固定结构批量录入）时，才将稳定步骤与语义锚点保存为配方，并用 `oone-browser recipe run` 执行 0 Token 拟人回放（开跑前会自动硬校验网址前缀与必选锚点，不匹配零点击退回 AI）。
+   - **配方中途被人工接管后的安全铁律**：配方回放期间照样支持“一碰即停”与底部 `接管` 按钮；当用户点 `交回 Agent` 后，默认策略 `--after-takeover handoff` **绝不盲目继续跑旧计划**，而是直接返回 `interrupted_by_takeover`、接管前后页面变化、已完成步数、剩余步骤与最新紧凑快照，必须由 Agent 先审视用户是否已经改变了页面/替你完成了部分步骤，再决定人工接续或用 `--start-step N` 续跑；不可逆提交步骤请标注 `irreversible: true`（默认执行前自动停手确认）。
+7. **单轮轻量退出（防长驻空转）**：
    - 被 `watch` 唤醒的单轮任务完成后立即退出释放上下文；持续监听统一交给 `oone-browser watch`。
 
 ## 常用命令速查
@@ -80,10 +84,18 @@ oone-browser await-resume
 # 用户完成后（或直接点击浏览器底部悬浮胶囊上的「交回 Agent」）：
 oone-browser resume
 
-# 7. 零 LLM 消耗通用页面变化监听
+# 7. 高频固定流程 0 Token 配方回放与改版自愈（严禁用于非固定/探索性任务！）
+oone-browser recipe list
+oone-browser recipe run daily_export --var date=2026-12-24 --dry-run
+oone-browser recipe run daily_export --var date=2026-12-24
+# 若网页改版导致第 2 步锚点失效，修补单步后从该步续跑：
+oone-browser recipe patch daily_export --step 2 --anchor-json '{"role":"button","name":"导出报表"}'
+oone-browser recipe run daily_export --var date=2026-12-24 --start-step 2
+
+# 8. 零 LLM 消耗通用页面变化监听
 oone-browser watch --modes nav,title,dom_digest --debounce 1.5 --min-interval 5 --once
 
-# 8. 结束会话与关闭守护（外部浏览器绝不强杀）
+# 9. 结束会话与关闭守护（外部浏览器绝不强杀）
 oone-browser stop
 oone-browser daemon stop
 ```
