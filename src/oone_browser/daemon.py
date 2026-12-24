@@ -1,0 +1,469 @@
+"""Cross-platform persistent local daemon (macOS/Linux UDS 0600, Windows loopback + token)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import suppress
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+from typing import Any
+
+from .core.clock import DEFAULT_CLOCK, ensure_utc
+from .errors import BrowserConnectionError, ErrorCode
+from .models import CommandResponse, ErrorPayload
+from .paths import BrowserPaths
+from .platform import DaemonTransportKind, get_platform_adapter
+from .service import BrowserService
+
+_MAX_RPC_LINE_BYTES = 16 * 1024 * 1024  # 16 MB cap for large batch/snapshot payloads
+_WIN32_DAEMON_FLAGS = 0x08000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+_WIN32_BREAKAWAY = 0x01000000
+
+
+def _chmod_0600(path: Path) -> None:
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(path, 0o600)
+
+
+def read_daemon_info(paths: BrowserPaths, profile: str = "default") -> dict[str, Any] | None:
+    info_path = paths.daemon_info_path(profile)
+    if not info_path.is_file():
+        return None
+    try:
+        parsed = json.loads(info_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _write_daemon_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
+    info_path = paths.daemon_info_path(profile)
+    info_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = info_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    _chmod_0600(tmp_path)
+    tmp_path.replace(info_path)
+    _chmod_0600(info_path)
+    return info_path
+
+
+def _remove_daemon_files(paths: BrowserPaths, profile: str, *, expected_token: str | None = None) -> None:
+    info_path = paths.daemon_info_path(profile)
+    if expected_token is not None:
+        current = read_daemon_info(paths, profile)
+        if current and current.get("token") != expected_token:
+            return
+    with suppress(OSError):
+        info_path.unlink(missing_ok=True)
+    sock_path = paths.daemon_socket_path(profile)
+    with suppress(OSError):
+        sock_path.unlink(missing_ok=True)
+
+
+async def _open_daemon_connection(
+    info: dict[str, Any],
+    *,
+    timeout: float = 3.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    transport = str(info.get("transport") or "tcp")
+    if transport == "uds" and hasattr(asyncio, "open_unix_connection"):
+        sock_path = str(info.get("socket_path") or "")
+        if not sock_path:
+            raise BrowserConnectionError("Daemon info missing socket_path", code=ErrorCode.DAEMON_UNAVAILABLE)
+        return await asyncio.wait_for(
+            asyncio.open_unix_connection(sock_path, limit=_MAX_RPC_LINE_BYTES),
+            timeout=timeout,
+        )
+    host = str(info.get("host") or "127.0.0.1")
+    port = int(info.get("port") or 0)
+    if port <= 0:
+        raise BrowserConnectionError("Daemon info missing valid loopback port", code=ErrorCode.DAEMON_UNAVAILABLE)
+    return await asyncio.wait_for(
+        asyncio.open_connection(host, port, limit=_MAX_RPC_LINE_BYTES),
+        timeout=timeout,
+    )
+
+
+async def daemon_rpc_call(
+    paths: BrowserPaths,
+    profile: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 660.0,
+    connect_timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Send a single authenticated JSON-line RPC call to a profile's running daemon."""
+    info = read_daemon_info(paths, profile)
+    if not info or not info.get("token"):
+        raise BrowserConnectionError(
+            f"No active daemon found for profile '{profile}'.",
+            code=ErrorCode.DAEMON_UNAVAILABLE,
+        )
+    try:
+        reader, writer = await _open_daemon_connection(info, timeout=connect_timeout)
+    except Exception as exc:
+        raise BrowserConnectionError(
+            f"Daemon for profile '{profile}' is unreachable: {type(exc).__name__}: {exc}",
+            code=ErrorCode.DAEMON_UNAVAILABLE,
+        ) from exc
+
+    try:
+        req = {
+            "token": str(info["token"]),
+            "method": str(method),
+            "params": dict(params or {}),
+        }
+        writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        await writer.drain()
+        raw_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        if not raw_line:
+            raise BrowserConnectionError(
+                f"Daemon closed connection before replying to '{method}'.",
+                code=ErrorCode.DAEMON_UNAVAILABLE,
+            )
+        parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+        if not isinstance(parsed, dict):
+            raise BrowserConnectionError("Invalid JSON reply from daemon.", code=ErrorCode.DAEMON_UNAVAILABLE)
+        return parsed
+    finally:
+        writer.close()
+        with suppress(Exception):
+            await writer.wait_closed()
+
+
+async def ping_daemon(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    timeout: float = 1.5,
+) -> dict[str, Any] | None:
+    """Return daemon status metadata if alive, else None."""
+    try:
+        reply = await daemon_rpc_call(
+            paths,
+            profile,
+            "ping",
+            {},
+            timeout=timeout,
+            connect_timeout=timeout,
+        )
+        if reply.get("ok"):
+            return dict(reply.get("data") or {})
+        return None
+    except Exception:
+        return None
+
+
+async def stop_daemon(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Gracefully stop a running profile daemon (never closes the managed browser itself)."""
+    info = read_daemon_info(paths, profile)
+    if not info:
+        return {"stopped": False, "was_running": False}
+    try:
+        await daemon_rpc_call(paths, profile, "daemon_shutdown", {}, timeout=timeout, connect_timeout=1.5)
+        return {"stopped": True, "was_running": True, "pid": info.get("pid")}
+    except Exception:
+        # Stale daemon.json left behind by an already-dead daemon -> clean up safely.
+        _remove_daemon_files(paths, profile, expected_token=str(info.get("token") or ""))
+        return {"stopped": False, "was_running": False, "cleaned_stale": True}
+
+
+class ProfileDaemonServer:
+    """Warm per-profile asyncio RPC server dispatching cleanly into one BrowserService instance."""
+
+    _DISPATCHABLE_METHODS: frozenset[str] = frozenset(
+        {
+            "start",
+            "status",
+            "show",
+            "stop",
+            "tabs",
+            "select_tab",
+            "navigate",
+            "snapshot",
+            "screenshot",
+            "click",
+            "type_text",
+            "press_key",
+            "scroll",
+            "wait",
+            "batch",
+            "pause",
+            "resume",
+            "abort",
+            "await_resume",
+        }
+    )
+
+    def __init__(
+        self,
+        service: BrowserService,
+        *,
+        profile: str = "default",
+        idle_timeout: float = 1800.0,
+        transport: DaemonTransportKind | None = None,
+    ) -> None:
+        self._service = service
+        self._profile = profile
+        self._idle_timeout = max(5.0, float(idle_timeout))
+        self._transport: DaemonTransportKind = transport or get_platform_adapter().default_daemon_transport()
+        if self._transport == "uds" and not hasattr(asyncio, "start_unix_server"):
+            self._transport = "tcp"
+        self._token = secrets.token_hex(32)
+        self._server: asyncio.AbstractServer | None = None
+        self._stop_event = asyncio.Event()
+        self._last_activity = time.monotonic()
+        self._started_at_utc = ensure_utc(DEFAULT_CLOCK.now()).isoformat()
+        self._bound_info: dict[str, Any] = {}
+        self._idle_task: asyncio.Task[None] | None = None
+        self._active_requests: int = 0
+
+    @property
+    def info(self) -> dict[str, Any]:
+        return dict(self._bound_info)
+
+    async def start(self) -> dict[str, Any]:
+        self._service.paths.ensure_profile_dirs(self._profile)
+        if self._transport == "uds":
+            sock_path = self._service.paths.daemon_socket_path(self._profile)
+            with suppress(OSError):
+                sock_path.unlink(missing_ok=True)
+            self._server = await asyncio.start_unix_server(
+                self._handle_client,
+                path=str(sock_path),
+                limit=_MAX_RPC_LINE_BYTES,
+            )
+            _chmod_0600(sock_path)
+            self._bound_info = {
+                "profile": self._profile,
+                "pid": os.getpid(),
+                "transport": "uds",
+                "socket_path": str(sock_path),
+                "token": self._token,
+                "started_at_utc": self._started_at_utc,
+            }
+        else:
+            self._server = await asyncio.start_server(
+                self._handle_client,
+                host="127.0.0.1",
+                port=0,
+                limit=_MAX_RPC_LINE_BYTES,
+            )
+            sock = self._server.sockets[0]
+            port = int(sock.getsockname()[1])
+            self._bound_info = {
+                "profile": self._profile,
+                "pid": os.getpid(),
+                "transport": "tcp",
+                "host": "127.0.0.1",
+                "port": port,
+                "token": self._token,
+                "started_at_utc": self._started_at_utc,
+            }
+
+        _write_daemon_info(self._service.paths, self._profile, self._bound_info)
+        self._last_activity = time.monotonic()
+        self._stop_event.clear()
+        self._idle_task = asyncio.create_task(self._idle_watchdog())
+        return dict(self._bound_info)
+
+    async def _idle_watchdog(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                await asyncio.sleep(min(5.0, max(0.5, self._idle_timeout / 4.0)))
+                if self._active_requests == 0 and (time.monotonic() - self._last_activity) >= self._idle_timeout:
+                    self._stop_event.set()
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        self._active_requests += 1
+        self._last_activity = time.monotonic()
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if not raw_line:
+                return
+            try:
+                req = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                reply = {"ok": False, "error": {"code": ErrorCode.INVALID_ARGS.value, "message": "Invalid JSON"}}
+                writer.write((json.dumps(reply) + "\n").encode("utf-8"))
+                await writer.drain()
+                return
+
+            if not isinstance(req, dict) or not secrets.compare_digest(
+                str(req.get("token") or ""), self._token
+            ):
+                reply = {"ok": False, "error": {"code": ErrorCode.EXECUTION_ABORTED.value, "message": "Unauthorized"}}
+                writer.write((json.dumps(reply) + "\n").encode("utf-8"))
+                await writer.drain()
+                return
+
+            method = str(req.get("method") or "").strip()
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+            if method == "ping":
+                reply = {
+                    "ok": True,
+                    "data": {
+                        "running": True,
+                        "profile": self._profile,
+                        "pid": os.getpid(),
+                        "transport": self._transport,
+                        "port": self._bound_info.get("port"),
+                        "socket_path": self._bound_info.get("socket_path"),
+                        "started_at_utc": self._started_at_utc,
+                    },
+                }
+            elif method == "daemon_shutdown":
+                reply = {"ok": True, "data": {"stopping": True, "pid": os.getpid()}}
+                writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                await writer.drain()
+                self._stop_event.set()
+                return
+            elif method in self._DISPATCHABLE_METHODS:
+                fn = getattr(self._service, method)
+                try:
+                    resp: CommandResponse = await fn(**params)
+                    reply = {"ok": True, "response": resp.model_dump()}
+                except TypeError as exc:
+                    err_resp = CommandResponse(
+                        ok=False,
+                        command=method,
+                        profile=self._profile,
+                        error=ErrorPayload(code=ErrorCode.INVALID_ARGS.value, message=str(exc)),
+                    )
+                    reply = {"ok": True, "response": err_resp.model_dump()}
+            else:
+                reply = {
+                    "ok": False,
+                    "error": {"code": ErrorCode.INVALID_ARGS.value, "message": f"Unknown RPC method: {method}"},
+                }
+
+            self._last_activity = time.monotonic()
+            writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception:
+            with suppress(Exception):
+                err = {"ok": False, "error": {"code": ErrorCode.INTERNAL_ERROR.value, "message": "Daemon handler error"}}
+                writer.write((json.dumps(err) + "\n").encode("utf-8"))
+                await writer.drain()
+        finally:
+            self._active_requests = max(0, self._active_requests - 1)
+            self._last_activity = time.monotonic()
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    async def serve_forever(self) -> None:
+        if self._server is None:
+            await self.start()
+        try:
+            await self._stop_event.wait()
+        finally:
+            await self.stop()
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._idle_task is not None and not self._idle_task.done():
+            self._idle_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._idle_task
+        self._idle_task = None
+        if self._server is not None:
+            self._server.close()
+            with suppress(Exception):
+                await self._server.wait_closed()
+            self._server = None
+        _remove_daemon_files(self._service.paths, self._profile, expected_token=self._token)
+
+
+async def ensure_daemon_running(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    idle_timeout: float = 1800.0,
+    wait_timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Return existing live daemon metadata or spawn a detached background daemon process."""
+    existing = await ping_daemon(paths, profile)
+    if existing is not None:
+        return {**existing, "started_new": False}
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "oone_browser.daemon",
+        "--profile",
+        profile,
+        "--data-dir",
+        str(paths.root),
+        "--idle-timeout",
+        str(float(idle_timeout)),
+    ]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                cmd,
+                creationflags=_WIN32_DAEMON_FLAGS | _WIN32_BREAKAWAY,
+                **popen_kwargs,
+            )
+        except OSError:
+            subprocess.Popen(cmd, creationflags=_WIN32_DAEMON_FLAGS, **popen_kwargs)
+    else:
+        subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+
+    deadline = time.monotonic() + max(1.0, float(wait_timeout))
+    while time.monotonic() < deadline:
+        live = await ping_daemon(paths, profile, timeout=0.6)
+        if live is not None:
+            return {**live, "started_new": True}
+        await asyncio.sleep(0.15)
+
+    raise BrowserConnectionError(
+        f"Timed out waiting for daemon startup for profile '{profile}'.",
+        code=ErrorCode.DAEMON_UNAVAILABLE,
+    )
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="oone-browser-daemon")
+    parser.add_argument("--profile", default="default")
+    parser.add_argument("--data-dir", default=None)
+    parser.add_argument("--idle-timeout", type=float, default=1800.0)
+    args = parser.parse_args(argv)
+
+    paths = BrowserPaths(data_dir=args.data_dir)
+    service = BrowserService(paths=paths)
+    server = ProfileDaemonServer(service, profile=args.profile, idle_timeout=args.idle_timeout)
+    with suppress(KeyboardInterrupt):
+        asyncio.run(server.serve_forever())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

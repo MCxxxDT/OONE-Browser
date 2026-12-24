@@ -1,0 +1,4 @@
+interface:
+  display_name: "oone-browser"
+  short_description: "通用原生 CDP 浏览器拟人交互与视觉操作纪律（CLI / MCP）"
+  default_prompt: "Use $oone-browser for native CDP browser screenshots, human-paced coordinate actions, explicit user handoff, and zero-LLM change watching."

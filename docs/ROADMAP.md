@@ -1,0 +1,58 @@
+# OONE Browser 演进路线图与团队协作指南
+
+> 定位：面向多模态 Coding Agent 的**跨平台（Windows / macOS / Linux）原生 CDP 浏览器拟人交互引擎**。
+> 核心底线：**始终驱动原厂 Chrome/Edge/Brave/Arc**、**零 `Runtime.enable` 与隔离世界执行**、**零网页 DOM 注入**、**防多窗与防非点击新开标签护栏**、**高准确度 + 低 Token + 零 Token 无缝人工接管**。
+
+---
+
+## 一、三阶段演进路线
+
+### Stage 1（v0.2.0 — 已完成并验证）跨平台核心引擎升级
+- [x] **跨平台系统适配层** (`src/oone_browser/platform/`)：Windows / macOS（一等公民）/ Linux 统一抽象（进程扫描、窗口计数与置前、跨平台常驻守护传输）。
+- [x] **零 `Runtime.enable` 与防封加固**：`Page.createIsolatedWorld` 隔离世界探针、`--disable-blink-features=AutomationControlled`、`--hide-crash-restore-bubble`、长文本自然换气停顿、连续 10 步温和间歇、重复 `--no-jitter` 同点告警。
+- [x] **单实例防多窗 & 防非点击 URL 新开标签**：按 `--user-data-dir` 跨平台查活防重拉（冲突硬拦截 `PORT_CONFLICT`）；默认拦截无点击手势的 URL 新开标签（`NEW_TAB_BLOCKED`）；`status`/`tabs` 纯只读且上报 `page_tab_count`/`window_count`。
+- [x] **紧凑无障碍快照 (`snapshot`) + `@eN` 拟人点击**：零 `Runtime.enable`/`DOM.enable`/`Accessibility.enable`，多 frame 采集可交互控件、精确 CSS 视口包围盒、敏感信息自动脱敏及屏外元素数量提示。
+- [x] **单进程多步批执行 (`batch`)**：单连接连续跑完多步操作，同批内动态引用 `@eN`，中途遇暂停保留已完成进度。
+- [x] **跨平台轻量常驻守护 (`daemon`)**：macOS/Linux 使用 `0600` Unix Domain Socket，Windows 使用本机随机端口 + 32 字节 Bearer 密钥且无控制台黑框闪现。
+- [x] **零 Token 无缝人工接管 (`pause` / `resume` / `abort` / `await-resume` / `--on-pause wait`)**：用户介入期间释放并发锁并静默等待不断对话，交回后唤醒并返回最新页面状态提示重新核对。
+
+### Stage 2（下一步规划）Windows + macOS 原生零 DOM 注入可视化覆盖层
+- [ ] **零网页侵入原则**：绝不向业务页面注入任何 `<div/>` 或 JS（防 `MutationObserver` / Shadow DOM 检测），全部在操作系统窗口层独立绘制。
+- [ ] **视觉状态反馈**：紧贴受控浏览器窗口外沿的荧光蓝细边框、随拟人贝塞尔轨迹移动的半透明 Agent 光标胶囊、底部/顶角「我来接管 / 交回 Agent」快捷按钮。
+- [ ] **与 Stage 1 暂停引擎原生联动**：点击「我来接管」或主动点击页面即刻触发 `pause`，Agent 100ms 内平滑停手并进入零 Token 静默等待；点击「交回 Agent」触发 `resume` 自动唤醒续跑。
+- [ ] **跨端实现分域**：
+  - Windows：Win32 分层透明窗口 (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) + 独立可点击接管胶囊 + 窗口位置跟随；
+  - macOS：原生 `AppKit` 无焦点浮窗（`NSWindow` / `NSPanel`，`ignoresMouseEvents = true` + 独立接管控制条），兼容 TCC 权限降级。
+
+### Stage 3（远期规划）高频流程轻量加速与零 Token 回放
+- [ ] 可选动作录制与步骤缓存（重复固定步骤减少 LLM 规划消耗，遇到页面改版自动回退 `snapshot` + 视觉兜底）。
+- [ ] Linux 原生 Wayland/X11 状态提示条完善与多端真机自动化回归矩阵。
+
+---
+
+## 二、团队本地开发与协作规范
+
+### 1. 快速拉起本地开发环境（Windows / macOS / Linux）
+
+```bash
+# 克隆仓库并安装开发依赖
+git clone https://github.com/MCxxxDT/OONE-Browser.git
+cd OONE-Browser
+uv sync --group dev
+
+# 可选：安装为全局可编辑 CLI（改完代码立即生效）
+uv tool install --editable .
+
+# 运行离线单元测试（无需联网、不启动真实浏览器）
+uv run pytest -q -s
+```
+
+### 2. 分支与提交约定
+- `main` 保持随时可绿灯通过三端 CI（Windows / macOS / Linux）；
+- 新功能与大重构建议开分支（如 `feat/stage2-macos-overlay`、`feat/stage2-win-overlay`、`fix/...`），通过 Pull Request 合并并确认 CI 全绿；
+- **严禁提交**：任何真实账号 Cookie/Profile、本地 `.venv/`、截图、个人本机绝对路径或业务站点私密信息。
+
+### 3. 架构红线（所有协作者共同遵守）
+1. 任何新代码**严禁**调用 `Runtime.enable` 或向业务网页主世界注入 JS/DOM；
+2. 跨平台代码遵循 `src/oone_browser/platform/` 适配器契约，Windows / macOS / Linux 专属系统调用禁止泄漏到核心协议层；
+3. 改动公共数据模型或 CLI/MCP 契约时，同步更新 `tests/` 离线单测与 `skills/oone-browser/` 文档。

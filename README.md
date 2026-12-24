@@ -1,0 +1,121 @@
+# OONE Browser
+
+面向多模态 Coding Agent（Antigravity、Claude Code、Codex 等）的**跨平台（Windows / macOS / Linux）通用原生 CDP 浏览器拟人交互工具（CLI / MCP）与配套 Skill**。
+
+## 核心定位
+
+- **100% 通用、技术中立**：不绑定任何业务站点、不含任何专属选择器或业务 DOM 解析；提供零 `Runtime.enable` 的紧凑无障碍语义快照（`@eN`）与按需视觉截屏，让上层 Agent 兼具高准确度与低 Token 消耗。
+- **独立自包含 & 跨平台原生适配**：零外部本地仓路径依赖，所有底层核心（零 `Runtime.enable` + `Page.createIsolatedWorld` 隔离世界裸 CDP 传输、Windows / macOS / Linux 原生窗口与进程查活、拟人键鼠、自然节拍、凭证与 URL 脱敏）均独立内化在 `src/oone_browser/` 内，开箱即用。
+- **防风控加固 & 防多窗口护栏**：
+  - 始终驱动原版 Chrome / Edge / Brave / Arc，托管启动默认启用 `--disable-blink-features=AutomationControlled` 与 `--hide-crash-restore-bubble`；
+  - Profile 级单实例防重拉机制：启动前先按 `--user-data-dir` 跨平台扫描活进程，避免同目录重复开窗或触发 `ProcessSingleton` 静默新开标签；
+  - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
+  - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
+- **省 Token、提速、高准度三合一**：
+  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 输出超紧凑 `@eN` 控件列表与精准包围盒，配合 `click --ref @eN` / `type --ref @eN` 解决密集控件点偏并大幅节省视觉 Token；
+  - `batch`：单进程单连接连续执行多步表单操作，支持同批内动态引用 `@eN`，减少多轮对话往返；
+  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），显著降低 CLI 冷启开销并消除 Windows 控制台闪现。
+- **无缝人工接管与零 Token 等待**：日常后台模拟焦点不抢占前台；遇到登录、二次认证或高风险确认时可 `show` + `pause` + `await-resume`（或默认 `--on-pause wait` 自动等待），在人工操作期间释放并发锁且**零 Token 消耗、不断对话**，用户点击恢复后自动唤醒并提示 Agent 重新核对最新页面。
+- **程序目录 100% 只读**：所有运行态状态库（SQLite WAL）、截图与独立浏览器配置目录统一落盘至系统用户数据区（Windows 为 `%LOCALAPPDATA%\oone-browser\`，macOS 为 `~/Library/Application Support/oone-browser/`，Linux 为 `~/.local/share/oone-browser/`，均可通过 `--data-dir` 或 `OONE_BROWSER_DATA_DIR` 覆盖）。
+
+## 快速开始
+
+```powershell
+# 安装依赖与开发工具
+uv sync --group dev
+
+# 可选：启用 MCP Server 依赖
+uv sync --extra mcp --group dev
+
+# 0. 可选：启动本机轻量常驻守护（多步任务提速、减少终端闪现）
+uv run oone-browser daemon start
+
+# 1. 启动或接管本机浏览器（默认单实例防多窗；先复用→探测已有调试端口→拉起独立窗口）
+uv run oone-browser start --url "https://example.com"
+
+# 2. 纯只读查看状态（含可见性、脱敏 URL、视口尺寸、page_tab_count 与 window_count）
+uv run oone-browser status
+
+# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人点击（省 Token、高精准）
+uv run oone-browser snapshot
+uv run oone-browser click --ref @e1
+
+# 4. 单进程多步批执行（支持同批内串联 snapshot -> click/type/scroll）
+'[{"op":"snapshot"},{"op":"scroll","dy":320},{"op":"status"}]' | uv run oone-browser batch --stdin
+
+# 5. 按需截屏（支持 --clip 局部裁剪省 Token，或 --full-page 整页截图）
+uv run oone-browser screenshot --clip 100,120,640,400 --format jpeg --quality 85
+
+# 6. 需要用户登录/确认时显式切到前台并零 Token 等待恢复（不断对话）
+uv run oone-browser show
+uv run oone-browser pause --reason "user_login"
+uv run oone-browser await-resume
+# 用户完成后执行：
+uv run oone-browser resume
+
+# 7. 零 LLM 消耗通用页面变化监听（支持输出 NDJSON 或触发外部命令）
+uv run oone-browser watch --modes nav,title,dom_digest --debounce 1.5 --min-interval 5
+
+# 8. 优雅关闭托管实例与守护（外部接管实例默认仅断开，不关用户浏览器）
+uv run oone-browser stop
+uv run oone-browser daemon stop
+```
+
+## 常用启动模式
+
+- `oone-browser start`：自动模式（复用当前 profile → 探测 `9222` 等常见调试口 → 自动拉起独立托管窗口）。
+- `oone-browser start --attach` / `--port 9222`：显式接管已有调试端口。
+- `oone-browser start --managed`：强制拉起独立的常规窗口托管实例（不探测外部端口）。
+
+> 提示：若希望复用日常 Chrome 浏览器，可在 Chrome 内打开 `chrome://inspect/#remote-debugging` 开启本机调试，或使用带 `--remote-debugging-port=9222` 的独立用户目录快捷方式启动。
+
+## 配套 Skill 挂载（`skills/oone-browser/`）
+
+配套通用 Skill 存放在本项目 `skills/oone-browser/` 目录内，可在项目根目录直接通过符号链接/目录 Junction 挂载到你的 Coding Agent（无需复制副本）：
+
+**Windows (PowerShell)**：
+
+```powershell
+$src = (Resolve-Path ".\skills\oone-browser").Path
+$roots = @(
+  "$env:USERPROFILE\.agents\skills",
+  "$env:USERPROFILE\.claude\skills"
+)
+foreach ($root in $roots) {
+  if (Test-Path -LiteralPath $root) {
+    $link = Join-Path $root "oone-browser"
+    if (-not (Test-Path -LiteralPath $link)) {
+      New-Item -ItemType Junction -Path $link -Target $src | Out-Null
+    }
+  }
+}
+```
+
+**macOS / Linux (Bash / Zsh)**：
+
+```bash
+SRC="$(pwd)/skills/oone-browser"
+for root in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+  if [ -d "$root" ] && [ ! -e "$root/oone-browser" ]; then
+    ln -s "$SRC" "$root/oone-browser"
+  fi
+done
+```
+
+## 运行离线单元测试
+
+```bash
+uv run pytest -q -s
+```
+
+全部测试均基于本地内存模拟 CDP 通道、`FakeClock` 与临时目录运行，不访问外网、不启动真实浏览器、不写入系统真实用户数据目录。
+
+## 演进路线图与团队协作
+
+详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+
+## 版权与许可
+
+Copyright (c) 2026 MCxxxDT & OONE Contributors. All Rights Reserved.
+
+本项目为**非开源私有项目**，仅限作者本人及受邀协作成员个人非商业自用与内部研发协作，**严禁未经书面许可的商业使用、公开再分发或转售**。完整条款见 [LICENSE](LICENSE)。

@@ -1,0 +1,1144 @@
+"""Unified BrowserService facade shared by CLI and MCP entry points."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Collection, Sequence
+import inspect
+import random
+import time
+from typing import Any, Literal
+
+import httpx
+
+from .actions import ActionExecutor
+from .batch import execute_batch_on_session, parse_batch_steps
+from .core.clock import Clock, DEFAULT_CLOCK
+from .core.redaction import redact_mapping, redact_text
+from .core.transport import CdpWebSocket
+from .core.window_host import ChromeWindowHost
+from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .hooks import (
+    ActionEvent,
+    CompositeEventObserver,
+    ControlGate,
+    EventObserver,
+    StateStoreControlGate,
+    TelemetrySink,
+    emit_telemetry,
+    enforce_control_gate,
+    resolve_telemetry_sink,
+)
+from .models import (
+    BatchStep,
+    CommandMeta,
+    CommandResponse,
+    ErrorPayload,
+    OwnershipMode,
+    PaceMode,
+    PauseBehavior,
+    WatchEvent,
+    WindowVisibilityState,
+)
+from .paths import BrowserPaths
+from .platform import ProfileProcessInfo
+from .screenshot import ImageFormat, capture_screenshot
+from .session_manager import DEFAULT_USER_PROBE_PORTS, SessionManager
+from .snapshot import capture_ax_snapshot
+from .state_store import CrossProcessFileLock, ProfileStateStore
+from .watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
+
+
+class BrowserService:
+    """Single source-of-truth service facade invoked identically by CLI and MCP."""
+
+    def __init__(
+        self,
+        *,
+        paths: BrowserPaths | None = None,
+        clock: Clock | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        rng: random.Random | None = None,
+        ws_factory: Callable[[str, float], Awaitable[CdpWebSocket]] | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        window_host_factory: Callable[..., ChromeWindowHost] | None = None,
+        listening_pids_fn: Callable[[int], set[int]] | None = None,
+        free_port_fn: Callable[[], int | None] | None = None,
+        profile_processes_fn: Callable[[Any], list[ProfileProcessInfo]] | None = None,
+        probe_ports: Sequence[int] = DEFAULT_USER_PROBE_PORTS,
+        observers: Sequence[EventObserver] = (),
+        control_gate: ControlGate | None = None,
+        telemetry_sink: TelemetrySink | None = None,
+        lock_timeout: float = 60.0,
+        quiet_tail_seconds: float = 2.0,
+    ) -> None:
+        self._paths = paths or BrowserPaths()
+        self._clock: Clock = clock or DEFAULT_CLOCK
+        self._sleep_fn = sleep_fn
+        self._rng = rng
+        self._observer = CompositeEventObserver(observers)
+        self._custom_control_gate = control_gate
+        self._telemetry_sink = resolve_telemetry_sink(telemetry_sink)
+        self._lock_timeout = float(lock_timeout)
+        self._quiet_tail_seconds = float(quiet_tail_seconds)
+        self._sessions = SessionManager(
+            self._paths,
+            clock=self._clock,
+            ws_factory=ws_factory,
+            http_client=http_client,
+            window_host_factory=window_host_factory,
+            listening_pids_fn=listening_pids_fn,
+            free_port_fn=free_port_fn,
+            profile_processes_fn=profile_processes_fn,
+            probe_ports=probe_ports,
+        )
+
+    @property
+    def paths(self) -> BrowserPaths:
+        return self._paths
+
+    def get_store(self, profile: str = "default") -> ProfileStateStore:
+        return self._sessions.make_store(profile)
+
+    def _control_gate_for(self, store: ProfileStateStore) -> ControlGate:
+        return self._custom_control_gate or StateStoreControlGate(store)
+
+    def _make_lock(self, profile: str) -> CrossProcessFileLock:
+        return CrossProcessFileLock(
+            self._paths.action_lock_path(profile),
+            timeout=self._lock_timeout,
+            clock=self._clock,
+        )
+
+    def _make_executor(self, store: ProfileStateStore) -> ActionExecutor:
+        return ActionExecutor(
+            clock=self._clock,
+            sleep_fn=self._sleep_fn,
+            rng=self._rng,
+            observer=self._observer,
+            control_gate=self._control_gate_for(store),
+            quiet_tail_seconds=self._quiet_tail_seconds,
+        )
+
+    async def _wait_until_resumed_unlocked(
+        self,
+        *,
+        profile: str,
+        cdp_http: str | None = None,
+        port: int | None = None,
+        timeout: float = 600.0,
+        poll_interval: float = 0.2,
+    ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
+        """Wait quietly (zero LLM tokens, outside action.lock) until user hands control back."""
+        store = self.get_store(profile)
+        gate = self._control_gate_for(store)
+        total_wait = max(0.2, float(timeout))
+        step = max(0.05, float(poll_interval))
+        deadline = float(self._clock.monotonic()) + total_wait
+        wall_elapsed = 0.0
+        waited = 0.0
+
+        while True:
+            try:
+                await enforce_control_gate(gate, profile=profile, command="await_resume")
+                break
+            except ControlBlockedError as exc:
+                if exc.code == ErrorCode.EXECUTION_ABORTED:
+                    raise
+                if float(self._clock.monotonic()) >= deadline or wall_elapsed >= total_wait:
+                    st_data, vis, own = await self._sessions.status(
+                        profile=profile, cdp_http=cdp_http, port=port
+                    )
+                    return (
+                        {
+                            "resumed": False,
+                            "still_paused": True,
+                            "waited_seconds": round(waited, 2),
+                            "control_reason": exc.message,
+                            "current_page": {
+                                "url": st_data.get("url", ""),
+                                "title": st_data.get("title", ""),
+                                "viewport": st_data.get("viewport"),
+                                "page_tab_count": st_data.get("page_tab_count", 0),
+                                "window_count": st_data.get("window_count", 0),
+                            },
+                        },
+                        vis,
+                        own,
+                    )
+                before_mono = float(self._clock.monotonic())
+                await self._sleep_fn(step)
+                after_mono = float(self._clock.monotonic())
+                dt = (after_mono - before_mono) if after_mono > before_mono else step
+                waited += dt
+                if after_mono <= before_mono:
+                    wall_elapsed += step
+
+        st_data, vis, own = await self._sessions.status(
+            profile=profile, cdp_http=cdp_http, port=port
+        )
+        return (
+            {
+                "resumed": True,
+                "still_paused": False,
+                "waited_seconds": round(waited, 2),
+                "current_page": {
+                    "target_id": st_data.get("target_id"),
+                    "url": st_data.get("url", ""),
+                    "title": st_data.get("title", ""),
+                    "viewport": st_data.get("viewport"),
+                    "page_tab_count": st_data.get("page_tab_count", 0),
+                    "window_count": st_data.get("window_count", 0),
+                },
+            },
+            vis,
+            own,
+        )
+
+    async def _run_command(
+        self,
+        *,
+        command: str,
+        profile: str,
+        use_lock: bool,
+        fn: Callable[[], Awaitable[tuple[dict[str, Any], WindowVisibilityState, OwnershipMode, float, dict[str, Any] | None]]],
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        started = time.monotonic()
+        visibility: WindowVisibilityState = "unknown"
+        ownership: OwnershipMode = "none"
+        resumed_from_pause = False
+        try:
+            self._paths.ensure_profile_dirs(profile)
+            try:
+                if use_lock:
+                    async with self._make_lock(profile).acquire():
+                        data, visibility, ownership, paced_wait, pacing_info = await fn()
+                else:
+                    data, visibility, ownership, paced_wait, pacing_info = await fn()
+            except ControlBlockedError as pause_exc:
+                if pause_exc.code != ErrorCode.EXECUTION_PAUSED or on_pause != "wait":
+                    raise
+                # Lock is already released! Wait quietly without ending the Agent conversation.
+                wait_data, visibility, ownership = await self._wait_until_resumed_unlocked(
+                    profile=profile,
+                    cdp_http=cdp_http,
+                    port=port,
+                    timeout=pause_wait_timeout,
+                )
+                resumed_from_pause = bool(wait_data.get("resumed"))
+                cur_page = wait_data.get("current_page") or {}
+                data = {
+                    "paused_and_resumed": resumed_from_pause,
+                    "still_paused": bool(wait_data.get("still_paused")),
+                    "action_skipped_for_recheck": True,
+                    "pause_reason": redact_text(pause_exc.message),
+                    "waited_seconds": wait_data.get("waited_seconds", 0.0),
+                    "page_tab_count": int(cur_page.get("page_tab_count") or 0),
+                    "window_count": int(cur_page.get("window_count") or 0),
+                    "current_page": cur_page,
+                }
+                if "completed_steps" in pause_exc.details:
+                    data["completed_steps"] = pause_exc.details["completed_steps"]
+                    data["total_steps"] = pause_exc.details.get("total_steps", 0)
+                    data["results"] = pause_exc.details.get("partial_results", [])
+                paced_wait = 0.0
+                pacing_info = None
+
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            state = self.get_store(profile).load_state()
+            consecutive = (
+                int(pacing_info["consecutive_actions"])
+                if pacing_info and "consecutive_actions" in pacing_info
+                else state.pacing.consecutive_actions
+            )
+            next_cd = (
+                float(pacing_info["next_recommended_cooldown_seconds"])
+                if pacing_info and "next_recommended_cooldown_seconds" in pacing_info
+                else state.pacing.next_recommended_cooldown_seconds
+            )
+            page_tab_count = int(data.get("page_tab_count") or 0) if isinstance(data, dict) else 0
+            window_count = int(data.get("window_count") or 0) if isinstance(data, dict) else 0
+            new_tabs_opened = (
+                [str(t) for t in data.get("new_tabs_opened") or ()]
+                if isinstance(data, dict)
+                else []
+            )
+            meta = CommandMeta(
+                visibility=visibility,
+                ownership=ownership,
+                paced_wait_seconds=round(float(paced_wait), 3),
+                consecutive_actions=consecutive,
+                next_recommended_cooldown_seconds=round(float(next_cd), 2),
+                elapsed_ms=elapsed_ms,
+                page_tab_count=page_tab_count,
+                window_count=window_count,
+                new_tabs_opened=new_tabs_opened,
+                resumed_from_pause=resumed_from_pause,
+            )
+            await emit_telemetry(
+                self._telemetry_sink,
+                event_name=f"command.{command}",
+                command=command,
+                visibility=visibility,
+                ownership=ownership,
+                ok=True,
+                elapsed_ms=elapsed_ms,
+            )
+            return CommandResponse(
+                ok=True,
+                command=command,
+                profile=profile,
+                data=data,
+                meta=meta,
+                error=None,
+            )
+        except OoneBrowserError as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            safe_details = redact_mapping(exc.details)
+            await emit_telemetry(
+                self._telemetry_sink,
+                event_name=f"command.{command}",
+                command=command,
+                visibility=visibility,
+                ownership=ownership,
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                error_code=exc.code.value,
+            )
+            return CommandResponse(
+                ok=False,
+                command=command,
+                profile=profile,
+                data=None,
+                meta=CommandMeta(
+                    visibility=visibility,
+                    ownership=ownership,
+                    elapsed_ms=elapsed_ms,
+                ),
+                error=ErrorPayload(
+                    code=exc.code.value,
+                    message=redact_text(exc.message),
+                    recoverable=exc.recoverable,
+                    details=safe_details if isinstance(safe_details, dict) else {},
+                ),
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            await emit_telemetry(
+                self._telemetry_sink,
+                event_name=f"command.{command}",
+                command=command,
+                visibility=visibility,
+                ownership=ownership,
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                error_code=ErrorCode.INTERNAL_ERROR.value,
+            )
+            return CommandResponse(
+                ok=False,
+                command=command,
+                profile=profile,
+                data=None,
+                meta=CommandMeta(
+                    visibility=visibility,
+                    ownership=ownership,
+                    elapsed_ms=elapsed_ms,
+                ),
+                error=ErrorPayload(
+                    code=ErrorCode.INTERNAL_ERROR.value,
+                    message=redact_text(f"{type(exc).__name__}: {exc}"),
+                    recoverable=False,
+                    details={},
+                ),
+            )
+
+    async def start(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        url: str | None = None,
+        attach_only: bool = False,
+        managed_only: bool = False,
+        browser_exe: str | None = None,
+        wait_timeout: float = 10.0,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.start(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                url=url,
+                attach_only=attach_only,
+                managed_only=managed_only,
+                browser_exe=browser_exe,
+                wait_timeout=wait_timeout,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+            )
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="session.started",
+                    profile=profile,
+                    command="start",
+                    visibility=vis,
+                    ownership=own,
+                    ok=True,
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="start", profile=profile, use_lock=True, fn=_op)
+
+    async def status(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.status(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="status", profile=profile, use_lock=False, fn=_op)
+
+    async def show(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.show(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="visibility.changed",
+                    profile=profile,
+                    command="show",
+                    visibility=vis,
+                    ownership=own,
+                    ok=bool(data.get("shown")),
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="show", profile=profile, use_lock=True, fn=_op)
+
+    async def stop(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        force: bool = False,
+        include_external: bool = False,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.stop(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                force=force,
+                include_external=include_external,
+            )
+            await self._observer.emit(
+                ActionEvent(
+                    event_type="session.stopped",
+                    profile=profile,
+                    command="stop",
+                    visibility=vis,
+                    ownership=own,
+                    ok=True,
+                )
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="stop", profile=profile, use_lock=True, fn=_op)
+
+    async def tabs(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.list_tabs(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="tabs", profile=profile, use_lock=False, fn=_op)
+
+    async def select_tab(
+        self,
+        target_id: str,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.select_tab(
+                target_id,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="tab", profile=profile, use_lock=True, fn=_op)
+
+    async def navigate(
+        self,
+        url: str,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+        wait_seconds: float = 0.0,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="navigate")
+            data, vis, own = await self._sessions.navigate(
+                url,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+                wait_seconds=wait_seconds,
+                quiet_tail_seconds=self._quiet_tail_seconds,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="navigate",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def snapshot(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        interactive_only: bool = True,
+        include_offscreen: bool = False,
+        max_elements: int = 120,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="snapshot")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+                payload = await capture_ax_snapshot(
+                    session,
+                    interactive_only=interactive_only,
+                    include_offscreen=include_offscreen,
+                    max_elements=max_elements,
+                    page_tab_count=page_count,
+                    clock=self._clock,
+                )
+                store.save_snapshot(payload)
+                data = payload.model_dump()
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                return data, vis, own, 0.0, None
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="snapshot",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def screenshot(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        clip: str | dict[str, Any] | None = None,
+        full_page: bool = False,
+        image_format: ImageFormat = "png",
+        quality: int | None = None,
+        scale: float = 1.0,
+        out_path: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="screenshot")
+            _store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+                data = await capture_screenshot(
+                    session,
+                    self._paths.screenshots_dir(profile),
+                    clip=clip,
+                    full_page=full_page,
+                    image_format=image_format,
+                    quality=quality,
+                    scale=scale,
+                    out_path=out_path,
+                    clock=self._clock,
+                )
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                return data, vis, own, 0.0, None
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="screenshot",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def click(
+        self,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        button: Literal["left", "right", "middle"] = "left",
+        click_count: int = 1,
+        jitter: bool = True,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            if ref is not None and (x is not None or y is not None):
+                raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
+            if ref is None and (x is None or y is None):
+                raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="click")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                executor = self._make_executor(store)
+                data, paced_wait, pacing_info = await executor.click(
+                    session,
+                    store,
+                    profile=profile,
+                    x=x,
+                    y=y,
+                    ref=ref,
+                    width=width,
+                    height=height,
+                    button=button,
+                    click_count=click_count,
+                    jitter=jitter,
+                    pace=pace,
+                    fast=fast,
+                    visibility=vis,
+                    ownership=own,
+                )
+                data["window_count"] = await host.async_count_visible_windows(session=session)
+                return data, vis, own, paced_wait, pacing_info
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="click",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def type_text(
+        self,
+        *,
+        text: str,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        clear_first: bool = False,
+        newline_mode: Literal["shift-enter", "enter"] = "shift-enter",
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="type")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                executor = self._make_executor(store)
+                data, paced_wait, pacing_info = await executor.type_text(
+                    session,
+                    store,
+                    profile=profile,
+                    text=text,
+                    x=x,
+                    y=y,
+                    ref=ref,
+                    width=width,
+                    height=height,
+                    clear_first=clear_first,
+                    newline_mode=newline_mode,
+                    pace=pace,
+                    fast=fast,
+                    visibility=vis,
+                    ownership=own,
+                )
+                data["window_count"] = await host.async_count_visible_windows(session=session)
+                return data, vis, own, paced_wait, pacing_info
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="type",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def press_key(
+        self,
+        *,
+        key: str,
+        modifiers: str | list[str] | None = None,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="key")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                executor = self._make_executor(store)
+                data, paced_wait, pacing_info = await executor.press_key(
+                    session,
+                    store,
+                    profile=profile,
+                    key=key,
+                    modifiers=modifiers,
+                    pace=pace,
+                    fast=fast,
+                    visibility=vis,
+                    ownership=own,
+                )
+                data["window_count"] = await host.async_count_visible_windows(session=session)
+                return data, vis, own, paced_wait, pacing_info
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="key",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def scroll(
+        self,
+        *,
+        delta_y: float,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        steps: int | None = None,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        async def _op():
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="scroll")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                executor = self._make_executor(store)
+                data, paced_wait, pacing_info = await executor.scroll(
+                    session,
+                    store,
+                    profile=profile,
+                    delta_y=delta_y,
+                    x=x,
+                    y=y,
+                    ref=ref,
+                    width=width,
+                    height=height,
+                    steps=steps,
+                    pace=pace,
+                    fast=fast,
+                    visibility=vis,
+                    ownership=own,
+                )
+                page_count, win_count = await self._sessions.collect_runtime_counts(session, host)
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                return data, vis, own, paced_wait, pacing_info
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="scroll",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def batch(
+        self,
+        steps: str | Sequence[dict[str, Any] | BatchStep],
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        stop_on_error: bool = True,
+        fast: bool | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        """Execute multiple validated steps over one CDP session and one profile lock."""
+        async def _op():
+            parsed = parse_batch_steps(steps)
+            pre_store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(pre_store), profile=profile, command="batch")
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                executor = self._make_executor(store)
+                data, paced_wait, pacing_info = await execute_batch_on_session(
+                    session,
+                    store,
+                    host,
+                    executor,
+                    self._paths.screenshots_dir(profile),
+                    parsed,
+                    profile=profile,
+                    fast=fast,
+                    visibility=vis,
+                    ownership=own,
+                    stop_on_error=stop_on_error,
+                    clock=self._clock,
+                )
+                return data, vis, own, paced_wait, pacing_info
+            finally:
+                await session.close()
+
+        return await self._run_command(
+            command="batch",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def pause(
+        self,
+        *,
+        profile: str = "default",
+        reason: str = "user_takeover",
+    ) -> CommandResponse:
+        """Mark profile control gate as paused (user manual intervention)."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("paused", reason=reason)
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="pause", profile=profile, use_lock=False, fn=_op)
+
+    async def resume(
+        self,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Hand control back to Agent by restoring control gate to running."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("running", reason="")
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="resume", profile=profile, use_lock=False, fn=_op)
+
+    async def abort(
+        self,
+        *,
+        profile: str = "default",
+        reason: str = "user_aborted",
+    ) -> CommandResponse:
+        """Immediately abort active/waiting Agent operations on this profile."""
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            dec = store.set_control_status("aborted", reason=reason)
+            return (
+                {"control_status": dec.status, "reason": dec.reason},
+                "unknown",
+                state.ownership,
+                0.0,
+                None,
+            )
+
+        return await self._run_command(command="abort", profile=profile, use_lock=False, fn=_op)
+
+    async def await_resume(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        timeout: float = 600.0,
+    ) -> CommandResponse:
+        """Wait quietly without consuming LLM tokens until user clicks resume or aborts."""
+        async def _op():
+            data, vis, own = await self._wait_until_resumed_unlocked(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                timeout=timeout,
+            )
+            cur_page = data.get("current_page") or {}
+            data["page_tab_count"] = int(cur_page.get("page_tab_count") or 0)
+            data["window_count"] = int(cur_page.get("window_count") or 0)
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="await_resume", profile=profile, use_lock=False, fn=_op)
+
+    async def wait(
+        self,
+        *,
+        seconds: float | None = None,
+        reading_chars: int | None = None,
+        cooldown: bool = False,
+        dry_run: bool = False,
+        fast: bool | None = None,
+        profile: str = "default",
+    ) -> CommandResponse:
+        async def _op():
+            store = self.get_store(profile)
+            state = store.load_state()
+            executor = self._make_executor(store)
+            data = await executor.wait(
+                store,
+                profile=profile,
+                seconds=seconds,
+                reading_chars=reading_chars,
+                cooldown=cooldown,
+                dry_run=dry_run,
+                fast=fast,
+            )
+            return data, "unknown", state.ownership, float(data.get("slept_seconds") or 0.0), None
+
+        return await self._run_command(command="wait", profile=profile, use_lock=False, fn=_op)
+
+    async def watch(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        modes: str | Collection[str] = ("nav", "title", "dom_digest"),
+        url_contains: str = "",
+        min_bytes: int = 64,
+        debounce_seconds: float = 1.5,
+        min_interval_seconds: float = 5.0,
+        poll_interval_seconds: float = 2.0,
+        quiet_tail_seconds: float | None = None,
+        suppress_during_callback: bool = True,
+        exec_cmd: str | None = None,
+        exec_json: str | None = None,
+        callback_timeout: float = 120.0,
+        once: bool = False,
+        max_events: int | None = None,
+        on_event: Callable[[WatchEvent], Awaitable[Any] | Any] | None = None,
+    ) -> CommandResponse:
+        """Run generic zero-LLM change watcher without holding action.lock."""
+        async def _op():
+            parsed_modes = parse_watch_modes(modes)
+            argv = parse_exec_argv(exec_cmd=exec_cmd, exec_json=exec_json)
+            effective_max = 1 if once else max_events
+            store, _state, host, session, own = await self._sessions.open_attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            callback_results: list[dict[str, Any]] = []
+
+            async def _handle_event(ev: WatchEvent) -> None:
+                if argv is not None:
+                    cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
+                    callback_results.append({"event_id": ev.event_id, **cb_res})
+                if on_event is not None:
+                    res = on_event(ev)
+                    if inspect.isawaitable(res):
+                        await res
+
+            watcher = PageChangeWatcher(
+                session,
+                store,
+                profile=profile,
+                cdp_port=host.cdp_port,
+                modes=parsed_modes,
+                url_contains=url_contains,
+                min_bytes=min_bytes,
+                debounce_seconds=debounce_seconds,
+                min_interval_seconds=min_interval_seconds,
+                poll_interval_seconds=poll_interval_seconds,
+                quiet_tail_seconds=(
+                    self._quiet_tail_seconds if quiet_tail_seconds is None else float(quiet_tail_seconds)
+                ),
+                suppress_during_callback=suppress_during_callback,
+                on_event=_handle_event,
+                observer=self._observer,
+                control_gate=self._control_gate_for(store),
+                clock=self._clock,
+                sleep_fn=self._sleep_fn,
+            )
+            try:
+                vis = await host.async_get_window_visibility_state(session=session)
+                emitted = await watcher.run(max_events=effective_max)
+                return (
+                    {
+                        "modes": list(parsed_modes),
+                        "events_emitted": emitted,
+                        "callbacks": callback_results,
+                    },
+                    vis,
+                    own,
+                    0.0,
+                    None,
+                )
+            finally:
+                await session.close()
+
+        return await self._run_command(command="watch", profile=profile, use_lock=False, fn=_op)

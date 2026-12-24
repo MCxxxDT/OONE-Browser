@@ -1,0 +1,373 @@
+"""Reserved MCP Server thin bridge delegating 100% of operations to BrowserService."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from .errors import ErrorCode, OoneBrowserError
+from .models import PaceMode, PauseBehavior
+from .screenshot import ImageFormat
+from .service import BrowserService
+
+MCP_TOOL_CATALOG: tuple[dict[str, str], ...] = (
+    {"name": "browser_start", "description": "Attach to an existing CDP debug port or launch a managed browser."},
+    {"name": "browser_status", "description": "Pure read-only browser connectivity, visibility, page info, tab/window counts, and pacing."},
+    {"name": "browser_show", "description": "Bring browser window to foreground for explicit manual user handoff."},
+    {"name": "browser_stop", "description": "Close managed browser or detach cleanly from external browser."},
+    {"name": "browser_tabs", "description": "List open browser page targets (sanitized URLs and titles)."},
+    {"name": "browser_select_tab", "description": "Switch active bound target tab without stealing focus."},
+    {"name": "browser_navigate", "description": "Navigate bound tab (guarded against non-click URL new tabs)."},
+    {"name": "browser_snapshot", "description": "Capture compact zero-Runtime.enable AX tree snapshot with @eN refs & CSS bounds."},
+    {"name": "browser_screenshot", "description": "Capture viewport, clipped region, or full-page screenshot."},
+    {"name": "browser_click", "description": "Execute a human-paced coordinate or @eN ref click."},
+    {"name": "browser_type", "description": "Execute human-paced mixed ASCII/CJK text input (optional @eN focus)."},
+    {"name": "browser_key", "description": "Press a native keyboard key or modifier shortcut."},
+    {"name": "browser_scroll", "description": "Execute human-paced sinusoidal wheel scroll (optional @eN container)."},
+    {"name": "browser_batch", "description": "Execute multiple validated steps over one CDP session with pause-wait support."},
+    {"name": "browser_wait", "description": "Apply natural reading delay or pacing cooldown."},
+    {"name": "browser_pause", "description": "Pause Agent control gate for manual user takeover."},
+    {"name": "browser_resume", "description": "Hand control back to Agent and wake waiting commands."},
+    {"name": "browser_abort", "description": "Abort Agent execution on this profile."},
+    {"name": "browser_await_resume", "description": "Wait quietly (zero LLM tokens) until user resumes or aborts."},
+)
+
+
+def get_tool_definitions() -> list[dict[str, str]]:
+    """Return static MCP tool metadata for introspection and offline verification."""
+    return [dict(item) for item in MCP_TOOL_CATALOG]
+
+
+def create_mcp_server(service: BrowserService | None = None) -> Any:
+    """Create a FastMCP server exposing BrowserService methods (requires optional `[mcp]` extra)."""
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ImportError as exc:
+        raise OoneBrowserError(
+            ErrorCode.MCP_DEPENDENCY_MISSING,
+            "Optional MCP dependency is not installed. Run `uv sync --extra mcp` to enable `oone-browser mcp`.",
+            recoverable=False,
+        ) from exc
+
+    svc = service or BrowserService()
+    mcp = FastMCP("oone-browser")
+
+    @mcp.tool(name="browser_start")
+    async def browser_start(
+        profile: str = "default",
+        url: str | None = None,
+        port: int | None = None,
+        attach_only: bool = False,
+        managed_only: bool = False,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+    ) -> dict[str, Any]:
+        """Attach to an existing CDP debug port or launch a managed browser."""
+        return (
+            await svc.start(
+                profile=profile,
+                port=port,
+                url=url,
+                attach_only=attach_only,
+                managed_only=managed_only,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_status")
+    async def browser_status(profile: str = "default", port: int | None = None) -> dict[str, Any]:
+        """Inspect browser connectivity, visibility, page info, and pacing."""
+        return (await svc.status(profile=profile, port=port)).model_dump()
+
+    @mcp.tool(name="browser_show")
+    async def browser_show(profile: str = "default", port: int | None = None) -> dict[str, Any]:
+        """Bring browser window to foreground for explicit manual user handoff."""
+        return (await svc.show(profile=profile, port=port)).model_dump()
+
+    @mcp.tool(name="browser_stop")
+    async def browser_stop(
+        profile: str = "default",
+        port: int | None = None,
+        force: bool = False,
+        include_external: bool = False,
+    ) -> dict[str, Any]:
+        """Close managed browser or detach cleanly from external browser."""
+        return (
+            await svc.stop(
+                profile=profile,
+                port=port,
+                force=force,
+                include_external=include_external,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_tabs")
+    async def browser_tabs(profile: str = "default", port: int | None = None) -> dict[str, Any]:
+        """List open browser page targets (sanitized URLs and titles)."""
+        return (await svc.tabs(profile=profile, port=port)).model_dump()
+
+    @mcp.tool(name="browser_select_tab")
+    async def browser_select_tab(
+        target_id: str,
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Switch active bound target tab without stealing focus."""
+        return (await svc.select_tab(target_id, profile=profile, port=port)).model_dump()
+
+    @mcp.tool(name="browser_navigate")
+    async def browser_navigate(
+        url: str,
+        profile: str = "default",
+        port: int | None = None,
+        new_tab: bool = False,
+        allow_url_new_tab: bool = False,
+        wait_seconds: float = 0.0,
+        on_pause: PauseBehavior = "wait",
+    ) -> dict[str, Any]:
+        """Navigate bound tab (guarded against non-click URL new tabs)."""
+        return (
+            await svc.navigate(
+                url,
+                profile=profile,
+                port=port,
+                new_tab=new_tab,
+                allow_url_new_tab=allow_url_new_tab,
+                wait_seconds=wait_seconds,
+                on_pause=on_pause,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_snapshot")
+    async def browser_snapshot(
+        profile: str = "default",
+        port: int | None = None,
+        interactive_only: bool = True,
+        include_offscreen: bool = False,
+        max_elements: int = 120,
+        on_pause: PauseBehavior = "wait",
+    ) -> dict[str, Any]:
+        """Capture compact zero-Runtime.enable AX tree snapshot with @eN refs & CSS bounds."""
+        return (
+            await svc.snapshot(
+                profile=profile,
+                port=port,
+                interactive_only=interactive_only,
+                include_offscreen=include_offscreen,
+                max_elements=max_elements,
+                on_pause=on_pause,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_screenshot")
+    async def browser_screenshot(
+        profile: str = "default",
+        port: int | None = None,
+        clip: str | None = None,
+        full_page: bool = False,
+        image_format: ImageFormat = "png",
+        quality: int | None = None,
+        scale: float = 1.0,
+        on_pause: PauseBehavior = "wait",
+    ) -> dict[str, Any]:
+        """Capture viewport, clipped region, or full-page screenshot."""
+        return (
+            await svc.screenshot(
+                profile=profile,
+                port=port,
+                clip=clip,
+                full_page=full_page,
+                image_format=image_format,
+                quality=quality,
+                scale=scale,
+                on_pause=on_pause,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_click")
+    async def browser_click(
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        button: Literal["left", "right", "middle"] = "left",
+        click_count: int = 1,
+        jitter: bool = True,
+        pace: PaceMode = "auto",
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute a human-paced coordinate or @eN ref click."""
+        return (
+            await svc.click(
+                x=x,
+                y=y,
+                ref=ref,
+                width=width,
+                height=height,
+                button=button,
+                click_count=click_count,
+                jitter=jitter,
+                pace=pace,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_type")
+    async def browser_type(
+        text: str,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        clear_first: bool = False,
+        newline_mode: Literal["shift-enter", "enter"] = "shift-enter",
+        pace: PaceMode = "auto",
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute human-paced mixed ASCII/CJK text input (optional @eN focus)."""
+        return (
+            await svc.type_text(
+                text=text,
+                x=x,
+                y=y,
+                ref=ref,
+                width=width,
+                height=height,
+                clear_first=clear_first,
+                newline_mode=newline_mode,
+                pace=pace,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_key")
+    async def browser_key(
+        key: str,
+        modifiers: str | None = None,
+        pace: PaceMode = "auto",
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Press a native keyboard key or modifier shortcut."""
+        return (
+            await svc.press_key(
+                key=key,
+                modifiers=modifiers,
+                pace=pace,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_scroll")
+    async def browser_scroll(
+        delta_y: float,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        steps: int | None = None,
+        pace: PaceMode = "auto",
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute human-paced sinusoidal wheel scroll (optional @eN container)."""
+        return (
+            await svc.scroll(
+                delta_y=delta_y,
+                x=x,
+                y=y,
+                ref=ref,
+                width=width,
+                height=height,
+                steps=steps,
+                pace=pace,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_batch")
+    async def browser_batch(
+        steps: list[dict[str, Any]],
+        stop_on_error: bool = True,
+        on_pause: PauseBehavior = "wait",
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute multiple validated steps over one CDP session with pause-wait support."""
+        return (
+            await svc.batch(
+                steps,
+                stop_on_error=stop_on_error,
+                on_pause=on_pause,
+                profile=profile,
+                port=port,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_wait")
+    async def browser_wait(
+        seconds: float | None = None,
+        reading_chars: int | None = None,
+        cooldown: bool = False,
+        dry_run: bool = False,
+        profile: str = "default",
+    ) -> dict[str, Any]:
+        """Apply natural reading delay or pacing cooldown."""
+        return (
+            await svc.wait(
+                seconds=seconds,
+                reading_chars=reading_chars,
+                cooldown=cooldown,
+                dry_run=dry_run,
+                profile=profile,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_pause")
+    async def browser_pause(profile: str = "default", reason: str = "user_takeover") -> dict[str, Any]:
+        """Pause Agent control gate for manual user takeover."""
+        return (await svc.pause(profile=profile, reason=reason)).model_dump()
+
+    @mcp.tool(name="browser_resume")
+    async def browser_resume(profile: str = "default") -> dict[str, Any]:
+        """Hand control back to Agent and wake waiting commands."""
+        return (await svc.resume(profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_abort")
+    async def browser_abort(profile: str = "default", reason: str = "user_aborted") -> dict[str, Any]:
+        """Abort Agent execution on this profile."""
+        return (await svc.abort(profile=profile, reason=reason)).model_dump()
+
+    @mcp.tool(name="browser_await_resume")
+    async def browser_await_resume(
+        profile: str = "default",
+        port: int | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """Wait quietly (zero LLM tokens) until user resumes or aborts."""
+        return (await svc.await_resume(profile=profile, port=port, timeout=timeout)).model_dump()
+
+    return mcp
+
+
+def run_mcp_stdio(service: BrowserService | None = None) -> None:
+    """Start the MCP server over stdio."""
+    server = create_mcp_server(service)
+    server.run(transport="stdio")

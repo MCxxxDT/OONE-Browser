@@ -1,0 +1,265 @@
+"""Native CDP screenshot capture with region clipping, full-page bounds, and retention cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import suppress
+from pathlib import Path
+import struct
+from typing import Any, Literal
+from uuid import uuid4
+
+from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
+from .core.transport import RawCdpSession
+from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .session_manager import read_viewport_metrics
+
+ImageFormat = Literal["png", "jpeg"]
+
+
+def parse_clip_spec(raw: str | dict[str, Any] | None) -> dict[str, float] | None:
+    """Parse `x,y,width,height` string or dict into validated CDP clip parameters."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if len(parts) != 4:
+            raise InvalidArgsError(
+                f"Invalid --clip format {raw!r}; expected 'x,y,width,height'."
+            )
+        try:
+            x, y, width, height = (float(p) for p in parts)
+        except ValueError as exc:
+            raise InvalidArgsError(f"Non-numeric --clip value: {raw!r}") from exc
+    elif isinstance(raw, dict):
+        try:
+            x = float(raw["x"])
+            y = float(raw["y"])
+            width = float(raw["width"])
+            height = float(raw["height"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidArgsError("Clip dict requires numeric x, y, width, height.") from exc
+    else:
+        raise InvalidArgsError(f"Unsupported clip value: {type(raw).__name__}")
+
+    if x < 0 or y < 0 or width <= 0 or height <= 0:
+        raise InvalidArgsError(
+            "Clip requires x >= 0, y >= 0, width > 0, and height > 0.",
+            details={"x": x, "y": y, "width": width, "height": height},
+        )
+    return {"x": x, "y": y, "width": width, "height": height}
+
+
+def inspect_image_dimensions(data: bytes, image_format: ImageFormat) -> tuple[int, int]:
+    """Read `(width, height)` directly from PNG/JPEG headers with zero third-party image deps."""
+    if image_format == "png" and len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    if image_format == "jpeg" and len(data) >= 4 and data[:2] == b"\xff\xd8":
+        idx = 2
+        n = len(data)
+        while idx + 4 <= n:
+            if data[idx] != 0xFF:
+                idx += 1
+                continue
+            while idx < n and data[idx] == 0xFF:
+                idx += 1
+            if idx >= n:
+                break
+            marker = data[idx]
+            idx += 1
+            if marker in {0xD8, 0xD9, 0x01} or (0xD0 <= marker <= 0xD7):
+                continue
+            if idx + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[idx : idx + 2])[0]
+            if seg_len < 2 or idx + seg_len > n:
+                break
+            if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+                if seg_len >= 7:
+                    h, w = struct.unpack(">HH", data[idx + 3 : idx + 7])
+                    return int(w), int(h)
+                break
+            idx += seg_len
+    return 0, 0
+
+
+def _prune_screenshots_sync(
+    screenshots_dir: Path,
+    *,
+    max_files: int = 50,
+    max_total_bytes: int = 100 * 1024 * 1024,
+) -> int:
+    if not screenshots_dir.is_dir():
+        return 0
+    files: list[tuple[float, int, Path]] = []
+    for entry in screenshots_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if not (entry.name.startswith("shot_") and entry.suffix.lower() in {".png", ".jpg", ".jpeg"}):
+            continue
+        with suppress(OSError):
+            st = entry.stat()
+            files.append((st.st_mtime, st.st_size, entry))
+    files.sort(key=lambda item: (item[0], item[2].name))
+
+    removed = 0
+    while len(files) > max(1, int(max_files)):
+        _mt, _sz, path = files.pop(0)
+        with suppress(OSError):
+            path.unlink()
+            removed += 1
+
+    total_bytes = sum(item[1] for item in files)
+    while files and total_bytes > max(1024, int(max_total_bytes)):
+        _mt, sz, path = files.pop(0)
+        total_bytes -= sz
+        with suppress(OSError):
+            path.unlink()
+            removed += 1
+    return removed
+
+
+def _write_bytes_sync(
+    target_path: Path,
+    raw_bytes: bytes,
+    *,
+    prune_dir: Path | None,
+    max_files: int,
+    max_total_bytes: int,
+) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+    tmp_path.write_bytes(raw_bytes)
+    tmp_path.replace(target_path)
+    if prune_dir is not None:
+        _prune_screenshots_sync(
+            prune_dir,
+            max_files=max_files,
+            max_total_bytes=max_total_bytes,
+        )
+
+
+async def capture_screenshot(
+    session: RawCdpSession,
+    screenshots_dir: Path,
+    *,
+    clip: str | dict[str, Any] | None = None,
+    full_page: bool = False,
+    image_format: ImageFormat = "png",
+    quality: int | None = None,
+    scale: float = 1.0,
+    out_path: Path | str | None = None,
+    timeout: float = 12.0,
+    max_full_page_height: float = 16384.0,
+    retention_max_files: int = 50,
+    retention_max_bytes: int = 100 * 1024 * 1024,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Capture a viewport, clipped, or full-page screenshot via native CDP fromSurface rendering."""
+    if image_format not in {"png", "jpeg"}:
+        raise InvalidArgsError(f"Unsupported screenshot format: {image_format!r}")
+    if scale <= 0 or scale > 4.0:
+        raise InvalidArgsError(f"Screenshot scale must be in (0, 4.0], got {scale}")
+    if quality is not None and not (1 <= int(quality) <= 100):
+        raise InvalidArgsError(f"JPEG quality must be between 1 and 100, got {quality}")
+
+    parsed_clip = parse_clip_spec(clip)
+    if parsed_clip is not None and full_page:
+        raise InvalidArgsError("Cannot combine --clip and --full-page in the same screenshot.")
+
+    clk = clock or DEFAULT_CLOCK
+    viewport = await read_viewport_metrics(session)
+
+    params: dict[str, Any] = {
+        "format": image_format,
+        "fromSurface": True,
+    }
+    if image_format == "jpeg":
+        params["quality"] = int(quality if quality is not None else 85)
+
+    effective_clip: dict[str, float] | None = None
+    if parsed_clip is not None:
+        effective_clip = {**parsed_clip, "scale": float(scale)}
+        params["clip"] = effective_clip
+    elif full_page:
+        content_w = max(1.0, viewport.content_width or viewport.width or 1280.0)
+        content_h = min(
+            float(max_full_page_height),
+            max(1.0, viewport.content_height or viewport.height or 860.0),
+        )
+        effective_clip = {
+            "x": 0.0,
+            "y": 0.0,
+            "width": content_w,
+            "height": content_h,
+            "scale": float(scale),
+        }
+        params["clip"] = effective_clip
+        params["captureBeyondViewport"] = True
+
+    try:
+        reply = await session.send(
+            "Page.captureScreenshot",
+            params,
+            session_id=session.sid,
+            timeout=timeout,
+        )
+    except ActionTimeoutError:
+        raise
+    except OoneBrowserError as exc:
+        raise OoneBrowserError(
+            ErrorCode.SCREENSHOT_FAILED,
+            f"Page.captureScreenshot failed: {exc.message}",
+            details=exc.details,
+            recoverable=True,
+        ) from exc
+
+    b64_data = reply.get("data")
+    if not isinstance(b64_data, str) or not b64_data:
+        raise OoneBrowserError(
+            ErrorCode.SCREENSHOT_FAILED,
+            "Page.captureScreenshot returned empty image data.",
+            recoverable=True,
+        )
+    try:
+        raw_bytes = base64.b64decode(b64_data)
+    except Exception as exc:
+        raise OoneBrowserError(
+            ErrorCode.SCREENSHOT_FAILED,
+            f"Failed to decode screenshot base64 payload: {exc}",
+            recoverable=True,
+        ) from exc
+
+    now_utc = ensure_utc(clk.now())
+    ext = "jpg" if image_format == "jpeg" else "png"
+    if out_path is not None:
+        dest = Path(out_path).expanduser().resolve()
+        prune_dir = None
+    else:
+        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+        dest = (Path(screenshots_dir).resolve() / f"shot_{stamp}_{uuid4().hex[:8]}.{ext}")
+        prune_dir = Path(screenshots_dir).resolve()
+
+    await asyncio.to_thread(
+        _write_bytes_sync,
+        dest,
+        raw_bytes,
+        prune_dir=prune_dir,
+        max_files=retention_max_files,
+        max_total_bytes=retention_max_bytes,
+    )
+
+    img_w, img_h = inspect_image_dimensions(raw_bytes, image_format)
+    return {
+        "path": str(dest),
+        "format": image_format,
+        "bytes": len(raw_bytes),
+        "image_width": img_w,
+        "image_height": img_h,
+        "viewport": viewport.model_dump(),
+        "clip": effective_clip,
+        "full_page": bool(full_page),
+        "captured_at_utc": now_utc.isoformat(),
+    }

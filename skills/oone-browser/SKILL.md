@@ -1,0 +1,91 @@
+---
+name: oone-browser
+description: >-
+  面向多模态 Coding Agent 的跨平台（Windows / macOS / Linux）原生 CDP 浏览器交互工具与操作纪律规范。
+  支持零 Runtime.enable 隔离世界防风控、紧凑 AX 语义快照与 @eN 拟人点击、单进程 batch 批执行、
+  跨平台常驻轻守护、零 Token 人工接管等待续跑，以及通用页面变化监听。
+metadata:
+  version: "0.2.0"
+  owner: OONE
+---
+
+# oone-browser
+
+面向多模态 Coding Agent 的通用跨平台原生 CDP 浏览器交互与安全护栏规范：坚持**原厂 Chrome/Edge/Brave/Arc**、**零 `Runtime.enable` 与隔离世界执行**、**高保真拟人键鼠与自然节拍**、**低 Token 语义快照 + 按需局部截屏**与**零 LLM 通用变化监听**。
+
+## 适用边界（与 `oone-humanize` 区分）
+
+- **选用 `oone-browser`**：需要端到端管理本机 Chrome/Edge/Brave/Arc 连接、通过 `snapshot` 省 Token 定位或 `screenshot` 视觉识图执行拟人操作、单进程 `batch` 批执行、显式置前移交与无缝等待恢复，或使用通用 `watch` 监听唤醒单轮 Agent。
+- **选用 `oone-humanize`**：已经在 `ego-browser`（TaskSpace）或自定义 Node.js CDP 脚本中运行，只需要引入纯 JS 拟人键鼠算法库时使用。
+
+## 核心操作纪律（必须遵守）
+
+1. **先复用、单实例、不乱开窗**：
+   - 优先调用纯只读 `oone-browser status` 确认连接与当前 `page_tab_count` / `window_count`；未连接时再调用 `oone-browser start`（工具会自动按配置目录查活防止重复拉起多窗口）。
+   - 多步连续任务推荐先启动本机轻量守护进程 `oone-browser daemon start`，大幅降低冷启延迟并减少 Windows 终端窗口闪现。
+   - 日常操作通过原生焦点模拟执行，**不要无故调用 `show` 抢占用户前台焦点**。
+2. **严禁站内“非点击式 URL 新开标签页”**：
+   - 进入目标网站后，**严禁使用 `navigate --new-tab` 或直接 URL 瞬移方式凭空新开第 2 个标签页**（无点击手势、无来源页 `Referer`，极易触发强风控异常检测；工具默认已硬拦截 `NEW_TAB_BLOCKED`）。
+   - 站内切换页面一律像真人一样点击页面里的导航、按钮或链接；每次交互后留意返回元数据中的 `page_tab_count` 与 `new_tabs_opened`。
+3. **优先 `snapshot` + `--ref @eN`（省 60%–80% Token、治密集控件点偏），视觉截屏按需局部裁剪**：
+   - 常规表单、日期选择器、下拉框与按钮定位，优先执行 `oone-browser snapshot` 获取超短 `@eN` 编号与精准包围盒，再用 `click --ref @eN` / `type --ref @eN` 执行**带安全框内抖动的拟人物理点击**（禁止对密集按钮滥用 `--no-jitter` 反复点同一像素）。
+   - 遇到 Canvas、验证码、图文排版确认或无语义控件时，再调用 `oone-browser screenshot`（二次核验优先用 `--clip x,y,width,height --format jpeg --quality 85`）。
+   - 连续填表等多步逻辑动作优先打包为一次 `oone-browser batch --stdin`，减少多轮对话上下文重复发送与进程冷启。
+4. **遵守自然人机节拍与结果复核**：
+   - 保持默认 `--pace auto`，尊重 `meta.next_recommended_cooldown_seconds` 建议（工具在连续 10 步未休息时亦会自动插入温和换气停顿）；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
+   - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
+5. **无缝人工接管与零 Token 等待（绝不轻易断对话）**：
+   - 遇到**登录、扫码、二次认证、人机校验、支付/资金确认或高风险提交**时，立即停手，调用 `oone-browser show` 置前、执行 `oone-browser pause --reason "manual_step"`，告知用户需完成的操作并执行 `oone-browser await-resume` 静默等待（零 Token 消耗、不断对话）。
+   - 默认 `--on-pause wait` 模式下，若用户在执行途中手动介入暂停，命令会释放锁并静默等待用户恢复；**一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**
+6. **单轮轻量退出（防长驻空转）**：
+   - 被 `watch` 唤醒的单轮任务完成后立即退出释放上下文；持续监听统一交给 `oone-browser watch`。
+
+## 常用命令速查
+
+```powershell
+# 0. 可选：启动本机轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环密钥，提速消闪现）
+oone-browser daemon start
+
+# 1. 启动或接管浏览器（默认单实例防多窗；屏蔽崩溃恢复气泡）
+oone-browser start --url "https://example.com"
+oone-browser start --managed
+
+# 2. 纯只读状态与标签页核查（含 page_tab_count / window_count）
+oone-browser status
+oone-browser tabs
+oone-browser tab <target_id>
+
+# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人交互（省 Token、精准命中）
+oone-browser snapshot
+oone-browser click --ref @e3
+"需要输入的文本" | oone-browser type --stdin --ref @e2 --clear
+oone-browser scroll --dy 500 --ref @e1
+
+# 4. 单进程多步批执行（一轮对话完成多步表单）
+'[{"op":"snapshot"},{"op":"click","ref":"@e1"},{"op":"wait","seconds":1.0}]' | oone-browser batch --stdin
+
+# 5. 按需截屏（优先局部裁剪 JPEG 省视觉 Token）
+oone-browser screenshot --clip 120,80,600,360 --format jpeg --quality 85
+
+# 6. 显式人工接管与零 Token 等待恢复（不断对话）
+oone-browser show
+oone-browser pause --reason "user_login"
+oone-browser await-resume
+# 用户完成后（或由覆盖层按钮触发）：
+oone-browser resume
+
+# 7. 零 LLM 消耗通用页面变化监听
+oone-browser watch --modes nav,title,dom_digest --debounce 1.5 --min-interval 5 --once
+
+# 8. 结束会话与关闭守护（外部浏览器绝不强杀）
+oone-browser stop
+oone-browser daemon stop
+```
+
+## 响应结构与错误处理
+
+- 每条命令均在 `stdout` 输出单一 UTF-8 JSON 对象：`{ok, command, profile, data, meta, error}`；`meta` 始终包含 `visibility`、`ownership`、`page_tab_count`、`window_count`、`new_tabs_opened`、`resumed_from_pause`。
+- 常见退出码：`0` 成功、`2` 参数错误、`10` 浏览器/守护未启动或端口冲突、`11` 标签页或快照 `@eN` 失效、`12` 动作或截图超时、`13` 人工暂停/中止或策略拦截（含 `NEW_TAB_BLOCKED`）、`14` 并发锁超时。
+- 完整参数与回调配方请按需查阅：
+  - `references/cli-reference.md`
+  - `references/watch-recipes.md`

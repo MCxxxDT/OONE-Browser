@@ -1,0 +1,32 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Runtime & secrets (never commit local browser profiles, cookies, or state)
+*.db
+*.db-wal
+*.db-shm
+*.lock.pid
+.env
+.env.*
+*.log
+screenshots/
+tmp/

@@ -1,0 +1,676 @@
+"""Thin JSON-first CLI wrapper over BrowserService."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+import sys
+from typing import Any
+
+from .daemon import (
+    daemon_rpc_call,
+    ensure_daemon_running,
+    ping_daemon,
+    read_daemon_info,
+    stop_daemon,
+)
+from .errors import BrowserConnectionError, EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
+from .mcp_server import run_mcp_stdio
+from .models import CommandMeta, CommandResponse, ErrorPayload, WatchEvent
+from .paths import BrowserPaths
+from .service import BrowserService
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            with suppress(Exception):
+                reconf(encoding="utf-8", errors="replace")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser raising InvalidArgsError instead of printing raw usage text to stderr."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise InvalidArgsError(message)
+
+
+def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d_none = argparse.SUPPRESS if suppress_defaults else None
+    d_prof = argparse.SUPPRESS if suppress_defaults else "default"
+    d_false = argparse.SUPPRESS if suppress_defaults else False
+    d_pause = argparse.SUPPRESS if suppress_defaults else "wait"
+    d_pwait = argparse.SUPPRESS if suppress_defaults else 600.0
+    parser.add_argument("--profile", default=d_prof, help="Logical profile name (default: default)")
+    parser.add_argument("--port", type=int, default=d_none, help="Explicit local CDP port (e.g. 9222)")
+    parser.add_argument("--cdp-http", default=d_none, help="Explicit local CDP HTTP endpoint")
+    parser.add_argument("--data-dir", default=d_none, help="Override runtime data root directory")
+    parser.add_argument("--fast", action="store_true", default=d_false, help="Skip natural physical delays")
+    parser.add_argument("--no-daemon", action="store_true", default=d_false, help="Bypass running profile daemon")
+    parser.add_argument(
+        "--on-pause",
+        choices=["wait", "fail"],
+        default=d_pause,
+        help="Wait quietly until user resumes (default: wait) or fail immediately with exit 13",
+    )
+    parser.add_argument(
+        "--pause-wait-timeout",
+        type=float,
+        default=d_pwait,
+        help="Max seconds to wait for user resume when --on-pause wait is active",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _JsonArgumentParser(
+        prog="oone-browser",
+        description="General-purpose human-paced raw CDP browser CLI for multimodal Coding Agents.",
+    )
+    _add_global_args(parser, suppress_defaults=False)
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    _add_global_args(sub_common, suppress_defaults=True)
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", parents=[sub_common], help="Attach existing debug port or launch a managed browser")
+    p_start.add_argument("--url", default=None, help="Optional URL to open")
+    p_start.add_argument("--attach", action="store_true", help="Only attach to an already-running CDP port")
+    p_start.add_argument("--managed", action="store_true", help="Always use an isolated managed browser")
+    p_start.add_argument("--browser-exe", default=None, help="Explicit path to Chromium/Chrome/Edge binary")
+    p_start.add_argument("--wait-timeout", type=float, default=10.0, help="Launch readiness timeout in seconds")
+    p_start.add_argument("--new-tab", action="store_true", help="Open a dedicated background tab (guarded)")
+    p_start.add_argument(
+        "--allow-url-new-tab",
+        action="store_true",
+        help="Explicitly allow programmatic URL new-tab creation when an active page already exists",
+    )
+
+    sub.add_parser("status", parents=[sub_common], help="Inspect browser connection, visibility, page info, and pacing")
+    sub.add_parser("show", parents=[sub_common], help="Bring browser window & bound tab to foreground for user handoff")
+
+    p_stop = sub.add_parser("stop", parents=[sub_common], help="Close managed browser or detach from external browser")
+    p_stop.add_argument("--force", action="store_true", help="Force terminate managed browser processes")
+    p_stop.add_argument(
+        "--include-external",
+        action="store_true",
+        help="Explicitly allow closing an externally launched browser",
+    )
+
+    sub.add_parser("tabs", parents=[sub_common], help="List open page targets")
+
+    p_tab = sub.add_parser("tab", parents=[sub_common], help="Bind to a specific page target ID")
+    p_tab.add_argument("target_id", help="Target ID from `tabs`")
+
+    p_nav = sub.add_parser("navigate", parents=[sub_common], help="Navigate bound tab or a guarded new tab to URL")
+    p_nav.add_argument("url", help="Destination URL")
+    p_nav.add_argument("--new-tab", action="store_true", help="Open URL in a new background tab (guarded)")
+    p_nav.add_argument(
+        "--allow-url-new-tab",
+        action="store_true",
+        help="Explicitly allow programmatic URL new-tab creation when an active page already exists",
+    )
+    p_nav.add_argument("--wait-seconds", type=float, default=0.0, help="Optional post-navigation wait")
+
+    p_snap = sub.add_parser(
+        "snapshot",
+        parents=[sub_common],
+        help="Capture compact zero-Runtime.enable AX tree snapshot with @eN refs & CSS bounds",
+    )
+    p_snap.add_argument("--all", dest="include_all", action="store_true", help="Include non-interactive structural nodes")
+    p_snap.add_argument("--include-offscreen", action="store_true", help="Include elements outside current viewport")
+    p_snap.add_argument("--max-elements", type=int, default=120, help="Maximum elements to return (1-500)")
+
+    p_shot = sub.add_parser("screenshot", parents=[sub_common], help="Capture viewport, clipped, or full-page screenshot")
+    p_shot.add_argument("--clip", default=None, help="Crop region as 'x,y,width,height' in CSS pixels")
+    p_shot.add_argument("--full-page", action="store_true", help="Capture full scrollable page")
+    p_shot.add_argument("--format", dest="image_format", choices=["png", "jpeg"], default="png")
+    p_shot.add_argument("--quality", type=int, default=None, help="JPEG quality 1-100")
+    p_shot.add_argument("--scale", type=float, default=1.0, help="Output scale factor (0, 4.0]")
+    p_shot.add_argument("--out", dest="out_path", default=None, help="Explicit output image path")
+
+    p_click = sub.add_parser("click", parents=[sub_common], help="Human-paced coordinate or @eN ref click")
+    p_click.add_argument("--ref", default=None, help="Element ref from latest `snapshot` (e.g. @e1)")
+    p_click.add_argument("--x", type=float, default=None, help="Target center X in CSS pixels")
+    p_click.add_argument("--y", type=float, default=None, help="Target center Y in CSS pixels")
+    p_click.add_argument("--width", type=float, default=0.0, help="Optional target box width for jitter")
+    p_click.add_argument("--height", type=float, default=0.0, help="Optional target box height for jitter")
+    p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_click.add_argument("--count", type=int, default=1, help="Click count (1-3)")
+    p_click.add_argument("--no-jitter", action="store_true", help="Click exact (x, y) without box jitter")
+    p_click.add_argument("--pace", choices=["auto", "none"], default="auto")
+
+    p_type = sub.add_parser("type", parents=[sub_common], help="Human-paced mixed ASCII/CJK text input")
+    p_type.add_argument("--text", default=None, help="Text to type")
+    p_type.add_argument("--text-file", default=None, help="Read UTF-8 text from file path")
+    p_type.add_argument("--stdin", action="store_true", help="Read UTF-8 text from standard input")
+    p_type.add_argument("--ref", default=None, help="Optional @eN element ref to click-to-focus before typing")
+    p_type.add_argument("--x", type=float, default=None, help="Optional click-to-focus X")
+    p_type.add_argument("--y", type=float, default=None, help="Optional click-to-focus Y")
+    p_type.add_argument("--width", type=float, default=0.0)
+    p_type.add_argument("--height", type=float, default=0.0)
+    p_type.add_argument("--clear", action="store_true", help="Select-all and clear before typing")
+    p_type.add_argument("--newline", choices=["shift-enter", "enter"], default="shift-enter")
+    p_type.add_argument("--pace", choices=["auto", "none"], default="auto")
+
+    p_key = sub.add_parser("key", parents=[sub_common], help="Dispatch a native key or shortcut")
+    p_key.add_argument("--key", required=True, help="Key name (e.g. Enter, Tab, Escape, a)")
+    p_key.add_argument("--modifiers", default=None, help="Comma-separated modifiers (ctrl,shift,alt,meta)")
+    p_key.add_argument("--pace", choices=["auto", "none"], default="auto")
+
+    p_scroll = sub.add_parser("scroll", parents=[sub_common], help="Human-paced sinusoidal wheel scroll")
+    p_scroll.add_argument("--dy", type=float, required=True, help="Total vertical scroll deltaY")
+    p_scroll.add_argument("--ref", default=None, help="Optional @eN scroll container ref")
+    p_scroll.add_argument("--x", type=float, default=None, help="Optional scroll container X")
+    p_scroll.add_argument("--y", type=float, default=None, help="Optional scroll container Y")
+    p_scroll.add_argument("--width", type=float, default=0.0)
+    p_scroll.add_argument("--height", type=float, default=0.0)
+    p_scroll.add_argument("--steps", type=int, default=None)
+    p_scroll.add_argument("--pace", choices=["auto", "none"], default="auto")
+
+    p_batch = sub.add_parser("batch", parents=[sub_common], help="Execute multiple validated actions in one process/session")
+    p_batch.add_argument("--steps", default=None, help="JSON array (or {'steps':[...]}) of batch steps")
+    p_batch.add_argument("--steps-file", default=None, help="Read UTF-8 batch JSON from file")
+    p_batch.add_argument("--stdin", action="store_true", help="Read UTF-8 batch JSON from standard input")
+    p_batch.add_argument("--continue-on-error", action="store_true", help="Continue remaining steps if one step fails")
+
+    p_daemon = sub.add_parser("daemon", parents=[sub_common], help="Manage per-profile local background daemon")
+    p_daemon.add_argument("daemon_action", choices=["start", "status", "stop"], help="Daemon lifecycle command")
+    p_daemon.add_argument("--idle-timeout", type=float, default=1800.0, help="Auto-exit idle timeout in seconds")
+
+    p_pause = sub.add_parser("pause", parents=[sub_common], help="Pause Agent control gate for manual user takeover")
+    p_pause.add_argument("--reason", default="user_takeover", help="Optional pause reason")
+
+    sub.add_parser("resume", parents=[sub_common], help="Hand control back to Agent and wake waiting commands")
+
+    p_abort = sub.add_parser("abort", parents=[sub_common], help="Abort Agent execution on this profile")
+    p_abort.add_argument("--reason", default="user_aborted", help="Optional abort reason")
+
+    p_await = sub.add_parser(
+        "await-resume",
+        parents=[sub_common],
+        help="Wait quietly (zero LLM tokens) until user resumes or aborts",
+    )
+    p_await.add_argument("--timeout", type=float, default=600.0, help="Max wait timeout in seconds")
+
+    p_wait = sub.add_parser("wait", parents=[sub_common], help="Natural reading pause, explicit wait, or pacing cooldown")
+    p_wait.add_argument("--seconds", type=float, default=None)
+    p_wait.add_argument("--reading-chars", type=int, default=None)
+    p_wait.add_argument("--cooldown", action="store_true")
+    p_wait.add_argument("--dry-run", action="store_true")
+
+    p_watch = sub.add_parser("watch", parents=[sub_common], help="Zero-LLM generic page state change watcher")
+    p_watch.add_argument("--modes", default="nav,title,dom_digest", help="Comma-separated modes")
+    p_watch.add_argument("--url-contains", default="", help="Optional generic URL substring filter for network mode")
+    p_watch.add_argument("--min-bytes", type=int, default=64, help="Min payload bytes for network mode")
+    p_watch.add_argument("--debounce", type=float, default=1.5)
+    p_watch.add_argument("--min-interval", type=float, default=5.0)
+    p_watch.add_argument("--poll-interval", type=float, default=2.0)
+    p_watch.add_argument("--quiet-tail", type=float, default=2.0)
+    p_watch.add_argument("--exec", dest="exec_cmd", default=None, help="External callback command string")
+    p_watch.add_argument("--exec-json", default=None, help="External callback JSON argv array")
+    p_watch.add_argument("--callback-timeout", type=float, default=120.0)
+    p_watch.add_argument("--no-suppress-during-callback", action="store_true")
+    p_watch.add_argument("--once", action="store_true", help="Exit after first detected change event")
+    p_watch.add_argument("--max-events", type=int, default=None, help="Stop after emitting N events")
+
+    p_mcp = sub.add_parser("mcp", parents=[sub_common], help="Run reserved MCP Server over stdio")
+    p_mcp.add_argument("--transport", choices=["stdio"], default="stdio")
+
+    return parser
+
+
+def _resolve_type_text(args: argparse.Namespace, stdin_text: str | None = None) -> str:
+    sources = int(args.text is not None) + int(args.text_file is not None) + int(bool(args.stdin))
+    if sources != 1:
+        raise InvalidArgsError("Provide exactly one of --text, --text-file, or --stdin.")
+    if args.text is not None:
+        return str(args.text)
+    if args.text_file is not None:
+        p = Path(args.text_file).expanduser().resolve()
+        if not p.is_file():
+            raise InvalidArgsError(f"--text-file not found: {p}")
+        return p.read_text(encoding="utf-8")
+    if stdin_text is not None:
+        return stdin_text
+    return sys.stdin.read()
+
+
+def _resolve_batch_payload(args: argparse.Namespace, stdin_text: str | None = None) -> str:
+    sources = int(args.steps is not None) + int(args.steps_file is not None) + int(bool(args.stdin))
+    if sources != 1:
+        raise InvalidArgsError("Provide exactly one of --steps, --steps-file, or --stdin.")
+    if args.steps is not None:
+        return str(args.steps)
+    if args.steps_file is not None:
+        p = Path(args.steps_file).expanduser().resolve()
+        if not p.is_file():
+            raise InvalidArgsError(f"--steps-file not found: {p}")
+        return p.read_text(encoding="utf-8")
+    if stdin_text is not None:
+        return stdin_text
+    return sys.stdin.read()
+
+
+async def _try_daemon_forward(
+    paths: BrowserPaths,
+    profile: str,
+    method: str,
+    params: dict[str, Any],
+    *,
+    timeout: float = 660.0,
+) -> CommandResponse | None:
+    """Transparently route CLI command through a running profile daemon when present."""
+    if read_daemon_info(paths, profile) is None:
+        return None
+    try:
+        reply = await daemon_rpc_call(paths, profile, method, params, timeout=timeout)
+        if reply.get("ok") and isinstance(reply.get("response"), dict):
+            return CommandResponse.model_validate(reply["response"])
+    except BrowserConnectionError:
+        return None
+    except Exception:
+        return None
+    return None
+
+
+def _exit_code_for_response(resp: CommandResponse) -> int:
+    if resp.ok:
+        return 0
+    if resp.error is not None:
+        with suppress(ValueError):
+            return EXIT_CODE_BY_ERROR.get(ErrorCode(resp.error.code), 20)
+    return 20
+
+
+async def execute_cli_args(
+    argv: Sequence[str],
+    *,
+    service: BrowserService | None = None,
+    stdin_text: str | None = None,
+    ndjson_writer: Any = None,
+) -> tuple[CommandResponse, int]:
+    """Parse argv and invoke BrowserService, returning `(CommandResponse, exit_code)`."""
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv))
+    except InvalidArgsError as exc:
+        resp = CommandResponse(
+            ok=False,
+            command="cli",
+            profile="default",
+            meta=CommandMeta(),
+            error=ErrorPayload(
+                code=exc.code.value,
+                message=exc.message,
+                recoverable=False,
+                details=exc.details,
+            ),
+        )
+        return resp, exc.exit_code
+
+    paths = BrowserPaths(data_dir=args.data_dir)
+    use_daemon = service is None and not bool(args.no_daemon)
+    svc = service or BrowserService(paths=paths)
+    fast_flag: bool | None = True if args.fast else None
+    cmd = str(args.command)
+    on_pause = str(args.on_pause)
+    pause_wait_timeout = float(args.pause_wait_timeout)
+
+    async def _dispatch(method: str, params: dict[str, Any]) -> CommandResponse:
+        if use_daemon:
+            extra_wait = float(params.get("timeout", 0.0) or 0.0)
+            forwarded = await _try_daemon_forward(
+                paths,
+                args.profile,
+                method,
+                params,
+                timeout=max(60.0, pause_wait_timeout + 60.0, extra_wait + 60.0),
+            )
+            if forwarded is not None:
+                return forwarded
+        fn = getattr(svc, method)
+        return await fn(**params)
+
+    if cmd == "daemon":
+        action = str(args.daemon_action)
+        try:
+            if action == "start":
+                d_data = await ensure_daemon_running(
+                    paths,
+                    args.profile,
+                    idle_timeout=args.idle_timeout,
+                )
+            elif action == "status":
+                live = await ping_daemon(paths, args.profile)
+                d_data = live if live is not None else {"running": False, "profile": args.profile}
+            else:
+                d_data = await stop_daemon(paths, args.profile)
+            resp = CommandResponse(ok=True, command="daemon", profile=args.profile, data=d_data)
+        except OoneBrowserError as exc:
+            resp = CommandResponse(
+                ok=False,
+                command="daemon",
+                profile=args.profile,
+                error=ErrorPayload(code=exc.code.value, message=exc.message, recoverable=exc.recoverable, details=exc.details),
+            )
+        return resp, _exit_code_for_response(resp)
+
+    if cmd == "start":
+        resp = await _dispatch(
+            "start",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "url": args.url,
+                "attach_only": args.attach,
+                "managed_only": args.managed,
+                "browser_exe": args.browser_exe,
+                "wait_timeout": args.wait_timeout,
+                "new_tab": args.new_tab,
+                "allow_url_new_tab": args.allow_url_new_tab,
+            },
+        )
+    elif cmd == "status":
+        resp = await _dispatch(
+            "status",
+            {"profile": args.profile, "cdp_http": args.cdp_http, "port": args.port},
+        )
+    elif cmd == "show":
+        resp = await _dispatch(
+            "show",
+            {"profile": args.profile, "cdp_http": args.cdp_http, "port": args.port},
+        )
+    elif cmd == "stop":
+        resp = await _dispatch(
+            "stop",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "force": args.force,
+                "include_external": args.include_external,
+            },
+        )
+    elif cmd == "tabs":
+        resp = await _dispatch(
+            "tabs",
+            {"profile": args.profile, "cdp_http": args.cdp_http, "port": args.port},
+        )
+    elif cmd == "tab":
+        resp = await _dispatch(
+            "select_tab",
+            {
+                "target_id": args.target_id,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+            },
+        )
+    elif cmd == "navigate":
+        resp = await _dispatch(
+            "navigate",
+            {
+                "url": args.url,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "new_tab": args.new_tab,
+                "allow_url_new_tab": args.allow_url_new_tab,
+                "wait_seconds": args.wait_seconds,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "snapshot":
+        resp = await _dispatch(
+            "snapshot",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "interactive_only": not bool(args.include_all),
+                "include_offscreen": bool(args.include_offscreen),
+                "max_elements": int(args.max_elements),
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "screenshot":
+        resp = await _dispatch(
+            "screenshot",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "clip": args.clip,
+                "full_page": args.full_page,
+                "image_format": args.image_format,
+                "quality": args.quality,
+                "scale": args.scale,
+                "out_path": args.out_path,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "click":
+        resp = await _dispatch(
+            "click",
+            {
+                "x": args.x,
+                "y": args.y,
+                "ref": args.ref,
+                "width": args.width,
+                "height": args.height,
+                "button": args.button,
+                "click_count": args.count,
+                "jitter": not args.no_jitter,
+                "pace": args.pace,
+                "fast": fast_flag,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "type":
+        try:
+            text_payload = _resolve_type_text(args, stdin_text=stdin_text)
+        except OoneBrowserError as exc:
+            resp = CommandResponse(
+                ok=False,
+                command="type",
+                profile=args.profile,
+                meta=CommandMeta(),
+                error=ErrorPayload(code=exc.code.value, message=exc.message, details=exc.details),
+            )
+            return resp, exc.exit_code
+        resp = await _dispatch(
+            "type_text",
+            {
+                "text": text_payload,
+                "x": args.x,
+                "y": args.y,
+                "ref": args.ref,
+                "width": args.width,
+                "height": args.height,
+                "clear_first": args.clear,
+                "newline_mode": args.newline,
+                "pace": args.pace,
+                "fast": fast_flag,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "key":
+        resp = await _dispatch(
+            "press_key",
+            {
+                "key": args.key,
+                "modifiers": args.modifiers,
+                "pace": args.pace,
+                "fast": fast_flag,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "scroll":
+        resp = await _dispatch(
+            "scroll",
+            {
+                "delta_y": args.dy,
+                "x": args.x,
+                "y": args.y,
+                "ref": args.ref,
+                "width": args.width,
+                "height": args.height,
+                "steps": args.steps,
+                "pace": args.pace,
+                "fast": fast_flag,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "batch":
+        try:
+            batch_raw = _resolve_batch_payload(args, stdin_text=stdin_text)
+        except OoneBrowserError as exc:
+            resp = CommandResponse(
+                ok=False,
+                command="batch",
+                profile=args.profile,
+                meta=CommandMeta(),
+                error=ErrorPayload(code=exc.code.value, message=exc.message, details=exc.details),
+            )
+            return resp, exc.exit_code
+        resp = await _dispatch(
+            "batch",
+            {
+                "steps": batch_raw,
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "stop_on_error": not bool(args.continue_on_error),
+                "fast": fast_flag,
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
+    elif cmd == "pause":
+        resp = await _dispatch("pause", {"profile": args.profile, "reason": args.reason})
+    elif cmd == "resume":
+        resp = await _dispatch("resume", {"profile": args.profile})
+    elif cmd == "abort":
+        resp = await _dispatch("abort", {"profile": args.profile, "reason": args.reason})
+    elif cmd == "await-resume":
+        resp = await _dispatch(
+            "await_resume",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "timeout": float(args.timeout),
+            },
+        )
+    elif cmd == "wait":
+        resp = await _dispatch(
+            "wait",
+            {
+                "seconds": args.seconds,
+                "reading_chars": args.reading_chars,
+                "cooldown": args.cooldown,
+                "dry_run": args.dry_run,
+                "fast": fast_flag,
+                "profile": args.profile,
+            },
+        )
+    elif cmd == "watch":
+        stream = ndjson_writer or sys.stdout
+
+        def _emit_ndjson(ev: WatchEvent) -> None:
+            if not args.exec_cmd and not args.exec_json:
+                stream.write(ev.model_dump_json() + "\n")
+                stream.flush()
+
+        resp = await svc.watch(
+            profile=args.profile,
+            cdp_http=args.cdp_http,
+            port=args.port,
+            modes=args.modes,
+            url_contains=args.url_contains,
+            min_bytes=args.min_bytes,
+            debounce_seconds=args.debounce,
+            min_interval_seconds=args.min_interval,
+            poll_interval_seconds=args.poll_interval,
+            quiet_tail_seconds=args.quiet_tail,
+            suppress_during_callback=not args.no_suppress_during_callback,
+            exec_cmd=args.exec_cmd,
+            exec_json=args.exec_json,
+            callback_timeout=args.callback_timeout,
+            once=args.once,
+            max_events=args.max_events,
+            on_event=_emit_ndjson,
+        )
+    elif cmd == "mcp":
+        try:
+            run_mcp_stdio(svc)
+            resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
+        except OoneBrowserError as exc:
+            resp = CommandResponse(
+                ok=False,
+                command="mcp",
+                profile=args.profile,
+                error=ErrorPayload(code=exc.code.value, message=exc.message, details=exc.details),
+            )
+            return resp, exc.exit_code
+    else:
+        resp = CommandResponse(
+            ok=False,
+            command=cmd,
+            profile=args.profile,
+            error=ErrorPayload(code=ErrorCode.INVALID_ARGS.value, message=f"Unknown command: {cmd}"),
+        )
+
+    return resp, _exit_code_for_response(resp)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Console script entry point printing a single UTF-8 JSON envelope."""
+    _ensure_utf8_stdio()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        resp, code = asyncio.run(execute_cli_args(raw_argv))
+    except KeyboardInterrupt:
+        resp = CommandResponse(
+            ok=False,
+            command="cli",
+            profile="default",
+            error=ErrorPayload(
+                code=ErrorCode.EXECUTION_ABORTED.value,
+                message="Interrupted by user.",
+                recoverable=True,
+            ),
+        )
+        code = 130
+    sys.stdout.write(resp.model_dump_json() + "\n")
+    sys.stdout.flush()
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
