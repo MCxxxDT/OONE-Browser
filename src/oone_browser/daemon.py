@@ -194,6 +194,7 @@ class ProfileDaemonServer:
             "select_tab",
             "navigate",
             "snapshot",
+            "read",
             "screenshot",
             "click",
             "type_text",

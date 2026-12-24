@@ -1,0 +1,368 @@
+"""Zero-Runtime.enable, zero-DOM-mutation readable text extraction, assertions, and dynamic text waits."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+import json
+from typing import Any
+
+from .core.clock import Clock, DEFAULT_CLOCK
+from .core.redaction import redact_text, redact_url
+from .core.transport import RawCdpSession
+from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .screenshot import parse_clip_spec
+
+_READ_TEXT_JS_TEMPLATE = r"""
+(() => {
+  const REGION = __REGION_JSON__;
+  const FULL_PAGE = __FULL_PAGE__;
+  const MAX_CHARS = __MAX_CHARS__;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const rx1 = REGION ? REGION.x : 0;
+  const ry1 = REGION ? REGION.y : 0;
+  const rx2 = REGION ? (REGION.x + REGION.width) : vw;
+  const ry2 = REGION ? (REGION.y + REGION.height) : vh;
+
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'HEAD', 'META', 'LINK']);
+  const BLOCK_TAGS = new Set([
+    'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+    'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3',
+    'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE',
+    'SECTION', 'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL', 'BR'
+  ]);
+
+  const intersects = (rc) => {
+    if (!rc || (rc.width <= 0 && rc.height <= 0)) return false;
+    if (FULL_PAGE && !REGION) return true;
+    return rc.right > rx1 && rc.left < rx2 && rc.bottom > ry1 && rc.top < ry2;
+  };
+
+  const hiddenCache = new WeakMap();
+  const isHiddenEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (hiddenCache.has(el)) return hiddenCache.get(el);
+    let hidden = false;
+    if (SKIP_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
+      hidden = true;
+    } else {
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden') {
+        hidden = true;
+      } else {
+        const op = parseFloat(st.opacity || '1');
+        if (!Number.isNaN(op) && op < 0.05) hidden = true;
+      }
+    }
+    hiddenCache.set(el, hidden);
+    return hidden;
+  };
+
+  const lines = [];
+  let curLine = [];
+  let totalChars = 0;
+  let truncated = false;
+
+  const flushLine = () => {
+    if (!curLine.length) return;
+    const joined = curLine.join(' ').replace(/\s+/g, ' ').trim();
+    curLine = [];
+    if (!joined) return;
+    if (lines.length && lines[lines.length - 1] === joined) return;
+    if (totalChars + joined.length + 1 > MAX_CHARS) {
+      const rem = Math.max(0, MAX_CHARS - totalChars);
+      if (rem > 0) lines.push(joined.slice(0, rem));
+      totalChars = MAX_CHARS;
+      truncated = true;
+      return;
+    }
+    lines.push(joined);
+    totalChars += joined.length + 1;
+  };
+
+  const root = document.body || document.documentElement;
+  if (root) {
+    const walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === 1) {
+            if (isHiddenEl(node)) return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          const raw = String(node.nodeValue || '').trim();
+          if (!raw) return NodeFilter.FILTER_SKIP;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      }
+    );
+
+    const range = document.createRange();
+    let visited = 0;
+    const MAX_NODES = 12000;
+    let node = walker.nextNode();
+    while (node && !truncated && visited < MAX_NODES) {
+      visited++;
+      if (node.nodeType === 1) {
+        if (BLOCK_TAGS.has(node.tagName)) {
+          flushLine();
+        }
+        // Also capture non-empty input/textarea values inside the region so form fields are readable!
+        if ((node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') && node.type !== 'password' && node.type !== 'hidden') {
+          const val = String(node.value || '').trim();
+          if (val) {
+            const rc = node.getBoundingClientRect();
+            if (intersects(rc)) {
+              curLine.push(val);
+              flushLine();
+            }
+          }
+        }
+      } else if (node.nodeType === 3) {
+        const txt = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (txt) {
+          let keep = FULL_PAGE && !REGION;
+          if (!keep) {
+            try {
+              range.selectNodeContents(node);
+              const rc = range.getBoundingClientRect();
+              keep = intersects(rc);
+            } catch (_e) {
+              const pel = node.parentElement;
+              keep = pel ? intersects(pel.getBoundingClientRect()) : false;
+            }
+          }
+          if (keep) {
+            curLine.push(txt);
+            if (totalChars + curLine.join(' ').length >= MAX_CHARS) {
+              flushLine();
+            }
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+    flushLine();
+  }
+
+  return JSON.stringify({
+    url: location.href || '',
+    title: document.title || '',
+    viewport_w: Math.round(vw),
+    viewport_h: Math.round(vh),
+    scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
+    scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+    text: lines.join('\n'),
+    truncated: truncated,
+  });
+})()
+"""
+
+
+def _normalize_patterns(raw: str | list[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        clean = raw.strip()
+        return [clean] if clean else []
+    out: list[str] = []
+    for item in raw:
+        clean = str(item or "").strip()
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _text_matches(haystack: str, needle: str, *, case_sensitive: bool) -> bool:
+    if case_sensitive:
+        return needle in haystack
+    return needle.lower() in haystack.lower()
+
+
+async def read_page_text(
+    session: RawCdpSession,
+    *,
+    region: str | dict[str, Any] | None = None,
+    full_page: bool = False,
+    max_chars: int = 4000,
+    redact: bool = True,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Read clean visible text from the current viewport, CSS region, or full page without Runtime.enable."""
+    if max_chars <= 0 or max_chars > 50000:
+        raise InvalidArgsError(f"max_chars must be between 1 and 50000, got {max_chars}")
+    parsed_region = parse_clip_spec(region)
+    expr = (
+        _READ_TEXT_JS_TEMPLATE.replace(
+            "__REGION_JSON__", json.dumps(parsed_region) if parsed_region is not None else "null"
+        )
+        .replace("__FULL_PAGE__", "true" if full_page else "false")
+        .replace("__MAX_CHARS__", str(int(max_chars)))
+    )
+    raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
+    parsed: dict[str, Any] = {}
+    if isinstance(raw, str) and raw.startswith("{"):
+        with suppress(json.JSONDecodeError):
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+
+    text_val = str(parsed.get("text") or "")
+    if redact:
+        text_val = redact_text(text_val)
+    url_clean = redact_url(str(parsed.get("url") or ""))
+    title_clean = redact_text(str(parsed.get("title") or ""))
+
+    return {
+        "target_id": str(session.tab_id or ""),
+        "url": url_clean,
+        "title": title_clean,
+        "region": parsed_region,
+        "full_page": bool(full_page),
+        "viewport": {
+            "width": float(parsed.get("viewport_w") or 0.0),
+            "height": float(parsed.get("viewport_h") or 0.0),
+        },
+        "scroll_x": float(parsed.get("scroll_x") or 0.0),
+        "scroll_y": float(parsed.get("scroll_y") or 0.0),
+        "char_count": len(text_val),
+        "truncated": bool(parsed.get("truncated")),
+        "text": text_val,
+    }
+
+
+async def assert_page_text(
+    session: RawCdpSession,
+    *,
+    contains: str | list[str] | None = None,
+    not_contains: str | list[str] | None = None,
+    region: str | dict[str, Any] | None = None,
+    full_page: bool = False,
+    case_sensitive: bool = False,
+    max_chars: int = 8000,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Deterministically verify expected/forbidden text in a page region; raises ASSERTION_FAILED on mismatch."""
+    must_have = _normalize_patterns(contains)
+    must_not_have = _normalize_patterns(not_contains)
+    if not must_have and not must_not_have:
+        raise InvalidArgsError("assert_text requires at least one of `contains` or `not_contains`.")
+
+    read_res = await read_page_text(
+        session,
+        region=region,
+        full_page=full_page,
+        max_chars=max_chars,
+        redact=True,
+        timeout=timeout,
+    )
+    text_val = str(read_res.get("text") or "")
+    missing = [p for p in must_have if not _text_matches(text_val, p, case_sensitive=case_sensitive)]
+    present_forbidden = [p for p in must_not_have if _text_matches(text_val, p, case_sensitive=case_sensitive)]
+
+    if missing or present_forbidden:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing={missing!r}")
+        if present_forbidden:
+            parts.append(f"unexpected={present_forbidden!r}")
+        raise OoneBrowserError(
+            ErrorCode.ASSERTION_FAILED,
+            f"Text assertion failed ({', '.join(parts)}).",
+            details={
+                "missing": missing,
+                "unexpected": present_forbidden,
+                "region": read_res.get("region"),
+                "url": read_res.get("url", ""),
+                "excerpt": text_val[:400],
+            },
+            recoverable=True,
+        )
+
+    return {
+        "matched": True,
+        "contains": must_have,
+        "not_contains": must_not_have,
+        "region": read_res.get("region"),
+        "char_count": read_res.get("char_count", 0),
+        "excerpt": text_val[:300],
+    }
+
+
+async def wait_for_page_text(
+    session: RawCdpSession,
+    *,
+    contains: str | list[str] | None = None,
+    gone: str | list[str] | None = None,
+    region: str | dict[str, Any] | None = None,
+    full_page: bool = False,
+    case_sensitive: bool = False,
+    timeout: float = 5.0,
+    poll_interval: float = 0.15,
+    max_chars: int = 8000,
+    clock: Clock | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict[str, Any]:
+    """Wait dynamically until expected text appears (and/or target text disappears) in a page region."""
+    must_appear = _normalize_patterns(contains)
+    must_vanish = _normalize_patterns(gone)
+    if not must_appear and not must_vanish:
+        raise InvalidArgsError("wait_text requires at least one of `contains` or `gone`.")
+
+    clk = clock or DEFAULT_CLOCK
+    total_timeout = max(0.1, float(timeout))
+    step = max(0.05, min(0.5, float(poll_interval)))
+    start_mono = float(clk.monotonic())
+    deadline = start_mono + total_timeout
+    wall_elapsed = 0.0
+    polls = 0
+    last_text = ""
+    last_region = None
+
+    while True:
+        polls += 1
+        read_res = await read_page_text(
+            session,
+            region=region,
+            full_page=full_page,
+            max_chars=max_chars,
+            redact=True,
+            timeout=min(3.0, total_timeout),
+        )
+        last_text = str(read_res.get("text") or "")
+        last_region = read_res.get("region")
+        missing = [p for p in must_appear if not _text_matches(last_text, p, case_sensitive=case_sensitive)]
+        still_present = [p for p in must_vanish if _text_matches(last_text, p, case_sensitive=case_sensitive)]
+
+        if not missing and not still_present:
+            elapsed = max(0.0, float(clk.monotonic()) - start_mono)
+            return {
+                "matched": True,
+                "polls": polls,
+                "waited_seconds": round(elapsed, 3),
+                "contains": must_appear,
+                "gone": must_vanish,
+                "region": last_region,
+                "excerpt": last_text[:300],
+            }
+
+        if float(clk.monotonic()) >= deadline or wall_elapsed >= total_timeout:
+            raise ActionTimeoutError(
+                f"Timed out after {total_timeout:.2f}s waiting for page text "
+                f"(missing={missing!r}, still_present={still_present!r}).",
+                details={
+                    "missing": missing,
+                    "still_present": still_present,
+                    "polls": polls,
+                    "region": last_region,
+                    "excerpt": last_text[:400],
+                },
+            )
+
+        before = float(clk.monotonic())
+        await sleep_fn(step)
+        if float(clk.monotonic()) <= before:
+            wall_elapsed += step

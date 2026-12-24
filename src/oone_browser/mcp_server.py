@@ -18,6 +18,7 @@ MCP_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     {"name": "browser_select_tab", "description": "Switch active bound target tab without stealing focus."},
     {"name": "browser_navigate", "description": "Navigate bound tab (guarded against non-click URL new tabs)."},
     {"name": "browser_snapshot", "description": "Capture compact zero-Runtime.enable AX tree snapshot with @eN refs & CSS bounds."},
+    {"name": "browser_read", "description": "Read clean visible text from a CSS viewport region or page without screenshots or Runtime.enable."},
     {"name": "browser_screenshot", "description": "Capture viewport, clipped region, or full-page screenshot."},
     {"name": "browser_click", "description": "Execute a human-paced coordinate or @eN ref click."},
     {"name": "browser_type", "description": "Execute human-paced mixed ASCII/CJK text input (optional @eN focus)."},
@@ -167,6 +168,25 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
                 include_elements=include_elements,
                 max_elements=max_elements,
                 on_pause=on_pause,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_read")
+    async def browser_read(
+        region: str | None = None,
+        full_page: bool = False,
+        max_chars: int = 4000,
+        profile: str = "default",
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        """Read clean visible text from a CSS viewport region or page without screenshots."""
+        return (
+            await svc.read(
+                profile=profile,
+                port=port,
+                region=region,
+                full_page=full_page,
+                max_chars=max_chars,
             )
         ).model_dump()
 

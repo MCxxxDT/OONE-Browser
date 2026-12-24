@@ -151,8 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_snap.add_argument("--max-elements", type=int, default=120, help="Maximum elements to return (1-500)")
 
+    p_read = sub.add_parser(
+        "read",
+        parents=[sub_common],
+        help="Read clean visible text from a CSS viewport region or page without screenshots or Runtime.enable",
+    )
+    p_read.add_argument("--region", default=None, help="Optional CSS viewport region 'x,y,width,height'")
+    p_read.add_argument("--full-page", action="store_true", help="Include offscreen text across the full document")
+    p_read.add_argument("--max-chars", type=int, default=4000, help="Maximum characters to return (1-50000)")
+
     p_shot = sub.add_parser("screenshot", parents=[sub_common], help="Capture viewport, clipped, or full-page screenshot")
-    p_shot.add_argument("--clip", default=None, help="Crop region as 'x,y,width,height' in CSS pixels")
+    p_shot.add_argument("--clip", default=None, help="Crop region as 'x,y,width,height' in CSS viewport pixels")
+    p_shot.add_argument(
+        "--document-coords",
+        action="store_true",
+        help="Interpret --clip x,y relative to page top-left instead of current scrolled viewport",
+    )
     p_shot.add_argument("--full-page", action="store_true", help="Capture full scrollable page")
     p_shot.add_argument("--format", dest="image_format", choices=["png", "jpeg"], default="png")
     p_shot.add_argument("--quality", type=int, default=None, help="JPEG quality 1-100")
@@ -563,6 +577,20 @@ async def execute_cli_args(
                 "pause_wait_timeout": pause_wait_timeout,
             },
         )
+    elif cmd == "read":
+        resp = await _dispatch(
+            "read",
+            {
+                "profile": args.profile,
+                "cdp_http": args.cdp_http,
+                "port": args.port,
+                "region": args.region,
+                "full_page": bool(args.full_page),
+                "max_chars": int(args.max_chars),
+                "on_pause": on_pause,
+                "pause_wait_timeout": pause_wait_timeout,
+            },
+        )
     elif cmd == "screenshot":
         resp = await _dispatch(
             "screenshot",
@@ -571,6 +599,7 @@ async def execute_cli_args(
                 "cdp_http": args.cdp_http,
                 "port": args.port,
                 "clip": args.clip,
+                "document_coords": bool(args.document_coords),
                 "full_page": args.full_page,
                 "image_format": args.image_format,
                 "quality": args.quality,

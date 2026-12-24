@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
   owner: OONE
 ---
 
@@ -28,11 +28,12 @@ metadata:
 2. **严禁站内“非点击式 URL 新开标签页”**：
    - 进入目标网站后，**严禁使用 `navigate --new-tab` 或直接 URL 瞬移方式凭空新开第 2 个标签页**（无点击手势、无来源页 `Referer`，极易触发强风控异常检测；工具默认已硬拦截 `NEW_TAB_BLOCKED`）。
    - 站内切换页面一律像真人一样点击页面里的导航、按钮或链接；每次交互后留意返回元数据中的 `page_tab_count` 与 `new_tabs_opened`。
-3. **优先 `snapshot` + `--ref eN`（省 80%–90% Token、治密集控件点偏），视觉截屏按需局部裁剪**：
-   - 常规表单、日期选择器、下拉框与按钮定位，优先执行 `oone-browser snapshot` 获取超短 `@eN` 文本快照（默认省略冗余明细数组以极度省 Token，完整坐标已持久化到本地供 `--ref` 检索；程序需要详细数组时可传 `--include-elements`），再用 `click --ref eN` / `type --ref eN` 执行**带安全框内抖动的拟人物理点击**（禁止对密集按钮滥用 `--no-jitter` 反复点同一像素）。
-   - **Windows PowerShell 防踩坑**：PowerShell 会将裸写的 `@e3` 当成变量展开吃掉，命令行一律优先写 `--ref e3`（省略 `@`）或加单引号 `--ref '@e3'`。
-   - 遇到 Canvas、验证码、图文排版确认或无语义控件时，再调用 `oone-browser screenshot`（二次核验优先用 `--clip x,y,width,height --format jpeg --quality 85`）。
-   - 连续填表等多步逻辑动作优先打包为一次 `oone-browser batch --stdin`，减少多轮对话上下文重复发送与进程冷启。
+3. **单轮高效闭环纪律（`read` 优先于截屏、`batch` 一次打包动作+条件等待+断言+速读）**：
+   - **能用 `read` 和 `snapshot` 读清的文字，绝不截屏看图！** 遇到需要阅读右侧详情栏、弹窗正文、表格数据或核对发送结果时，直接调用 `oone-browser read --region x,y,w,h`（约 30ms、极省 Token、零视觉往返），仅在 Canvas、验证码或需要确认视觉排版时才调用 `screenshot`。
+   - **单轮打包，拒绝碎片往返**：凡可在同一页面连续规划的动作，一律打包成一次 `oone-browser batch`——利用 `match`（按语义名称/角色点击新出现的按钮）、`wait_text`（动态等目标文字出现/消失，别用盲等 `wait`）、`assert_text`（高敏操作前硬校验目标文字，不符自动撤单停手）和末尾 `read`/`snapshot` 一轮收口；结果一旦通过 `read`/`wait_text` 确认即停手，不要再补拍多余截屏。
+   - 常规控件定位优先 `snapshot` + `--ref eN`（PowerShell 下写 `--ref e3` 或 `'@e3'`）；Windows PowerShell 传递含中文的多步 `batch` 或长文本时，优先用文件工具写 UTF-8 文件并传 `--steps-file` / `--text-file`，避免 PowerShell 管道编码截断。
+   - 遇到 Canvas、验证码或排版核验再用 `screenshot`（二次核验优先 `--clip x,y,width,height --format jpeg --quality 85`，已滚动页面自动按当前视口坐标裁剪）。
+   - 多步重复实机操作推荐派发**轻量执行档位子代理**（如 `Gemini Helium Medium` / `flash`）调用 `batch`，避免重思考模型在机械步骤上空耗等待时间。
 4. **遵守自然人机节拍与结果复核**：
    - 保持默认 `--pace auto`，尊重 `meta.next_recommended_cooldown_seconds` 建议（工具在连续 10 步未休息时亦会自动插入温和换气停顿）；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
    - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
@@ -63,14 +64,15 @@ oone-browser status
 oone-browser tabs
 oone-browser tab <target_id>
 
-# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人交互（省 Token、精准命中；PowerShell 下写 e3 或 '@e3' 防 @ 展开）
+# 3. 零 Runtime.enable 紧凑语义快照 + 毫秒级区域文本速读 + @eN 拟人交互
 oone-browser snapshot
+oone-browser read --region 410,65,830,680 --max-chars 3000
 oone-browser click --ref e3
 "需要输入的文本" | oone-browser type --stdin --ref e2 --clear
 oone-browser scroll --dy 500 --ref e1
 
-# 4. 单进程多步批执行（一轮对话完成多步表单）
-'[{"op":"snapshot"},{"op":"click","ref":"@e1"},{"op":"wait","seconds":1.0}]' | oone-browser batch --stdin
+# 4. 单进程单轮批执行（支持 match 语义点击 + wait_text 条件等待 + assert_text 防错断言 + read 速读；Windows 含中文推荐 --steps-file）
+oone-browser batch --steps-file steps.json
 
 # 5. 按需截屏（优先局部裁剪 JPEG 省视觉 Token）
 oone-browser screenshot --clip 120,80,600,360 --format jpeg --quality 85

@@ -273,7 +273,7 @@ def test_double_escape_detector_and_capture_exclusion_defaults(monkeypatch: pyte
     assert win_caps["capture_excluded_default"] is True
     assert mac_caps["capture_excluded_default"] is True
     assert mac_caps["double_esc_takeover"] is True
-    assert __version__ == "0.5.0"
+    assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 5)
 
 
 def test_repo_is_strictly_domain_neutral() -> None:

@@ -29,6 +29,40 @@ from .snapshot import resolve_ref_target
 from .state_store import ProfileStateStore
 
 
+def clamp_box_to_viewport(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    viewport_w: float,
+    viewport_h: float,
+    *,
+    margin: float = 4.0,
+) -> tuple[float, float, float, float]:
+    """Clamp a partially clipped element box strictly into the visible viewport so jitter never misses."""
+    if viewport_w <= margin * 2 or viewport_h <= margin * 2 or width <= 0 or height <= 0:
+        return (round(x, 1), round(y, 1), round(width, 1), round(height, 1))
+    left = max(margin, x - width / 2.0)
+    top = max(margin, y - height / 2.0)
+    right = min(viewport_w - margin, x + width / 2.0)
+    bottom = min(viewport_h - margin, y + height / 2.0)
+    vis_w = right - left
+    vis_h = bottom - top
+    if vis_w >= 8.0 and vis_h >= 8.0:
+        return (
+            round(left + vis_w / 2.0, 1),
+            round(top + vis_h / 2.0, 1),
+            round(vis_w, 1),
+            round(vis_h, 1),
+        )
+    return (
+        round(max(margin, min(viewport_w - margin, x)), 1),
+        round(max(margin, min(viewport_h - margin, y)), 1),
+        0.0,
+        0.0,
+    )
+
+
 class ActionExecutor:
     """Executes coordinate-based natural CDP actions while persisting cursor & pacing state."""
 
@@ -177,10 +211,16 @@ class ActionExecutor:
                 active_target_id=session.tab_id,
                 live_fence=live_fence,
             )
-            x = elem.bounds.center_x
-            y = elem.bounds.center_y
-            width = elem.bounds.width
-            height = elem.bounds.height
+            vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
+            vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
+            x, y, width, height = clamp_box_to_viewport(
+                elem.bounds.center_x,
+                elem.bounds.center_y,
+                elem.bounds.width,
+                elem.bounds.height,
+                vp_w,
+                vp_h,
+            )
             resolved_ref = elem.ref
         elif x is None or y is None:
             raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
@@ -302,10 +342,16 @@ class ActionExecutor:
                 active_target_id=session.tab_id,
                 live_fence=live_fence,
             )
-            x = elem.bounds.center_x
-            y = elem.bounds.center_y
-            width = elem.bounds.width
-            height = elem.bounds.height
+            vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
+            vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
+            x, y, width, height = clamp_box_to_viewport(
+                elem.bounds.center_x,
+                elem.bounds.center_y,
+                elem.bounds.width,
+                elem.bounds.height,
+                vp_w,
+                vp_h,
+            )
             resolved_ref = elem.ref
         if (x is None) != (y is None):
             raise InvalidArgsError("Both --x and --y must be provided together when focusing before typing.")
@@ -501,10 +547,16 @@ class ActionExecutor:
                 active_target_id=session.tab_id,
                 live_fence=live_fence,
             )
-            x = elem.bounds.center_x
-            y = elem.bounds.center_y
-            width = elem.bounds.width
-            height = elem.bounds.height
+            vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
+            vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
+            x, y, width, height = clamp_box_to_viewport(
+                elem.bounds.center_x,
+                elem.bounds.center_y,
+                elem.bounds.width,
+                elem.bounds.height,
+                vp_w,
+                vp_h,
+            )
             resolved_ref = elem.ref
         if (x is None) != (y is None):
             raise InvalidArgsError("Both --x and --y must be provided together when targeting a scroll box.")

@@ -168,13 +168,38 @@ class SnapshotPayload(BaseModel):
     elements: list[SnapshotElement] = Field(default_factory=list)
 
 
+class RecipeAnchor(BaseModel):
+    """Deterministic AX semantic anchor used by batch `match` and Stage 3 recipes (never fragile blind pixel coords)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = ""
+    name: str = ""
+    name_contains: str = ""
+    nth: int | None = None
+    allow_disabled: bool = False
+
+
 class BatchStep(BaseModel):
     """Single validated step inside a multi-step `oone-browser batch` payload."""
 
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["snapshot", "click", "type", "key", "scroll", "wait", "screenshot", "status"]
+    op: Literal[
+        "snapshot",
+        "read",
+        "assert_text",
+        "wait_text",
+        "click",
+        "type",
+        "key",
+        "scroll",
+        "wait",
+        "screenshot",
+        "status",
+    ]
     ref: str | None = None
+    match: RecipeAnchor | None = None
     x: float | None = None
     y: float | None = None
     width: float = 0.0
@@ -192,11 +217,19 @@ class BatchStep(BaseModel):
     delta_y: float | None = Field(default=None, validation_alias=AliasChoices("delta_y", "dy"))
     steps: int | None = None
     seconds: float | None = None
+    timeout: float | None = None
     reading_chars: int | None = None
     cooldown: bool = False
     dry_run: bool = False
     clip: str | dict[str, Any] | None = None
+    region: str | dict[str, Any] | None = None
+    document_coords: bool = False
     full_page: bool = False
+    max_chars: int = 4000
+    contains: str | list[str] | None = None
+    not_contains: str | list[str] | None = None
+    gone: str | list[str] | None = None
+    case_sensitive: bool = False
     image_format: Literal["png", "jpeg"] = Field(
         default="jpeg", validation_alias=AliasChoices("image_format", "format")
     )
@@ -222,18 +255,6 @@ class BatchStepResult(BaseModel):
     data: dict[str, Any] | None = None
     error: ErrorPayload | None = None
     elapsed_ms: int = 0
-
-
-class RecipeAnchor(BaseModel):
-    """Deterministic AX semantic anchor used by Stage 3 recipes (never fragile blind pixel coords)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    role: str = ""
-    name: str = ""
-    name_contains: str = ""
-    nth: int | None = None
-    allow_disabled: bool = False
 
 
 class RecipeStep(BaseModel):

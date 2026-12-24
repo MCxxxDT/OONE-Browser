@@ -44,6 +44,7 @@ from .models import (
     WindowVisibilityState,
 )
 from .overlay import OverlayManager, is_auto_overlay_enabled
+from .page_read import read_page_text
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo
 from .recipes import (
@@ -657,6 +658,52 @@ class BrowserService:
             port=port,
         )
 
+    async def read(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        region: str | dict[str, Any] | None = None,
+        full_page: bool = False,
+        max_chars: int = 4000,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+    ) -> CommandResponse:
+        """Read clean visible text from a CSS viewport region or page without Runtime.enable or screenshots."""
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="read")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (_store, _state, host, session, own):
+                vis, (page_count, win_count), data = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                    read_page_text(
+                        session,
+                        region=region,
+                        full_page=full_page,
+                        max_chars=max_chars,
+                    ),
+                )
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="read",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
     async def screenshot(
         self,
         *,
@@ -664,6 +711,7 @@ class BrowserService:
         cdp_http: str | None = None,
         port: int | None = None,
         clip: str | dict[str, Any] | None = None,
+        document_coords: bool = False,
         full_page: bool = False,
         image_format: ImageFormat = "png",
         quality: int | None = None,
@@ -688,6 +736,7 @@ class BrowserService:
                     session,
                     self._paths.screenshots_dir(profile),
                     clip=clip,
+                    document_coords=document_coords,
                     full_page=full_page,
                     image_format=image_format,
                     quality=quality,

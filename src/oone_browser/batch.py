@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 import json
 from pathlib import Path
@@ -15,14 +16,18 @@ from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_mapping, redact_text
 from .core.transport import RawCdpSession
 from .core.window_host import ChromeWindowHost
-from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import (
     BatchStep,
     BatchStepResult,
     ErrorPayload,
     OwnershipMode,
+    RecipeAnchor,
+    SnapshotElement,
     WindowVisibilityState,
 )
+from .page_read import assert_page_text, read_page_text, wait_for_page_text
+from .recipes import resolve_anchor_in_snapshot, validate_anchor_has_selector
 from .screenshot import capture_screenshot
 from .session_manager import read_sanitized_page_info
 from .snapshot import capture_ax_snapshot, serialize_snapshot_output
@@ -71,6 +76,60 @@ def parse_batch_steps(
     return validated
 
 
+async def _resolve_batch_match_element(
+    session: RawCdpSession,
+    store: ProfileStateStore,
+    anchor: RecipeAnchor,
+    *,
+    include_offscreen: bool,
+    max_elements: int,
+    wait_seconds: float,
+    clock: Clock,
+) -> SnapshotElement:
+    """Resolve a semantic `match` anchor in-batch, polling briefly for newly revealed controls."""
+    validate_anchor_has_selector(anchor, context="batch step match")
+    budget = max(0.0, float(wait_seconds))
+    deadline = float(clock.monotonic()) + budget
+    wall_elapsed = 0.0
+    last_reason = "anchor_not_found"
+    last_count = 0
+
+    while True:
+        pages = await session.get_page_targets()
+        snap = await capture_ax_snapshot(
+            session,
+            interactive_only=True,
+            include_offscreen=include_offscreen,
+            max_elements=max_elements,
+            page_tab_count=len(pages),
+            clock=clock,
+        )
+        store.save_snapshot(snap)
+        elem, reason, count = resolve_anchor_in_snapshot(snap, anchor)
+        if elem is not None:
+            return elem
+        last_reason = reason
+        last_count = count
+        if reason in {"anchor_ambiguous", "anchor_disabled"} or budget <= 0.0:
+            break
+        if float(clock.monotonic()) >= deadline or wall_elapsed >= budget:
+            break
+        before = float(clock.monotonic())
+        await asyncio.sleep(0.18)
+        if float(clock.monotonic()) <= before:
+            wall_elapsed += 0.18
+
+    raise TargetNotFoundError(
+        f"Semantic match failed ({last_reason}, matches={last_count}) for {anchor.model_dump(exclude_defaults=True)}.",
+        code=ErrorCode.STALE_TARGET,
+        details={
+            "reason": last_reason,
+            "match_count": last_count,
+            "match": anchor.model_dump(exclude_defaults=True),
+        },
+    )
+
+
 async def execute_batch_on_session(
     session: RawCdpSession,
     store: ProfileStateStore,
@@ -115,14 +174,64 @@ async def execute_batch_on_session(
                 )
                 store.save_snapshot(snap)
                 step_data = serialize_snapshot_output(snap, include_elements=step.include_elements)
+            elif step.op == "read":
+                step_data = await read_page_text(
+                    session,
+                    region=step.region if step.region is not None else step.clip,
+                    full_page=step.full_page,
+                    max_chars=step.max_chars,
+                )
+            elif step.op == "assert_text":
+                step_data = await assert_page_text(
+                    session,
+                    contains=step.contains,
+                    not_contains=step.not_contains,
+                    region=step.region if step.region is not None else step.clip,
+                    full_page=step.full_page,
+                    case_sensitive=step.case_sensitive,
+                )
+            elif step.op == "wait_text":
+                wait_to = (
+                    float(step.timeout)
+                    if step.timeout is not None
+                    else float(step.seconds)
+                    if step.seconds is not None
+                    else 5.0
+                )
+                step_data = await wait_for_page_text(
+                    session,
+                    contains=step.contains,
+                    gone=step.gone,
+                    region=step.region if step.region is not None else step.clip,
+                    full_page=step.full_page,
+                    case_sensitive=step.case_sensitive,
+                    timeout=wait_to,
+                    clock=clk,
+                )
             elif step.op == "click":
+                eff_ref = step.ref
+                matched_name = ""
+                if step.match is not None:
+                    if step.ref is not None or step.x is not None or step.y is not None:
+                        raise InvalidArgsError("Batch click: provide only one of `match`, `ref`, or `(x, y)`.")
+                    matched = await _resolve_batch_match_element(
+                        session,
+                        store,
+                        step.match,
+                        include_offscreen=step.include_offscreen,
+                        max_elements=step.max_elements,
+                        wait_seconds=float(step.timeout if step.timeout is not None else 2.0),
+                        clock=clk,
+                    )
+                    eff_ref = matched.ref
+                    matched_name = matched.name
                 step_data, paced_wait, pacing_info = await executor.click(
                     session,
                     store,
                     profile=profile,
                     x=step.x,
                     y=step.y,
-                    ref=step.ref,
+                    ref=eff_ref,
                     width=step.width,
                     height=step.height,
                     button=step.button,
@@ -133,9 +242,27 @@ async def execute_batch_on_session(
                     visibility=visibility,
                     ownership=ownership,
                 )
+                if matched_name:
+                    step_data["matched_name"] = matched_name
             elif step.op == "type":
                 if step.text is None:
                     raise InvalidArgsError(f"Batch step #{idx} (type) requires 'text'.")
+                eff_ref = step.ref
+                matched_name = ""
+                if step.match is not None:
+                    if step.ref is not None or step.x is not None or step.y is not None:
+                        raise InvalidArgsError("Batch type: provide only one of `match`, `ref`, or `(x, y)`.")
+                    matched = await _resolve_batch_match_element(
+                        session,
+                        store,
+                        step.match,
+                        include_offscreen=step.include_offscreen,
+                        max_elements=step.max_elements,
+                        wait_seconds=float(step.timeout if step.timeout is not None else 2.0),
+                        clock=clk,
+                    )
+                    eff_ref = matched.ref
+                    matched_name = matched.name
                 step_data, paced_wait, pacing_info = await executor.type_text(
                     session,
                     store,
@@ -143,7 +270,7 @@ async def execute_batch_on_session(
                     text=step.text,
                     x=step.x,
                     y=step.y,
-                    ref=step.ref,
+                    ref=eff_ref,
                     width=step.width,
                     height=step.height,
                     clear_first=step.clear_first,
@@ -153,6 +280,8 @@ async def execute_batch_on_session(
                     visibility=visibility,
                     ownership=ownership,
                 )
+                if matched_name:
+                    step_data["matched_name"] = matched_name
             elif step.op == "key":
                 if not step.key:
                     raise InvalidArgsError(f"Batch step #{idx} (key) requires 'key'.")
@@ -170,6 +299,20 @@ async def execute_batch_on_session(
             elif step.op == "scroll":
                 if step.delta_y is None:
                     raise InvalidArgsError(f"Batch step #{idx} (scroll) requires 'delta_y'.")
+                eff_ref = step.ref
+                if step.match is not None:
+                    if step.ref is not None or step.x is not None or step.y is not None:
+                        raise InvalidArgsError("Batch scroll: provide only one of `match`, `ref`, or `(x, y)`.")
+                    matched = await _resolve_batch_match_element(
+                        session,
+                        store,
+                        step.match,
+                        include_offscreen=step.include_offscreen,
+                        max_elements=step.max_elements,
+                        wait_seconds=float(step.timeout if step.timeout is not None else 2.0),
+                        clock=clk,
+                    )
+                    eff_ref = matched.ref
                 step_data, paced_wait, pacing_info = await executor.scroll(
                     session,
                     store,
@@ -177,7 +320,7 @@ async def execute_batch_on_session(
                     delta_y=step.delta_y,
                     x=step.x,
                     y=step.y,
-                    ref=step.ref,
+                    ref=eff_ref,
                     width=step.width,
                     height=step.height,
                     steps=step.steps,
@@ -202,6 +345,7 @@ async def execute_batch_on_session(
                     session,
                     screenshots_dir,
                     clip=step.clip,
+                    document_coords=step.document_coords,
                     full_page=step.full_page,
                     image_format=step.image_format,
                     quality=step.quality,
@@ -265,8 +409,8 @@ async def execute_batch_on_session(
                     elapsed_ms=int((time.monotonic() - step_t0) * 1000),
                 )
             )
-            # Always flush remaining steps on stop_on_error OR stale-page fence breach (never fire blind clicks).
-            if stop_on_error or exc.code == ErrorCode.STALE_TARGET:
+            # Always flush remaining steps on stop_on_error, stale-page fence breach, or failed text assertion.
+            if stop_on_error or exc.code in {ErrorCode.STALE_TARGET, ErrorCode.ASSERTION_FAILED}:
                 nack_reason = exc.code.value
                 for rem_idx in range(idx + 1, len(steps)):
                     aborted_queue_count += 1

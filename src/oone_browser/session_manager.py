@@ -1187,6 +1187,9 @@ class SessionManager:
         )
         async with self.make_session(target_http) as session:
             attached_id = await session.attach_target_id(target_id)
+            # Wake Chrome's tab compositor inside the tab strip so subsequent screenshots/reads never stall.
+            with suppress(Exception):
+                await session.activate_tab()
             page_info = await read_sanitized_page_info(session)
             visibility = await host.async_get_window_visibility_state(session=session)
 
