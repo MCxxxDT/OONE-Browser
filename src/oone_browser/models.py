@@ -202,6 +202,7 @@ class BatchStep(BaseModel):
     out_path: str | None = Field(default=None, validation_alias=AliasChoices("out_path", "out"))
     interactive_only: bool = True
     include_offscreen: bool = False
+    include_elements: bool = False
     max_elements: int = 120
     pace: PaceMode = "auto"
 

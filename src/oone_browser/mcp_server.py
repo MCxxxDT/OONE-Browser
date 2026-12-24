@@ -153,6 +153,7 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
         port: int | None = None,
         interactive_only: bool = True,
         include_offscreen: bool = False,
+        include_elements: bool = False,
         max_elements: int = 120,
         on_pause: PauseBehavior = "wait",
     ) -> dict[str, Any]:
@@ -163,6 +164,7 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
                 port=port,
                 interactive_only=interactive_only,
                 include_offscreen=include_offscreen,
+                include_elements=include_elements,
                 max_elements=max_elements,
                 on_pause=on_pause,
             )

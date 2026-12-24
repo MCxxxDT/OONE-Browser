@@ -62,8 +62,8 @@
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `oone-browser snapshot [--all] [--include-offscreen] [--max-elements 120]` | 零 `Runtime.enable` 紧凑 AX 树快照，生成 `@eN` 编号与精确 CSS 包围盒并缓存至 `state.db` |
-| `oone-browser click/type/scroll --ref @eN` | 按最新快照 `@eN` 精确包围盒执行拟人贝塞尔物理操作（自动带框内微抖动并同步驱动原生光标覆盖层） |
+| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | 零 `Runtime.enable` 紧凑 AX 树快照，生成 `@eN` 文本列表并持久化精确 CSS 包围盒至 `state.db`（默认省略冗长 `elements` 明细数组再省 ~90% Token，需要时加 `--include-elements`） |
+| `oone-browser click/type/scroll --ref eN` | 按最新快照编号执行拟人贝塞尔物理操作（自动带框内微抖动并同步驱动原生光标覆盖层；Windows PowerShell 中请写 `--ref e3` 或单引号 `'@e3'`，勿裸写 `@e3`） |
 | `oone-browser batch --stdin \| --steps <json> \| --steps-file <path> [--continue-on-error]` | 单进程、单 WebSocket、单互斥锁顺序执行多步动作流（支持中途被人工接管秒停并等待恢复） |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 跨平台本地轻守护（macOS/Linux 用 `0600` Unix Domain Socket，Windows 用 `127.0.0.1` 随机端口+令牌） |
 | `oone-browser overlay start \| status \| stop [--no-click-takeover]` | Windows / macOS 原生零 DOM 注入可视化覆盖层（发光蓝边、移动光标标签、可拖动「接管 / 交回 Agent / 终止任务」胶囊、一碰即停；`start` 时桌面端自动启用，可用 `--no-overlay` 关闭） |

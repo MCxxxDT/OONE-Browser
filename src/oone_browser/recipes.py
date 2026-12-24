@@ -42,7 +42,7 @@ from .models import (
 )
 from .paths import BrowserPaths, validate_profile_name
 from .session_manager import read_sanitized_page_info
-from .snapshot import capture_ax_snapshot
+from .snapshot import capture_ax_snapshot, serialize_snapshot_output
 from .state_store import ProfileStateStore
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
@@ -530,7 +530,7 @@ async def execute_recipe_on_session(
                     "total_steps": len(recipe.steps),
                     "results": [o.model_dump() for o in outcomes],
                     "remaining_steps": _remaining_steps_summary(recipe, idx),
-                    "current_snapshot": snap.model_dump(),
+                    "current_snapshot": serialize_snapshot_output(snap, include_elements=False),
                     "page_tab_count": len(await session.get_page_targets()),
                     "window_count": await host.async_count_visible_windows(session=session),
                     "new_tabs_opened": all_new_tabs,

@@ -37,6 +37,11 @@ class _JsonArgumentParser(argparse.ArgumentParser):
     """ArgumentParser raising InvalidArgsError instead of printing raw usage text to stderr."""
 
     def error(self, message: str) -> None:  # type: ignore[override]
+        if "--ref" in message and "expected one argument" in message:
+            message = (
+                f"{message}. Hint: In PowerShell, bare `@e1` is expanded as a splat variable; "
+                "pass `--ref e1` (without `@`) or single-quoted `--ref '@e1'`."
+            )
         raise InvalidArgsError(message)
 
 
@@ -137,6 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_snap.add_argument("--all", dest="include_all", action="store_true", help="Include non-interactive structural nodes")
     p_snap.add_argument("--include-offscreen", action="store_true", help="Include elements outside current viewport")
+    p_snap.add_argument(
+        "--include-elements",
+        action="store_true",
+        help="Include full verbose JSON elements array in output (omitted by default to save ~90% tokens)",
+    )
     p_snap.add_argument("--max-elements", type=int, default=120, help="Maximum elements to return (1-500)")
 
     p_shot = sub.add_parser("screenshot", parents=[sub_common], help="Capture viewport, clipped, or full-page screenshot")
@@ -545,6 +555,7 @@ async def execute_cli_args(
                 "port": args.port,
                 "interactive_only": not bool(args.include_all),
                 "include_offscreen": bool(args.include_offscreen),
+                "include_elements": bool(args.include_elements),
                 "max_elements": int(args.max_elements),
                 "on_pause": on_pause,
                 "pause_wait_timeout": pause_wait_timeout,

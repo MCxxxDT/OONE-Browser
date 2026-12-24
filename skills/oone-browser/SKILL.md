@@ -28,8 +28,9 @@ metadata:
 2. **严禁站内“非点击式 URL 新开标签页”**：
    - 进入目标网站后，**严禁使用 `navigate --new-tab` 或直接 URL 瞬移方式凭空新开第 2 个标签页**（无点击手势、无来源页 `Referer`，极易触发强风控异常检测；工具默认已硬拦截 `NEW_TAB_BLOCKED`）。
    - 站内切换页面一律像真人一样点击页面里的导航、按钮或链接；每次交互后留意返回元数据中的 `page_tab_count` 与 `new_tabs_opened`。
-3. **优先 `snapshot` + `--ref @eN`（省 60%–80% Token、治密集控件点偏），视觉截屏按需局部裁剪**：
-   - 常规表单、日期选择器、下拉框与按钮定位，优先执行 `oone-browser snapshot` 获取超短 `@eN` 编号与精准包围盒，再用 `click --ref @eN` / `type --ref @eN` 执行**带安全框内抖动的拟人物理点击**（禁止对密集按钮滥用 `--no-jitter` 反复点同一像素）。
+3. **优先 `snapshot` + `--ref eN`（省 80%–90% Token、治密集控件点偏），视觉截屏按需局部裁剪**：
+   - 常规表单、日期选择器、下拉框与按钮定位，优先执行 `oone-browser snapshot` 获取超短 `@eN` 文本快照（默认省略冗余明细数组以极度省 Token，完整坐标已持久化到本地供 `--ref` 检索；程序需要详细数组时可传 `--include-elements`），再用 `click --ref eN` / `type --ref eN` 执行**带安全框内抖动的拟人物理点击**（禁止对密集按钮滥用 `--no-jitter` 反复点同一像素）。
+   - **Windows PowerShell 防踩坑**：PowerShell 会将裸写的 `@e3` 当成变量展开吃掉，命令行一律优先写 `--ref e3`（省略 `@`）或加单引号 `--ref '@e3'`。
    - 遇到 Canvas、验证码、图文排版确认或无语义控件时，再调用 `oone-browser screenshot`（二次核验优先用 `--clip x,y,width,height --format jpeg --quality 85`）。
    - 连续填表等多步逻辑动作优先打包为一次 `oone-browser batch --stdin`，减少多轮对话上下文重复发送与进程冷启。
 4. **遵守自然人机节拍与结果复核**：
@@ -62,11 +63,11 @@ oone-browser status
 oone-browser tabs
 oone-browser tab <target_id>
 
-# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人交互（省 Token、精准命中）
+# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人交互（省 Token、精准命中；PowerShell 下写 e3 或 '@e3' 防 @ 展开）
 oone-browser snapshot
-oone-browser click --ref @e3
-"需要输入的文本" | oone-browser type --stdin --ref @e2 --clear
-oone-browser scroll --dy 500 --ref @e1
+oone-browser click --ref e3
+"需要输入的文本" | oone-browser type --stdin --ref e2 --clear
+oone-browser scroll --dy 500 --ref e1
 
 # 4. 单进程多步批执行（一轮对话完成多步表单）
 '[{"op":"snapshot"},{"op":"click","ref":"@e1"},{"op":"wait","seconds":1.0}]' | oone-browser batch --stdin

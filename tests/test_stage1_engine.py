@@ -285,10 +285,12 @@ async def test_ax_snapshot_ref_actions_new_tab_detection_and_zero_jitter_warning
         )
         await svc.start()
 
-        # 1. Capture compact AX snapshot (filters offscreen node 104, redacts email in node 103).
+        # 1. Capture compact AX snapshot (filters offscreen node 104, redacts email in node 103,
+        #    and omits redundant `elements` JSON array by default to save ~90% tokens).
         snap_res, snap_code = await execute_cli_args(["snapshot"], service=svc)
         assert snap_res.ok is True and snap_code == 0
         assert snap_res.data is not None
+        assert "elements" not in snap_res.data
         assert snap_res.data["element_count"] == 3
         assert snap_res.data["offscreen_count"] == 1
         assert "1 offscreen" in snap_res.data["text"]
@@ -297,6 +299,16 @@ async def test_ax_snapshot_ref_actions_new_tab_detection_and_zero_jitter_warning
         assert '@e1 button "保存简历"' in snap_res.data["text"]
         assert '@e2 textbox "项目名称"' in snap_res.data["text"]
         assert "Offscreen Button" not in snap_res.data["text"]
+
+        # Opt-in --include-elements returns full structured elements array when requested.
+        snap_full, full_code = await execute_cli_args(["snapshot", "--include-elements"], service=svc)
+        assert snap_full.ok is True and full_code == 0
+        assert snap_full.data is not None and len(snap_full.data["elements"]) == 3
+
+        # Missing --ref value (e.g. PowerShell splat on bare @e1) returns self-correcting hint.
+        bad_ref, bad_ref_code = await execute_cli_args(["click", "--ref"], service=svc)
+        assert bad_ref.ok is False and bad_ref_code == 2
+        assert bad_ref.error is not None and "PowerShell" in bad_ref.error.message
 
         # 2. Click by @e1 resolves exact bounds (600,420,96,36 -> center 648,438) and detects click-opened tab!
         fake_browser.open_new_tab_on_next_click = "https://example.invalid/clicked-detail"

@@ -361,6 +361,17 @@ async def capture_ax_snapshot(
     )
 
 
+def serialize_snapshot_output(
+    payload: SnapshotPayload,
+    *,
+    include_elements: bool = False,
+) -> dict[str, Any]:
+    """Return token-efficient snapshot dict (omitting redundant `elements` array by default)."""
+    if include_elements:
+        return payload.model_dump()
+    return payload.model_dump(exclude={"elements"})
+
+
 def normalize_ref_token(ref: str) -> str:
     clean = str(ref or "").strip()
     if not clean:

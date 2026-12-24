@@ -39,9 +39,9 @@ uv run oone-browser start --url "https://example.com"
 # 2. 纯只读查看状态（含可见性、脱敏 URL、视口尺寸、page_tab_count 与 window_count）
 uv run oone-browser status
 
-# 3. 零 Runtime.enable 紧凑语义快照 + @eN 拟人点击（省 Token、高精准）
+# 3. 零 Runtime.enable 紧凑语义快照 + 编号拟人点击（默认去重极省 Token；PowerShell 下写 e1 或 '@e1'）
 uv run oone-browser snapshot
-uv run oone-browser click --ref @e1
+uv run oone-browser click --ref e1
 
 # 4. 单进程多步批执行（支持同批内串联 snapshot -> click/type/scroll）
 '[{"op":"snapshot"},{"op":"scroll","dy":320},{"op":"status"}]' | uv run oone-browser batch --stdin

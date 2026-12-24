@@ -54,7 +54,7 @@ from .recipes import (
 )
 from .screenshot import ImageFormat, capture_screenshot
 from .session_manager import DEFAULT_USER_PROBE_PORTS, SessionManager, read_sanitized_page_info
-from .snapshot import capture_ax_snapshot
+from .snapshot import capture_ax_snapshot, serialize_snapshot_output
 from .state_store import CrossProcessFileLock, ProfileStateStore
 from .watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
 
@@ -607,6 +607,7 @@ class BrowserService:
         port: int | None = None,
         interactive_only: bool = True,
         include_offscreen: bool = False,
+        include_elements: bool = False,
         max_elements: int = 120,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
@@ -631,7 +632,7 @@ class BrowserService:
                     clock=self._clock,
                 )
                 store.save_snapshot(payload)
-                data = payload.model_dump()
+                data = serialize_snapshot_output(payload, include_elements=include_elements)
                 self._push_overlay_viewport(profile, data.get("viewport"))
                 self._overlay.notify_action(profile, "snapshot", label="正在识别页面")
                 data["page_tab_count"] = page_count
@@ -1451,7 +1452,11 @@ class BrowserService:
                         "page_changed_during_takeover": page_changed,
                         "before_takeover_page": before_page,
                         "current_page": after_page,
-                        "current_snapshot": fresh_snap.model_dump() if fresh_snap is not None else None,
+                        "current_snapshot": (
+                            serialize_snapshot_output(fresh_snap, include_elements=False)
+                            if fresh_snap is not None
+                            else None
+                        ),
                         "page_tab_count": int(after_page.get("page_tab_count") or 0),
                         "window_count": int(after_page.get("window_count") or 0),
                         "recommended_action": "agent_reassess_before_continuing",

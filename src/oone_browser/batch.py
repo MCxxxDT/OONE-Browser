@@ -25,7 +25,7 @@ from .models import (
 )
 from .screenshot import capture_screenshot
 from .session_manager import read_sanitized_page_info
-from .snapshot import capture_ax_snapshot
+from .snapshot import capture_ax_snapshot, serialize_snapshot_output
 from .state_store import ProfileStateStore
 
 
@@ -112,7 +112,7 @@ async def execute_batch_on_session(
                     clock=clk,
                 )
                 store.save_snapshot(snap)
-                step_data = snap.model_dump()
+                step_data = serialize_snapshot_output(snap, include_elements=step.include_elements)
             elif step.op == "click":
                 step_data, paced_wait, pacing_info = await executor.click(
                     session,
