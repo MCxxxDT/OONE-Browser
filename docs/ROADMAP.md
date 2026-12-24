@@ -73,6 +73,11 @@
 - [x] **代码健康度与自动化架构门禁（Issue #15）**：全仓 `ruff F401` 未用导入由 55 处清零至 0，`except Exception` 宽泛捕获由 82 处压降到 19 处；新增零依赖门禁脚本 `scripts/check_architecture.py` 并纳入三平台 CI 自动化单测，强制约束分层依赖方向、单文件行数预算、异常上限与 McCabe C901 圈复杂度棘轮。
 - [x] **增量快照（`snapshot --since <snapshot_id|last>`）与批处理引导（Issue #16）**：新增 `src/oone_browser/snapshot_delta.py` 与 SQLite 快照滚动历史，同页 SPA 局部变更保持既有 `@eN` 稳定并仅回传新增/变化/消失控件（72 控件页增量回传约 1,426 B / ~356 词元，比紧凑快照再省 69%、比全量省 94.4%，换页或未知 ID 自动安全回退全量）；支持在 `batch` 内直接调用并更新 Skill 批编排引导。
 - [x] **CDP 暴露面专题文档与公开五指标跑分报告（Issue #14 + #12）**：新增 `docs/CDP_EXPOSURE_AND_STEALTH.md` 透明列明全部允许/禁用 CDP 协议面与暴露边界，升级五指标基准纳入增量快照对比并发布公开跑分报告 `benchmarks/RESULTS.md`。
+- [x] **全量工程质量加固、CLI 极速启动与真实 Chrome 无头 E2E 闭环（Issue #17、#19、#20）**：
+  - 修复 `snapshot --help` argparse `%` 崩溃（Issue #17）与 `daemon.py` 3 处 `F821` 缺失导入缺陷，全仓接入 CI `ruff check --select F,E4,E7,E9,W` 静态正确性门禁；
+  - 拆分清零全仓全部 25 个 McCabe `C901 > 15` 复杂度热点与全部超 800 行大模块（全仓 62 个模块均 `<= 800` 行、`C901 <= 15`、`except Exception <= 15/18`，清零全部历史宽容上限）；
+  - 延迟 `cli.py` 顶层 `asyncio` 导入并新增纯标准库同步守护转发客户端 `daemon_client.py`（跳过 `asyncio`/`pydantic` 热转发且完整保留 Issue #3 非幂等防重跑语义），CLI 模块冷导入提速约 62%、`--version` 提速约 41%；
+  - 新增可选真实 Chromium 无头端到端冒烟套件 `tests/e2e/test_real_chrome_e2e.py`（默认离线 `pytest` 自动跳过，支持 `--run-e2e` / `OONE_RUN_E2E=1`）及每周定时/手动触发工作流 `.github/workflows/e2e-chromium.yml`。
 - [ ] **后续演进**：30 秒实机演示 GIF 与可选 PyPI 发包（#9）、内置多标签工作区编排、Linux 原生状态提示条。
 
 ---

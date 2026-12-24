@@ -14,7 +14,7 @@ Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a C
 ## Why OONE
 
 - **Your browser, your login state.** No new browser to adopt, no profile migration, no `--enable-automation` flag (`navigator.webdriver === false`), no crash-restore bubbles.
-- **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — glowing border, agent cursor, control capsule (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page and is excluded from screen capture so vision models don't see themselves. Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
+- **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — glowing border, agent cursor, control capsule (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page and is excluded from screen capture so vision models don't see themselves (Linux currently degrades gracefully without a native OS overlay while keeping full CLI/MCP/CDP/daemon functionality). Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
 - **Compact & incremental semantic snapshots.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel`, zero `Runtime.enable`, isolated-world execution. `@eN` refs with bounding boxes, page-generation fence, credential/URL redaction, and **`snapshot --since <snapshot_id|last>`** incremental delta mode that keeps `@eN` refs stable across SPA updates (cutting 72-element follow-up observations to ~356 tokens, -69% vs compact / -94% vs verbose). `read` extracts visible text in milliseconds instead of screenshot-and-OCR loops.
 - **Deterministic replay with a gate.** `recipe` replays frequent flows at **0 tokens** using semantic anchors and parameters, with strict start-URL/anchor preconditions. Before an irreversible step (submit, pay, delete) it **stops and waits for you**. If the site changed, it stops and hands the agent a fresh snapshot to self-heal instead of blindly running the old plan.
 - **Human-paced input.** Natural mouse trajectories, typing cadence with breathing pauses, anti-multi-window and non-click new-tab guards (`NEW_TAB_BLOCKED`) to avoid tripping risk controls.
@@ -116,7 +116,7 @@ If you need a debugger, use Chrome DevTools MCP. If you need parallel task works
 
 ## Status
 
-Actively developed (`v0.10.0`); CI runs the full offline test suite and architecture health gate on Windows, macOS, and Ubuntu. Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
+Actively developed (`v0.10.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
 ## License
 

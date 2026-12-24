@@ -39,18 +39,29 @@
 
 ---
 
-## Architecture Health Metrics (`v0.10.0`, Issue #15)
+## Architecture Health & Quality Metrics (Issue #15, #17, #19, #20)
 
-Verified automatically in CI via `python scripts/check_architecture.py` and `ruff`:
+Verified automatically in CI via `python scripts/check_architecture.py` and `ruff check --select F,E4,E7,E9,W`:
 
-| Health Metric | `v0.9.0` Baseline | `v0.10.0` Actual | Budget Gate |
+| Health Metric | `v0.9.0` Baseline | `v0.10.0` | Current (Full Optimization) | Strict Budget Gate |
+| :--- | :---: | :---: | :---: | :---: |
+| `service.py` facade size | 1,775 lines | ~345 lines | **~345 lines** (-80.5%) | `<= 800` lines |
+| Max single module size (`src/`) | 1,775 lines | 1,503 lines | **798 lines** (62 modules, 0 legacy caps) | `<= 800` lines |
+| Functions exceeding McCabe `C901 > 15` | 29 | 25 (ratcheted) | **0** (`max_c901 = 15`, 0 legacy caps) | `0` |
+| `platform/` -> `core/` reverse imports | 3 files | 0 (acyclic) | **0** (acyclic) | `0` |
+| Broad `except Exception` catches (`src/`) | 82 | 19 | **15** (-81.7%) | `<= 18` |
+| `ruff` correctness (`F,E4,E7,E9,W`, repo-wide) | 55+ | 3 `F821` in `daemon.py` | **0** (enforced in CI) | `0` |
+
+### CLI Cold-Start & Warm Daemon Fast-Path (Linux x86_64, Python 3.12.16)
+
+Measured on Linux (`Linux-6.18.65-x86_64`, Python `3.12.16`, 5 runs) after deferring eager `asyncio` import in `cli.py` and adding stdlib-only synchronous socket RPC forwarding in `daemon_client.py`:
+
+| Metric | Before Optimization | After Optimization | Delta |
 | :--- | :---: | :---: | :---: |
-| `service.py` facade size | 1,775 lines | **~345 lines** (-80.5%) | `<= 800` lines |
-| `core/window_host.py` size | 1,116 lines | **~970 lines** | `<= 990` lines |
-| `platform/` -> `core/` reverse imports | 3 files | **0** (acyclic) | `0` |
-| Broad `except Exception` catches (`src/`) | 82 | **19** (-76.8%) | `<= 35` |
-| `ruff F401` unused imports (`src/` + `tests/`) | 55 | **0** | `0` |
-| New functions exceeding McCabe C901 > 15 | — | **0** | `0` (ratcheted) |
+| `import oone_browser.cli` (subprocess) | 191.2 ms | **72.5 ms** (skips `asyncio`/`pydantic`/`httpx`/`websockets`) | **-62%** |
+| `oone-browser --version` (p50, 5 runs) | 169.0 ms | **99.6 ms** (min `97.3 ms`, p95 `106.9 ms`) | **-41%** |
+| `import oone_browser` (p50, 5 runs) | — | **46.8 ms** (min `46.1 ms`) | lazy |
+| Real headless Chrome 158 E2E smoke suite (`tests/e2e/`) | — | **2/2 suites passed** (`~8.7 s`, zero external network) | opt-in CI |
 
 ---
 
@@ -63,6 +74,12 @@ uv run python benchmarks/run_benchmark.py --offline --runs 5
 # Machine-readable JSON for cross-version tracking
 uv run python benchmarks/run_benchmark.py --offline --runs 5 --json
 
-# Architecture health & dependency-direction gate
+# Architecture health, complexity & dependency-direction gate
 uv run python scripts/check_architecture.py
+
+# Static correctness lint gate (matches CI)
+uvx ruff check --select F,E4,E7,E9,W src tests scripts benchmarks
+
+# Opt-in real headless Chromium E2E smoke suite (requires local Chrome/Chromium)
+OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/
 ```

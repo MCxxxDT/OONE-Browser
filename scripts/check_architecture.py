@@ -23,53 +23,14 @@ SRC_ROOT = REPO_ROOT / "src" / "oone_browser"
 
 DEFAULT_MAX_FILE_LINES = 800
 SERVICE_FACADE_MAX_LINES = 800
-MAX_BROAD_EXCEPT_COUNT = 35
+MAX_BROAD_EXCEPT_COUNT = 18
 DEFAULT_MAX_COMPLEXITY = 15
 
-# Explicit ratchet ceilings for pre-existing large modules (must only shrink over time).
-LEGACY_FILE_LINE_CAPS: dict[str, int] = {
-    "overlay/windows_overlay.py": 1520,
-    "session_manager.py": 1410,
-    "core/window_host.py": 990,
-    "recipes.py": 980,
-    "core/transport.py": 970,
-    "snapshot.py": 980,
-    "actions.py": 820,
-    "command_registry.py": 820,
-}
+# Zero legacy file-size exceptions: every module in src/oone_browser/ MUST stay <= 800 lines.
+LEGACY_FILE_LINE_CAPS: dict[str, int] = {}
 
-# Explicit ratchet ceilings for pre-existing >15 McCabe complexity functions (new functions MUST be <= 15).
-LEGACY_COMPLEXITY_CAPS: dict[str, int] = {
-    "batch.py:execute_batch_on_session": 42,
-    "cli.py:execute_cli_args": 19,
-    "core/human_input.py:HumanInput.type_text": 16,
-    "core/transport.py:RawCdpSession._reader_loop": 20,
-    "core/transport.py:RawCdpSession.send": 18,
-    "core/window_host.py:ChromeWindowHost.shutdown": 26,
-    "core/window_host.py:inspect_pid_identity": 22,
-    "daemon.py:ProfileDaemonServer._handle_client": 26,
-    "daemon.py:daemon_rpc_call": 20,
-    "diagnostics.py:collect_page_logs": 27,
-    "file_transfer.py:upload_files_on_session": 20,
-    "file_transfer.py:wait_for_download_on_session": 18,
-    "overlay/windows_overlay.py:WindowsOverlayApp._drain_udp": 29,
-    "overlay/windows_overlay.py:WindowsOverlayApp._draw_glow_surface": 18,
-    "overlay/windows_overlay.py:WindowsOverlayApp._draw_pill_surface": 25,
-    "overlay/windows_overlay.py:WindowsOverlayApp._pill_wndproc": 17,
-    "recipe_runner.py:run_recipe_workflow": 23,
-    "recipes.py:execute_recipe_on_session": 47,
-    "recipes.py:url_matches_pattern": 18,
-    "recipes.py:validate_recipe_definition": 22,
-    "screenshot.py:capture_screenshot": 19,
-    "session_manager.py:SessionManager.attached_session": 24,
-    "session_manager.py:SessionManager.start": 40,
-    "session_state_io.py:export_session_state": 17,
-    "session_state_io.py:import_session_state": 19,
-    "snapshot.py:capture_ax_snapshot": 50,
-    "watcher.py:PageChangeWatcher._drain_dispatch": 17,
-    "watcher.py:PageChangeWatcher.process_cdp_event": 23,
-    "watcher.py:PageChangeWatcher.run": 24,
-}
+# Zero legacy C901 exceptions: every function/method in src/oone_browser/ MUST stay <= 15.
+LEGACY_COMPLEXITY_CAPS: dict[str, int] = {}
 
 FORBIDDEN_PLATFORM_IMPORTS = frozenset(
     {
@@ -117,6 +78,22 @@ FORBIDDEN_CORE_IMPORTS = frozenset(
 
 FORBIDDEN_REGISTRY_IMPORTS = frozenset(
     {
+        "httpx",
+        "websockets",
+        "mcp",
+        "service",
+        "services",
+        "session_manager",
+        "actions",
+        "snapshot",
+        "daemon",
+    }
+)
+
+FORBIDDEN_DAEMON_CLIENT_IMPORTS = frozenset(
+    {
+        "asyncio",
+        "pydantic",
         "httpx",
         "websockets",
         "mcp",
@@ -232,15 +209,22 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
     broad_except_total = 0
     file_count = 0
     total_lines = 0
+    max_file_lines = 0
+    max_complexity = 0
     complex_functions: dict[str, int] = {}
+    seen_files: set[str] = set()
+    seen_functions: set[str] = set()
 
     for py_file in sorted(src_root.rglob("*.py")):
         rel = py_file.relative_to(src_root).as_posix()
+        seen_files.add(rel)
         text = py_file.read_text(encoding="utf-8")
         lines = text.splitlines()
         line_count = len(lines)
         file_count += 1
         total_lines += line_count
+        if line_count > max_file_lines:
+            max_file_lines = line_count
 
         # 1. File size budget
         cap = SERVICE_FACADE_MAX_LINES if rel == "service.py" else LEGACY_FILE_LINE_CAPS.get(rel, DEFAULT_MAX_FILE_LINES)
@@ -279,20 +263,35 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
             bad = sorted(imported & FORBIDDEN_REGISTRY_IMPORTS)
             if bad:
                 violations.append(f"LIGHTWEIGHT_REGISTRY: command_registry.py must not import {bad}")
+        elif rel == "daemon_client.py":
+            bad = sorted(imported & FORBIDDEN_DAEMON_CLIENT_IMPORTS)
+            if bad:
+                violations.append(f"LIGHTWEIGHT_DAEMON_CLIENT: daemon_client.py must not import {bad}")
         elif rel == "service.py":
             bad = sorted(imported & FORBIDDEN_SERVICE_FACADE_IMPORTS)
             if bad:
                 violations.append(f"SERVICE_FACADE_COUPLING: service.py must delegate instead of importing {bad}")
 
-        # 4. McCabe complexity ratchet
+        # 4. McCabe complexity budget
         for qualname, fn_node in _iter_functions(tree):
             score = _mccabe_complexity(fn_node)
             key = f"{rel}:{qualname}"
+            seen_functions.add(key)
+            if score > max_complexity:
+                max_complexity = score
             if score > DEFAULT_MAX_COMPLEXITY:
                 complex_functions[key] = score
                 fn_cap = LEGACY_COMPLEXITY_CAPS.get(key, DEFAULT_MAX_COMPLEXITY)
                 if score > fn_cap:
                     violations.append(f"COMPLEXITY: {key} has C901={score} (budget <= {fn_cap})")
+
+    # 5. Prevent stale ratchet entries from accumulating
+    for cap_file in sorted(LEGACY_FILE_LINE_CAPS):
+        if cap_file not in seen_files:
+            violations.append(f"STALE_RATCHET: LEGACY_FILE_LINE_CAPS contains missing file {cap_file}")
+    for cap_fn in sorted(LEGACY_COMPLEXITY_CAPS):
+        if cap_fn not in seen_functions:
+            violations.append(f"STALE_RATCHET: LEGACY_COMPLEXITY_CAPS contains missing function {cap_fn}")
 
     if broad_except_total > MAX_BROAD_EXCEPT_COUNT:
         violations.append(
@@ -303,6 +302,8 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
         "ok": len(violations) == 0,
         "files_checked": file_count,
         "total_lines": total_lines,
+        "max_file_lines": max_file_lines,
+        "max_complexity": max_complexity,
         "broad_except_count": broad_except_total,
         "broad_except_budget": MAX_BROAD_EXCEPT_COUNT,
         "complex_functions_over_15": len(complex_functions),
@@ -314,6 +315,8 @@ def main() -> int:
     result = run_architecture_audit()
     print(
         f"Architecture audit: files={result['files_checked']}, lines={result['total_lines']}, "
+        f"max_file_lines={result['max_file_lines']}/{DEFAULT_MAX_FILE_LINES}, "
+        f"max_c901={result['max_complexity']}/{DEFAULT_MAX_COMPLEXITY}, "
         f"broad_except={result['broad_except_count']}/{result['broad_except_budget']}, "
         f"complex_over_15={result['complex_functions_over_15']}, violations={len(result['violations'])}"
     )
