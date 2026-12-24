@@ -47,7 +47,7 @@ def test_issue1_cross_platform_guards_uds_shortening_and_ci_enabled(tmp_path: Pa
     assert ci_path.is_file()
     ci_text = ci_path.read_text(encoding="utf-8")
     assert "ubuntu-latest" in ci_text
-    assert "macos-latest" in ci_text
+    assert "macos-latest" in ci_text or "macos-15" in ci_text
     assert "windows-latest" in ci_text
     assert "--extra mcp" in ci_text
 

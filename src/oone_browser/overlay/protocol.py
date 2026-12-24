@@ -256,6 +256,67 @@ def send_overlay_udp(
         return False
 
 
+def probe_overlay_udp(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    timeout: float = 0.6,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Synchronously probe the running overlay helper via loopback UDP and return `(live_state, error_reason)`."""
+    info = read_overlay_info(paths, profile)
+    if not info:
+        return None, "no_overlay_info"
+    port = int(info.get("udp_port") or 0)
+    token = str(info.get("token") or "")
+    if port <= 0 or not token:
+        return None, "invalid_overlay_info"
+
+    total_timeout = max(0.1, float(timeout))
+    attempts = 2 if total_timeout >= 0.25 else 1
+    per_attempt = total_timeout / attempts
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        try:
+            sock.bind(("127.0.0.1", 0))
+        except Exception as exc:
+            return None, f"bind_error:{type(exc).__name__}:{exc}"
+
+        req = json.dumps({"token": token, "type": "ping"}).encode("utf-8")
+        last_error = f"recv_timeout:{total_timeout:.2f}s"
+
+        for _ in range(attempts):
+            sock.settimeout(per_attempt)
+            try:
+                sock.sendto(req, ("127.0.0.1", port))
+            except Exception as exc:
+                return None, f"sendto_error:{type(exc).__name__}:{exc}"
+            try:
+                data, _addr = sock.recvfrom(8192)
+            except TimeoutError:
+                last_error = f"recv_timeout:{total_timeout:.2f}s"
+                continue
+            except Exception as exc:
+                return None, f"recv_error:{type(exc).__name__}:{exc}"
+
+            try:
+                reply = json.loads(data.decode("utf-8", errors="replace"))
+            except Exception as exc:
+                return None, f"invalid_reply:{type(exc).__name__}"
+            if isinstance(reply, dict) and reply.get("ok"):
+                merged = dict(info)
+                merged.pop("token", None)
+                if isinstance(reply.get("state"), dict):
+                    merged.update(reply["state"])
+                merged["running"] = True
+                return merged, None
+            return None, "invalid_reply:not_ok"
+
+        return None, last_error
+    finally:
+        sock.close()
+
+
 def ping_overlay_udp(
     paths: BrowserPaths,
     profile: str = "default",
@@ -263,33 +324,8 @@ def ping_overlay_udp(
     timeout: float = 0.6,
 ) -> dict[str, Any] | None:
     """Synchronously ping the running overlay helper via loopback UDP and return its live state."""
-    info = read_overlay_info(paths, profile)
-    if not info:
-        return None
-    port = int(info.get("udp_port") or 0)
-    token = str(info.get("token") or "")
-    if port <= 0 or not token:
-        return None
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.bind(("127.0.0.1", 0))
-        sock.settimeout(max(0.1, float(timeout)))
-        req = json.dumps({"token": token, "type": "ping"}).encode("utf-8")
-        sock.sendto(req, ("127.0.0.1", port))
-        data, _addr = sock.recvfrom(8192)
-        reply = json.loads(data.decode("utf-8", errors="replace"))
-        if isinstance(reply, dict) and reply.get("ok"):
-            merged = dict(info)
-            merged.pop("token", None)
-            if isinstance(reply.get("state"), dict):
-                merged.update(reply["state"])
-            merged["running"] = True
-            return merged
-        return None
-    except Exception:
-        return None
-    finally:
-        sock.close()
+    live, _err = probe_overlay_udp(paths, profile, timeout=timeout)
+    return live
 
 
 def stop_overlay_udp(

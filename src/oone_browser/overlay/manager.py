@@ -12,6 +12,7 @@ from .macos_backend import MacOSAppKitOverlayBackend
 from .protocol import (
     DEFAULT_ACTION_LABELS,
     ping_overlay_udp,
+    probe_overlay_udp,
     read_overlay_info,
     send_overlay_udp,
     stop_overlay_udp,
@@ -77,14 +78,17 @@ class OverlayManager:
         return self._backend.capabilities()
 
     def status(self, profile: str = "default") -> dict[str, Any]:
-        live = ping_overlay_udp(self._paths, profile, timeout=0.5)
+        live, probe_error = probe_overlay_udp(self._paths, profile, timeout=0.5)
         if live is not None:
             return live
-        return {
+        payload: dict[str, Any] = {
             "running": False,
             "profile": profile,
             **self._backend.capabilities(),
         }
+        if probe_error and probe_error != "no_overlay_info":
+            payload["probe_error"] = probe_error
+        return payload
 
     def start(
         self,

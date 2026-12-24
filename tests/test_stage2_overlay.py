@@ -21,6 +21,7 @@ from oone_browser.overlay import (
     get_default_overlay_backend,
     macos_swift_source_path,
     ping_overlay_udp,
+    probe_overlay_udp,
     read_overlay_info,
     stop_overlay_udp,
     write_overlay_info,
@@ -40,6 +41,9 @@ class _FakeLoopbackOverlayServer:
         self.profile = profile
         self.token = token
         self.events: list[dict[str, Any]] = []
+        self.received_packets: int = 0
+        self.ping_replies_sent: int = 0
+        self.errors: list[str] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("127.0.0.1", 0))
         self._sock.settimeout(0.05)
@@ -70,8 +74,11 @@ class _FakeLoopbackOverlayServer:
                 raw, addr = self._sock.recvfrom(8192)
             except TimeoutError:
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._running:
+                    self.errors.append(f"recvfrom:{type(exc).__name__}:{exc}")
                 break
+            self.received_packets += 1
             try:
                 msg = json.loads(raw.decode("utf-8"))
             except Exception:
@@ -88,7 +95,11 @@ class _FakeLoopbackOverlayServer:
                         "target_visible": True,
                     },
                 }
-                self._sock.sendto(json.dumps(reply).encode("utf-8"), addr)
+                try:
+                    self._sock.sendto(json.dumps(reply).encode("utf-8"), addr)
+                    self.ping_replies_sent += 1
+                except OSError as exc:
+                    self.errors.append(f"sendto:{type(exc).__name__}:{exc}")
             elif kind == "stop":
                 self.events.append(msg)
                 self._running = False
@@ -144,8 +155,14 @@ def test_css_to_physical_viewport_offset_handles_high_dpi_and_toolbar_heights() 
 def test_overlay_udp_protocol_auth_telemetry_and_shutdown(isolated_paths: BrowserPaths) -> None:
     srv = _FakeLoopbackOverlayServer(isolated_paths, profile="default", token="secret-tok-1")
     try:
-        live = ping_overlay_udp(isolated_paths, "default")
-        assert live is not None
+        live, probe_err = probe_overlay_udp(isolated_paths, "default")
+        assert live is not None, (
+            f"UDP loopback probe failed: {probe_err} "
+            f"(udp_port={srv.udp_port}, server_rx={srv.received_packets}, "
+            f"ping_tx={srv.ping_replies_sent}, server_errors={srv.errors})"
+        )
+        assert probe_err is None
+        assert ping_overlay_udp(isolated_paths, "default") is not None
         assert live["running"] is True
         assert live["backend"] == "fake_test"
         assert "token" not in live  # Never expose auth token in status payload!
@@ -307,7 +324,12 @@ async def test_service_and_cli_overlay_lifecycle_and_live_cursor_streaming(
             # 2. Overlay status reports running.
             r_ost, c_ost = await execute_cli_args(["overlay", "status"], service=svc)
             assert r_ost.ok is True and c_ost == 0
-            assert r_ost.data is not None and r_ost.data["running"] is True
+            assert r_ost.data is not None and r_ost.data["running"] is True, (
+                f"overlay status reported not running: {r_ost.data!r} "
+                f"(server_rx={srv.received_packets if srv else 0}, "
+                f"ping_tx={srv.ping_replies_sent if srv else 0}, "
+                f"server_errors={srv.errors if srv else []})"
+            )
 
             # 3. Snapshot + click streams real Bezier cursor & Chinese action events to overlay!
             await execute_cli_args(["snapshot"], service=svc)
@@ -336,3 +358,43 @@ async def test_service_and_cli_overlay_lifecycle_and_live_cursor_streaming(
     finally:
         if srv is not None:
             srv.close()
+
+
+def test_overlay_probe_diagnostics_surface_errors_without_leaking_token(isolated_paths: BrowserPaths) -> None:
+    mgr = OverlayManager(isolated_paths, backend=LinuxNoopOverlayBackend())
+
+    # 1. No overlay.json -> clean missing status with no noisy probe_error.
+    live, err = probe_overlay_udp(isolated_paths, "default", timeout=0.1)
+    assert live is None and err == "no_overlay_info"
+    clean_status = mgr.status("default")
+    assert clean_status["running"] is False
+    assert "probe_error" not in clean_status
+
+    # 2. Stale/unreachable overlay UDP port -> surfaces clear diagnostic without leaking auth token.
+    silent_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        silent_sock.bind(("127.0.0.1", 0))
+        silent_port = int(silent_sock.getsockname()[1])
+        secret = "super-secret-overlay-token-xyz"
+        write_overlay_info(
+            isolated_paths,
+            "default",
+            {
+                "profile": "default",
+                "pid": 999999,
+                "backend": "silent_test",
+                "udp_port": silent_port,
+                "token": secret,
+            },
+        )
+        live2, err2 = probe_overlay_udp(isolated_paths, "default", timeout=0.15)
+        assert live2 is None
+        assert err2 is not None and (err2.startswith("recv_timeout:") or err2.startswith("sendto_error:") or err2.startswith("recv_error:"))
+        assert secret not in err2
+
+        status_with_diag = mgr.status("default")
+        assert status_with_diag["running"] is False
+        assert "probe_error" in status_with_diag
+        assert secret not in json.dumps(status_with_diag)
+    finally:
+        silent_sock.close()
