@@ -50,6 +50,62 @@ def is_overlay_capture_excluded() -> bool:
     }
 
 
+class OverlayVisibilityLease:
+    """Active-lease visibility state machine so overlays appear ONLY while an Agent controls or awaits handoff."""
+
+    def __init__(self, *, initial_hold_seconds: float = 4.0, now_mono: float = 0.0) -> None:
+        self._active_until: float = 0.0
+        self._waiting_until: float = 0.0
+        self._hold_until: float = now_mono + max(0.0, float(initial_hold_seconds)) if initial_hold_seconds > 0 else 0.0
+        self._last_activity_mono: float = now_mono
+
+    def on_lease(
+        self,
+        now_mono: float,
+        *,
+        active: bool,
+        waiting: bool = False,
+        ttl_seconds: float = 90.0,
+        hold_seconds: float = 4.0,
+    ) -> None:
+        self._last_activity_mono = now_mono
+        if active:
+            self._active_until = max(self._active_until, now_mono + max(1.0, float(ttl_seconds)))
+            self._waiting_until = 0.0
+            self._hold_until = max(self._hold_until, now_mono + max(0.0, float(hold_seconds)))
+        elif waiting:
+            self._active_until = 0.0
+            self._waiting_until = max(self._waiting_until, now_mono + max(1.0, float(ttl_seconds)))
+            self._hold_until = 0.0
+        else:
+            self._active_until = 0.0
+            self._waiting_until = 0.0
+            self._hold_until = now_mono + max(0.0, float(hold_seconds)) if hold_seconds > 0 else 0.0
+
+    def on_activity(self, now_mono: float, *, hold_seconds: float = 5.0) -> None:
+        """Keep overlay visible briefly on cursor/action telemetry and auto-hide once quiet."""
+        self._last_activity_mono = now_mono
+        self._hold_until = max(self._hold_until, now_mono + max(0.5, float(hold_seconds)))
+
+    def is_active(self, now_mono: float) -> bool:
+        return now_mono < self._active_until or now_mono < self._hold_until
+
+    def is_waiting(self, now_mono: float) -> bool:
+        return now_mono < self._waiting_until
+
+    def is_visible(self, now_mono: float) -> bool:
+        return self.is_active(now_mono) or self.is_waiting(now_mono)
+
+    def is_takeover_armed(self, now_mono: float) -> bool:
+        """Only intercept user clicks / double-Esc while an Agent is actually controlling the browser."""
+        return self.is_active(now_mono)
+
+    def should_auto_exit(self, now_mono: float, *, idle_exit_seconds: float = 900.0) -> bool:
+        if self.is_visible(now_mono):
+            return False
+        return (now_mono - self._last_activity_mono) >= max(30.0, float(idle_exit_seconds))
+
+
 class DoubleEscapeDetector:
     """Edge-triggered double-Escape emergency-stop detector (ignores held-key repeats and single Esc)."""
 

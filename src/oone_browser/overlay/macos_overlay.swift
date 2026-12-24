@@ -80,6 +80,18 @@ final class OverlayRuntimeState {
     var lastResumeMonotonic: TimeInterval = 0
     var lastEscPressMonotonic: TimeInterval = 0
     var globalClickMonitorActive: Bool = false
+    var activeUntil: TimeInterval = 0
+    var waitingUntil: TimeInterval = 0
+    var holdUntil: TimeInterval = ProcessInfo.processInfo.systemUptime + 4.0
+    var lastActivityMono: TimeInterval = ProcessInfo.processInfo.systemUptime
+
+    func isLeaseVisible(_ now: TimeInterval) -> Bool {
+        return now < activeUntil || now < waitingUntil || now < holdUntil
+    }
+
+    func isTakeoverArmed(_ now: TimeInterval) -> Bool {
+        return now < activeUntil || now < holdUntil
+    }
 }
 
 // MARK: - Window Discovery via CoreGraphics
@@ -143,48 +155,45 @@ final class GlowOverlayView: NSView {
         guard w > 40, h > 40 else { return }
 
         let isPaused = (st.controlStatus == "paused")
-        let pulse = 0.85 + 0.15 * sin(st.pulsePhase)
+        let pulse = 0.88 + 0.12 * sin(st.pulsePhase)
 
+        // Refined minimalist hairline rim + whisper-soft inner feather
         let baseColor: (CGFloat, CGFloat, CGFloat) = isPaused
-            ? (0.96, 0.62, 0.04)  // Warm amber when user took over
-            : (0.14, 0.68, 1.00)  // Electric cyan-blue when Agent active
+            ? (0.92, 0.70, 0.03)  // Muted champagne gold
+            : (0.34, 0.66, 1.00)  // Refined glacier blue
 
-        let glowDepth: CGFloat = isPaused ? 14.0 : 34.0
-        let edgeAlpha: CGFloat = isPaused ? 0.30 : (0.50 * pulse)
+        let glowDepth: CGFloat = isPaused ? 5.5 : 7.0
+        let edgeAlpha: CGFloat = isPaused ? 0.08 : (0.10 * pulse)
 
-        // Draw 4 smooth inward edge gradients (top, bottom, left, right)
+        // Whisper-thin inward edge gradients
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let cStart = CGColor(colorSpace: colorSpace, components: [baseColor.0, baseColor.1, baseColor.2, edgeAlpha])!
-        let cMid = CGColor(colorSpace: colorSpace, components: [baseColor.0, baseColor.1, baseColor.2, edgeAlpha * 0.28])!
+        let cMid = CGColor(colorSpace: colorSpace, components: [baseColor.0, baseColor.1, baseColor.2, edgeAlpha * 0.25])!
         let cEnd = CGColor(colorSpace: colorSpace, components: [baseColor.0, baseColor.1, baseColor.2, 0.0])!
         if let grad = CGGradient(colorsSpace: colorSpace, colors: [cStart, cMid, cEnd] as CFArray, locations: [0.0, 0.45, 1.0]) {
-            // Top
             ctx.saveGState()
             ctx.clip(to: CGRect(x: 0, y: 0, width: w, height: glowDepth))
             ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: glowDepth), options: [])
             ctx.restoreGState()
-            // Bottom
             ctx.saveGState()
             ctx.clip(to: CGRect(x: 0, y: h - glowDepth, width: w, height: glowDepth))
             ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: h), end: CGPoint(x: 0, y: h - glowDepth), options: [])
             ctx.restoreGState()
-            // Left
             ctx.saveGState()
             ctx.clip(to: CGRect(x: 0, y: 0, width: glowDepth, height: h))
             ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: glowDepth, y: 0), options: [])
             ctx.restoreGState()
-            // Right
             ctx.saveGState()
             ctx.clip(to: CGRect(x: w - glowDepth, y: 0, width: glowDepth, height: h))
             ctx.drawLinearGradient(grad, start: CGPoint(x: w, y: 0), end: CGPoint(x: w - glowDepth, y: 0), options: [])
             ctx.restoreGState()
         }
 
-        // Crisp 2px luminous rim
-        let rimRect = bounds.insetBy(dx: 1.5, dy: 1.5)
+        // Delicate 1.5pt hairline rim
+        let rimRect = bounds.insetBy(dx: 1.0, dy: 1.0)
         let rimPath = NSBezierPath(roundedRect: rimRect, xRadius: 10, yRadius: 10)
-        rimPath.lineWidth = isPaused ? 2.0 : 2.5
-        NSColor(red: baseColor.0, green: baseColor.1, blue: baseColor.2, alpha: isPaused ? 0.72 : 0.92).setStroke()
+        rimPath.lineWidth = 1.5
+        NSColor(red: baseColor.0, green: baseColor.1, blue: baseColor.2, alpha: isPaused ? 0.62 : (0.70 * pulse)).setStroke()
         rimPath.stroke()
 
         // Draw floating Agent cursor + status label pill when active
@@ -277,53 +286,65 @@ final class ControlPillView: NSView {
         guard let st = state else { return }
         let isPaused = (st.controlStatus == "paused")
 
-        // Dark frosted capsule background
-        let bgPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 16, yRadius: 16)
-        NSColor(red: 0.07, green: 0.09, blue: 0.14, alpha: 0.92).setFill()
+        // Compact 38pt single-row liquid-glass stadium island
+        let radius = (bounds.height - 2.0) / 2.0
+        let bgPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius)
+        NSColor(red: 0.06, green: 0.075, blue: 0.11, alpha: 0.91).setFill()
         bgPath.fill()
-        NSColor(white: 1.0, alpha: 0.14).setStroke()
+        let rimColor = isPaused
+            ? NSColor(red: 0.92, green: 0.70, blue: 0.03, alpha: 0.26)
+            : NSColor(white: 1.0, alpha: 0.15)
+        rimColor.setStroke()
         bgPath.lineWidth = 1.0
         bgPath.stroke()
 
-        // Status pulse dot
+        // Delicate status dot
         let dotColor = isPaused
-            ? NSColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
+            ? NSColor(red: 0.98, green: 0.75, blue: 0.14, alpha: 1.0)
             : NSColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+        dotColor.withAlphaComponent(0.20).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 10.5, y: (bounds.height - 14) / 2.0, width: 14, height: 14)).fill()
         dotColor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 18, y: 21, width: 10, height: 10)).fill()
+        NSBezierPath(ovalIn: NSRect(x: 14, y: (bounds.height - 7) / 2.0, width: 7, height: 7)).fill()
 
-        // Title & Subtitle
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ]
-        let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: dotColor,
-        ]
-        ("OONE Agent" as NSString).draw(at: NSPoint(x: 36, y: 9), withAttributes: titleAttrs)
-        let subText = isPaused ? "已由您接管（等待交回）" : "Agent 正在控制"
-        (subText as NSString).draw(at: NSPoint(x: 36, y: 27), withAttributes: subAttrs)
-
-        // Buttons on right
-        let abortW: CGFloat = 76
-        let primaryW: CGFloat = isPaused ? 86 : 62
-        let btnH: CGFloat = 30
+        // Right-aligned controls: compact primary pill + circular ghost close (×) button
+        let abortD: CGFloat = 24
+        let primaryW: CGFloat = isPaused ? 76 : 48
+        let btnH: CGFloat = 24
         let btnY: CGFloat = (bounds.height - btnH) / 2.0
-        abortBtnRect = NSRect(x: bounds.width - abortW - 12, y: btnY, width: abortW, height: btnH)
-        primaryBtnRect = NSRect(x: abortBtnRect.minX - primaryW - 8, y: btnY, width: primaryW, height: btnH)
+        abortBtnRect = NSRect(x: bounds.width - abortD - 8, y: btnY, width: abortD, height: btnH)
+        primaryBtnRect = NSRect(x: abortBtnRect.minX - primaryW - 6, y: btnY, width: primaryW, height: btnH)
 
-        // Primary button: [接管] or [交回 Agent]
-        let pPath = NSBezierPath(roundedRect: primaryBtnRect, xRadius: 9, yRadius: 9)
+        // Hairline vertical divider
+        let divX = primaryBtnRect.minX - 9
+        NSColor(white: 1.0, alpha: 0.12).setFill()
+        NSBezierPath(rect: NSRect(x: divX, y: (bounds.height - 14) / 2.0, width: 1, height: 14)).fill()
+
+        // Single-row clean status label
+        let statusText = isPaused ? "已接管 · 待交回" : "OONE · 控制中"
+        let statusAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: isPaused
+                ? NSColor(red: 0.99, green: 0.90, blue: 0.54, alpha: 1.0)
+                : NSColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 0.96),
+        ]
+        let sSize = (statusText as NSString).size(withAttributes: statusAttrs)
+        (statusText as NSString).draw(
+            at: NSPoint(x: 27, y: (bounds.height - sSize.height) / 2.0),
+            withAttributes: statusAttrs
+        )
+
+        // Primary pill: [接管] or [交回 Agent]
+        let pPath = NSBezierPath(roundedRect: primaryBtnRect, xRadius: btnH / 2.0, yRadius: btnH / 2.0)
         if isPaused {
-            NSColor(red: 0.14, green: 0.56, blue: 0.98, alpha: 0.95).setFill()
+            NSColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 0.92).setFill()
         } else {
-            NSColor(white: 1.0, alpha: 0.13).setFill()
+            NSColor(white: 1.0, alpha: 0.11).setFill()
         }
         pPath.fill()
         let pTitle = isPaused ? "交回 Agent" : "接管"
         let pAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 11, weight: isPaused ? .semibold : .medium),
             .foregroundColor: NSColor.white,
         ]
         let pSize = (pTitle as NSString).size(withAttributes: pAttrs)
@@ -335,23 +356,22 @@ final class ControlPillView: NSView {
             withAttributes: pAttrs
         )
 
-        // Abort button: [终止任务]
-        let aPath = NSBezierPath(roundedRect: abortBtnRect, xRadius: 9, yRadius: 9)
-        NSColor(red: 0.72, green: 0.22, blue: 0.24, alpha: 0.28).setFill()
+        // Minimal circular ghost abort/close (×) icon button
+        let aPath = NSBezierPath(ovalIn: abortBtnRect)
+        NSColor(white: 1.0, alpha: 0.06).setFill()
         aPath.fill()
-        let aAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor(red: 0.98, green: 0.52, blue: 0.52, alpha: 1.0),
-        ]
-        let aTitle = "终止任务"
-        let aSize = (aTitle as NSString).size(withAttributes: aAttrs)
-        (aTitle as NSString).draw(
-            at: NSPoint(
-                x: abortBtnRect.minX + (abortBtnRect.width - aSize.width) / 2.0,
-                y: abortBtnRect.minY + (abortBtnRect.height - aSize.height) / 2.0
-            ),
-            withAttributes: aAttrs
-        )
+        let xPath = NSBezierPath()
+        let cx = abortBtnRect.midX
+        let cy = abortBtnRect.midY
+        let arm: CGFloat = 3.8
+        xPath.move(to: NSPoint(x: cx - arm, y: cy - arm))
+        xPath.line(to: NSPoint(x: cx + arm, y: cy + arm))
+        xPath.move(to: NSPoint(x: cx + arm, y: cy - arm))
+        xPath.line(to: NSPoint(x: cx - arm, y: cy + arm))
+        xPath.lineWidth = 1.5
+        xPath.lineCapStyle = .round
+        NSColor(white: 0.85, alpha: 0.75).setStroke()
+        xPath.stroke()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -485,8 +505,8 @@ final class MacOverlayCoordinator: NSObject {
         // Works silently when Accessibility/Input Monitoring is granted; returns nil or receives no events otherwise.
         let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self else { return }
-            guard self.state.controlStatus == "running", self.state.targetVisible else { return }
             let now = ProcessInfo.processInfo.systemUptime
+            guard self.state.controlStatus == "running", self.state.targetVisible, self.state.isTakeoverArmed(now) else { return }
             if now - self.state.lastResumeMonotonic < 0.4 { return }
             let mouseLoc = NSEvent.mouseLocation
             // Skip clicks on our own control pill
@@ -508,7 +528,8 @@ final class MacOverlayCoordinator: NSObject {
         _ = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self = self else { return }
             guard event.keyCode == 53, !event.isARepeat else { return }
-            guard self.state.controlStatus == "running", self.state.targetVisible else {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard self.state.controlStatus == "running", self.state.targetVisible, self.state.isTakeoverArmed(now) else {
                 self.state.lastEscPressMonotonic = 0
                 return
             }
@@ -606,7 +627,33 @@ final class MacOverlayCoordinator: NSObject {
             }
         case "stop":
             shutdown()
+        case "lease":
+            let now = ProcessInfo.processInfo.systemUptime
+            state.lastActivityMono = now
+            let active = (obj["active"] as? Bool) ?? false
+            let waiting = (obj["waiting"] as? Bool) ?? false
+            let ttl = (obj["ttl_seconds"] as? Double) ?? 90.0
+            let hold = (obj["hold_seconds"] as? Double) ?? 4.0
+            if active {
+                state.activeUntil = max(state.activeUntil, now + max(1.0, ttl))
+                state.waitingUntil = 0
+                state.holdUntil = max(state.holdUntil, now + max(0.0, hold))
+            } else if waiting {
+                state.activeUntil = 0
+                state.waitingUntil = max(state.waitingUntil, now + max(1.0, ttl))
+                state.holdUntil = 0
+            } else {
+                state.activeUntil = 0
+                state.waitingUntil = 0
+                state.holdUntil = hold > 0 ? (now + hold) : 0
+                state.cursorVisible = false
+            }
+            glowView.needsDisplay = true
+            pillView.needsDisplay = true
         case "cursor":
+            let nowC = ProcessInfo.processInfo.systemUptime
+            state.lastActivityMono = nowC
+            state.holdUntil = max(state.holdUntil, nowC + 5.0)
             if let x = obj["x"] as? Double, let y = obj["y"] as? Double {
                 state.cursorCssX = CGFloat(x)
                 state.cursorCssY = CGFloat(y)
@@ -617,6 +664,9 @@ final class MacOverlayCoordinator: NSObject {
             }
             glowView.needsDisplay = true
         case "action":
+            let nowA = ProcessInfo.processInfo.systemUptime
+            state.lastActivityMono = nowA
+            state.holdUntil = max(state.holdUntil, nowA + 5.0)
             if let lbl = obj["label"] as? String, !lbl.isEmpty {
                 state.actionLabel = lbl
             }
@@ -669,6 +719,19 @@ final class MacOverlayCoordinator: NSObject {
 
     private func tick() {
         state.pulsePhase += 0.14
+        let now = ProcessInfo.processInfo.systemUptime
+        if !state.isLeaseVisible(now) {
+            if state.targetVisible {
+                state.targetVisible = false
+                state.cursorVisible = false
+                glowWindow.orderOut(nil)
+                pillWindow.orderOut(nil)
+            }
+            if (now - state.lastActivityMono) >= 900.0 {
+                shutdown()
+            }
+            return
+        }
         if let found = findChromeWindow(pids: state.targetPids) {
             missingTicks = 0
             state.targetVisible = true
@@ -681,16 +744,17 @@ final class MacOverlayCoordinator: NSObject {
             }
             glowWindow.order(.above, relativeTo: found.windowNumber)
 
-            let pillW: CGFloat = 356
-            let pillH: CGFloat = 52
+            let pillW: CGFloat = (state.controlStatus == "paused") ? 282 : 244
+            let pillH: CGFloat = 38
             let pillX = appKitFrame.origin.x + (appKitFrame.width - pillW) / 2.0
-            let pillY = appKitFrame.origin.y + 18.0
+            let pillY = appKitFrame.origin.y + 14.0
             let pillFrame = NSRect(x: pillX, y: pillY, width: pillW, height: pillH)
             if pillWindow.frame != pillFrame {
                 pillWindow.setFrame(pillFrame, display: false)
             }
             pillWindow.order(.above, relativeTo: glowWindow.windowNumber)
             glowView.needsDisplay = true
+            pillView.needsDisplay = true
         } else {
             state.targetVisible = false
             glowWindow.orderOut(nil)

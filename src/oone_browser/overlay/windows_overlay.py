@@ -35,6 +35,7 @@ from ..platform.windows import enum_win32_primary_browser_hwnds
 from ..state_store import ProfileStateStore
 from .protocol import (
     DoubleEscapeDetector,
+    OverlayVisibilityLease,
     css_to_physical_viewport_offset,
     is_overlay_capture_excluded,
     ping_overlay_udp,
@@ -340,6 +341,14 @@ class _Win32GdiPlusApi:
         gp.GdipCreatePen1.restype = ctypes.c_int
         gp.GdipDeletePen.argtypes = [ctypes.c_void_p]
         gp.GdipDeletePen.restype = ctypes.c_int
+        gp.GdipSetPenStartCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetPenStartCap.restype = ctypes.c_int
+        gp.GdipSetPenEndCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetPenEndCap.restype = ctypes.c_int
+        gp.GdipDrawLine.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        gp.GdipDrawLine.restype = ctypes.c_int
         gp.GdipFillRectangle.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ]
@@ -498,6 +507,7 @@ class WindowsOverlayApp:
         self._exclude_from_capture = bool(exclude_from_capture)
         self._capture_excluded_applied: bool = False
         self._esc_detector = DoubleEscapeDetector(window_seconds=0.8)
+        self._lease = OverlayVisibilityLease(initial_hold_seconds=4.0, now_mono=time.monotonic())
         self._store = ProfileStateStore(paths.state_db_path(profile), profile=profile)
 
         self._api = _Win32GdiPlusApi()
@@ -519,6 +529,7 @@ class WindowsOverlayApp:
         self._viewport_dpr: float = 1.0
         self._target_hwnd: int = 0
         self._target_visible: bool = False
+        self._overlay_shown: bool = False
         self._frame_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._client_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._pill_rect_screen: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -631,28 +642,29 @@ class WindowsOverlayApp:
         gp = self._api.gdiplus
         scale = self._get_scale_for_hwnd(self._target_hwnd)
         is_paused = self._control_status == "paused"
-        pulse = 0.84 + 0.16 * math.sin(self._pulse_phase)
+        pulse = 0.88 + 0.12 * math.sin(self._pulse_phase)
 
+        # Ultra-refined minimalist hairline rim + whisper-soft inner feather (zero gaudy thick borders).
         if is_paused:
-            r, g, b = 245, 158, 11  # Warm amber
-            depth = max(10.0, 14.0 * scale)
-            edge_a = 80
-            rim_a = 185
+            r, g, b = 234, 179, 8  # Muted champagne gold (waiting for handoff)
+            depth = max(4.0, 5.5 * scale)
+            edge_a = 20
+            rim_a = 158
         else:
-            r, g, b = 28, 174, 255  # Luminous electric cyan-blue
-            depth = max(20.0, 32.0 * scale)
-            edge_a = int(round(138 * pulse))
-            rim_a = int(round(235 * pulse))
+            r, g, b = 86, 168, 255  # Refined glacier blue
+            depth = max(5.0, 7.0 * scale)
+            edge_a = int(round(26 * pulse))
+            rim_a = int(round(178 * pulse))
 
         c_edge = _argb(edge_a, r, g, b)
         c_zero = _argb(0, r, g, b)
 
-        # 4 smooth inward edge gradients (Top, Bottom, Left, Right)
+        # Whisper-thin inward feather along the 4 edges
         edges = (
-            (_RectF(0.0, 0.0, float(w), depth), c_edge, c_zero, 1),  # Vertical top->down
-            (_RectF(0.0, float(h) - depth, float(w), depth), c_zero, c_edge, 1),  # Vertical up->bottom
-            (_RectF(0.0, 0.0, depth, float(h)), c_edge, c_zero, 0),  # Horizontal left->right
-            (_RectF(float(w) - depth, 0.0, depth, float(h)), c_zero, c_edge, 0),  # Horizontal left->right
+            (_RectF(0.0, 0.0, float(w), depth), c_edge, c_zero, 1),
+            (_RectF(0.0, float(h) - depth, float(w), depth), c_zero, c_edge, 1),
+            (_RectF(0.0, 0.0, depth, float(h)), c_edge, c_zero, 0),
+            (_RectF(float(w) - depth, 0.0, depth, float(h)), c_zero, c_edge, 0),
         )
         for rect_f, col1, col2, mode in edges:
             brush = ctypes.c_void_p()
@@ -660,22 +672,22 @@ class WindowsOverlayApp:
                 gp.GdipFillRectangle(gfx, brush, rect_f.X, rect_f.Y, rect_f.Width, rect_f.Height)
                 gp.GdipDeleteBrush(brush)
 
-        # Crisp luminous outer rim
-        rim_inset = 1.5 * scale
+        # Delicate 1.5px hairline border flush with Windows 11 native window radius
+        rim_inset = 1.0 * scale
         rim_path = self._api.make_rounded_path(
             rim_inset,
             rim_inset,
             max(10.0, float(w) - rim_inset * 2.0),
             max(10.0, float(h) - rim_inset * 2.0),
-            8.0 * scale,
+            8.5 * scale,
         )
         pen = ctypes.c_void_p()
-        if gp.GdipCreatePen1(_argb(rim_a, r, g, b), max(2.0, 2.4 * scale), 2, ctypes.byref(pen)) == 0 and pen.value:
+        if gp.GdipCreatePen1(_argb(rim_a, r, g, b), max(1.3, 1.5 * scale), 2, ctypes.byref(pen)) == 0 and pen.value:
             gp.GdipDrawPath(gfx, pen, rim_path)
             gp.GdipDeletePen(pen)
         gp.GdipDeletePath(rim_path)
 
-        # Floating Agent cursor + frosted action pill when active
+        # Floating sleek Agent cursor + compact micro-tag when active
         if not is_paused and self._cursor_visible:
             fl, ft, _fw, _fh = self._frame_rect
             cl, ct, cw, ch = self._client_rect
@@ -693,44 +705,44 @@ class WindowsOverlayApp:
             cx = max(4.0, min(float(w) - 4.0, sx - float(fl)))
             cy = max(4.0, min(float(h) - 4.0, sy - float(ft)))
 
-            # Soft concentric cyan halo behind pointer tip
-            for rad_mul, alpha in ((22.0, 26), (14.0, 48), (8.0, 82)):
+            # Subtle soft halo behind pointer tip
+            for rad_mul, alpha in ((14.0, 20), (8.0, 40)):
                 rad = rad_mul * scale
                 hb = ctypes.c_void_p()
-                if gp.GdipCreateSolidFill(_argb(alpha, 56, 189, 248), ctypes.byref(hb)) == 0 and hb.value:
-                    gp.GdipFillEllipse(gfx, hb, cx + 3.0 * scale - rad, cy + 4.0 * scale - rad, rad * 2.0, rad * 2.0)
+                if gp.GdipCreateSolidFill(_argb(alpha, 86, 168, 255), ctypes.byref(hb)) == 0 and hb.value:
+                    gp.GdipFillEllipse(gfx, hb, cx + 2.5 * scale - rad, cy + 3.0 * scale - rad, rad * 2.0, rad * 2.0)
                     gp.GdipDeleteBrush(hb)
 
-            # Crisp vector arrow cursor polygon
+            # Refined sleek vector cursor polygon
             pts_arr = (_PointF * 7)(
                 _PointF(cx, cy),
-                _PointF(cx, cy + 20.0 * scale),
-                _PointF(cx + 5.2 * scale, cy + 15.2 * scale),
-                _PointF(cx + 8.8 * scale, cy + 22.5 * scale),
-                _PointF(cx + 11.4 * scale, cy + 21.2 * scale),
-                _PointF(cx + 7.8 * scale, cy + 14.0 * scale),
-                _PointF(cx + 14.5 * scale, cy + 14.0 * scale),
+                _PointF(cx, cy + 16.5 * scale),
+                _PointF(cx + 4.3 * scale, cy + 12.6 * scale),
+                _PointF(cx + 7.2 * scale, cy + 18.4 * scale),
+                _PointF(cx + 9.4 * scale, cy + 17.3 * scale),
+                _PointF(cx + 6.4 * scale, cy + 11.5 * scale),
+                _PointF(cx + 12.0 * scale, cy + 11.5 * scale),
             )
             fill_b = ctypes.c_void_p()
-            if gp.GdipCreateSolidFill(_argb(245, 18, 22, 32), ctypes.byref(fill_b)) == 0 and fill_b.value:
+            if gp.GdipCreateSolidFill(_argb(242, 15, 19, 28), ctypes.byref(fill_b)) == 0 and fill_b.value:
                 gp.GdipFillPolygon(gfx, fill_b, pts_arr, 7, 0)
                 gp.GdipDeleteBrush(fill_b)
             out_p = ctypes.c_void_p()
-            if gp.GdipCreatePen1(_argb(255, 255, 255, 255), max(1.4, 1.6 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
+            if gp.GdipCreatePen1(_argb(255, 255, 255, 255), max(1.2, 1.4 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
                 gp.GdipDrawPolygon(gfx, out_p, pts_arr, 7)
                 gp.GdipDeletePen(out_p)
 
-            # Floating frosted action label pill beside cursor
-            label = self._action_label or "Agent 正在操作"
+            # Slim dark glass action micro-tag beside cursor
+            label = self._action_label or "控制中"
             fam = self._get_font_family()
             if fam.value:
                 font = ctypes.c_void_p()
                 fmt = ctypes.c_void_p()
-                if gp.GdipCreateFont(fam, 11.5 * scale, 0, 2, ctypes.byref(font)) == 0 and font.value:
+                if gp.GdipCreateFont(fam, 10.5 * scale, 0, 2, ctypes.byref(font)) == 0 and font.value:
                     gp.GdipCreateStringFormat(0, 0, ctypes.byref(fmt))
-                    gp.GdipSetStringFormatAlign(fmt, 1)  # Center
-                    gp.GdipSetStringFormatLineAlign(fmt, 1)  # Middle
-                    layout = _RectF(0.0, 0.0, 320.0 * scale, 40.0 * scale)
+                    gp.GdipSetStringFormatAlign(fmt, 1)
+                    gp.GdipSetStringFormatLineAlign(fmt, 1)
+                    layout = _RectF(0.0, 0.0, 260.0 * scale, 32.0 * scale)
                     measured = _RectF()
                     c_fit = ctypes.c_int(0)
                     l_fit = ctypes.c_int(0)
@@ -738,28 +750,28 @@ class WindowsOverlayApp:
                         gfx, label, len(label), font, ctypes.byref(layout), fmt,
                         ctypes.byref(measured), ctypes.byref(c_fit), ctypes.byref(l_fit),
                     )
-                    pill_w = max(84.0 * scale, measured.Width + 22.0 * scale)
-                    pill_h = 26.0 * scale
-                    px = cx + 16.0 * scale
-                    py = cy + 12.0 * scale
-                    if px + pill_w > float(w) - 14.0 * scale:
-                        px = max(14.0 * scale, cx - pill_w - 10.0 * scale)
-                    if py + pill_h > float(h) - 82.0 * scale:
-                        py = max(14.0 * scale, cy - pill_h - 8.0 * scale)
+                    pill_w = max(68.0 * scale, measured.Width + 18.0 * scale)
+                    pill_h = 22.0 * scale
+                    px = cx + 14.0 * scale
+                    py = cy + 10.0 * scale
+                    if px + pill_w > float(w) - 12.0 * scale:
+                        px = max(12.0 * scale, cx - pill_w - 8.0 * scale)
+                    if py + pill_h > float(h) - 64.0 * scale:
+                        py = max(12.0 * scale, cy - pill_h - 6.0 * scale)
 
                     p_path = self._api.make_rounded_path(px, py, pill_w, pill_h, pill_h / 2.0)
                     pb = ctypes.c_void_p()
-                    if gp.GdipCreateSolidFill(_argb(242, 18, 24, 38), ctypes.byref(pb)) == 0 and pb.value:
+                    if gp.GdipCreateSolidFill(_argb(232, 15, 19, 28), ctypes.byref(pb)) == 0 and pb.value:
                         gp.GdipFillPath(gfx, pb, p_path)
                         gp.GdipDeleteBrush(pb)
                     pp = ctypes.c_void_p()
-                    if gp.GdipCreatePen1(_argb(155, 56, 189, 248), max(1.0, 1.1 * scale), 2, ctypes.byref(pp)) == 0 and pp.value:
+                    if gp.GdipCreatePen1(_argb(42, 255, 255, 255), max(1.0, 1.0 * scale), 2, ctypes.byref(pp)) == 0 and pp.value:
                         gp.GdipDrawPath(gfx, pp, p_path)
                         gp.GdipDeletePen(pp)
                     gp.GdipDeletePath(p_path)
 
                     tb = ctypes.c_void_p()
-                    if gp.GdipCreateSolidFill(_argb(255, 248, 250, 252), ctypes.byref(tb)) == 0 and tb.value:
+                    if gp.GdipCreateSolidFill(_argb(245, 241, 245, 249), ctypes.byref(tb)) == 0 and tb.value:
                         trect = _RectF(px, py, pill_w, pill_h)
                         gp.GdipDrawString(gfx, label, len(label), font, ctypes.byref(trect), fmt, tb)
                         gp.GdipDeleteBrush(tb)
@@ -772,73 +784,97 @@ class WindowsOverlayApp:
         gp = self._api.gdiplus
         scale = self._get_scale_for_hwnd(self._target_hwnd)
         is_paused = self._control_status == "paused"
+        pulse = 0.82 + 0.18 * math.sin(self._pulse_phase)
 
-        # Dark frosted translucent rounded capsule
-        bg_path = self._api.make_rounded_path(1.0, 1.0, float(w) - 2.0, float(h) - 2.0, 16.0 * scale)
+        # Compact 38px single-row liquid-glass stadium island
+        radius = (float(h) - 2.0) / 2.0
+        bg_path = self._api.make_rounded_path(1.0, 1.0, float(w) - 2.0, float(h) - 2.0, radius)
         bg_b = ctypes.c_void_p()
-        if gp.GdipCreateSolidFill(_argb(246, 16, 20, 32), ctypes.byref(bg_b)) == 0 and bg_b.value:
+        if gp.GdipCreateSolidFill(_argb(232, 15, 19, 28), ctypes.byref(bg_b)) == 0 and bg_b.value:
             gp.GdipFillPath(gfx, bg_b, bg_path)
             gp.GdipDeleteBrush(bg_b)
-        rim_col = _argb(120, 245, 158, 11) if is_paused else _argb(72, 148, 210, 255)
+        # Subtle glass perimeter highlight (neutral white-slate, never loud colored ring)
+        rim_col = _argb(66, 234, 179, 8) if is_paused else _argb(38, 255, 255, 255)
         bg_p = ctypes.c_void_p()
-        if gp.GdipCreatePen1(rim_col, max(1.0, 1.2 * scale), 2, ctypes.byref(bg_p)) == 0 and bg_p.value:
+        if gp.GdipCreatePen1(rim_col, max(1.0, 1.0 * scale), 2, ctypes.byref(bg_p)) == 0 and bg_p.value:
             gp.GdipDrawPath(gfx, bg_p, bg_path)
             gp.GdipDeletePen(bg_p)
         gp.GdipDeletePath(bg_path)
 
-        # Left subtle grip bars + glowing status indicator dot
-        grip_b = ctypes.c_void_p()
-        if gp.GdipCreateSolidFill(_argb(85, 180, 195, 215), ctypes.byref(grip_b)) == 0 and grip_b.value:
-            gp.GdipFillRectangle(gfx, grip_b, 12.0 * scale, 18.0 * scale, 1.8 * scale, 16.0 * scale)
-            gp.GdipFillRectangle(gfx, grip_b, 16.0 * scale, 18.0 * scale, 1.8 * scale, 16.0 * scale)
-            gp.GdipDeleteBrush(grip_b)
-
-        dot_col = _argb(255, 245, 158, 11) if is_paused else _argb(255, 56, 189, 248)
-        halo_col = _argb(60, 245, 158, 11) if is_paused else _argb(75, 56, 189, 248)
-        dot_x, dot_y = 26.0 * scale, (float(h) - 10.0 * scale) / 2.0
+        # Delicate breathing status indicator dot (no cluttered grip bars)
+        dot_size = 7.0 * scale
+        dot_x = 14.0 * scale
+        dot_y = (float(h) - dot_size) / 2.0
+        if is_paused:
+            dot_col = _argb(255, 251, 191, 36)
+            halo_col = _argb(44, 251, 191, 36)
+        else:
+            dot_col = _argb(255, 56, 189, 248)
+            halo_col = _argb(int(round(52 * pulse)), 56, 189, 248)
         hb = ctypes.c_void_p()
         if gp.GdipCreateSolidFill(halo_col, ctypes.byref(hb)) == 0 and hb.value:
-            gp.GdipFillEllipse(gfx, hb, dot_x - 4.0 * scale, dot_y - 4.0 * scale, 18.0 * scale, 18.0 * scale)
+            gp.GdipFillEllipse(gfx, hb, dot_x - 3.5 * scale, dot_y - 3.5 * scale, dot_size + 7.0 * scale, dot_size + 7.0 * scale)
             gp.GdipDeleteBrush(hb)
         db = ctypes.c_void_p()
         if gp.GdipCreateSolidFill(dot_col, ctypes.byref(db)) == 0 and db.value:
-            gp.GdipFillEllipse(gfx, db, dot_x, dot_y, 10.0 * scale, 10.0 * scale)
+            gp.GdipFillEllipse(gfx, db, dot_x, dot_y, dot_size, dot_size)
             gp.GdipDeleteBrush(db)
 
-        # Compute button rectangles on right
-        btn_h = 30.0 * scale
+        # Right-aligned controls: compact primary pill + circular ghost close (×) button
+        btn_h = 24.0 * scale
         btn_y = (float(h) - btn_h) / 2.0
-        abort_w = 78.0 * scale
-        prim_w = (88.0 if is_paused else 62.0) * scale
-        pad_r = 12.0 * scale
-        gap = 8.0 * scale
-        ax = float(w) - pad_r - abort_w
+        abort_d = 24.0 * scale
+        prim_w = (76.0 if is_paused else 48.0) * scale
+        pad_r = 8.0 * scale
+        gap = 6.0 * scale
+        ax = float(w) - pad_r - abort_d
         px = ax - gap - prim_w
+        div_x = px - 9.0 * scale
         self._primary_btn_local = (px, btn_y, prim_w, btn_h)
-        self._abort_btn_local = (ax, btn_y, abort_w, btn_h)
+        self._abort_btn_local = (ax, btn_y, abort_d, abort_d)
 
-        # Draw primary button ([接管] / [交回 Agent])
-        p_path = self._api.make_rounded_path(px, btn_y, prim_w, btn_h, 9.0 * scale)
+        # Hairline vertical divider
+        div_b = ctypes.c_void_p()
+        if gp.GdipCreateSolidFill(_argb(32, 255, 255, 255), ctypes.byref(div_b)) == 0 and div_b.value:
+            gp.GdipFillRectangle(gfx, div_b, div_x, (float(h) - 14.0 * scale) / 2.0, max(1.0, 1.0 * scale), 14.0 * scale)
+            gp.GdipDeleteBrush(div_b)
+
+        # Primary button ([接管] frosted chip or [交回 Agent] soft cobalt pill)
+        p_path = self._api.make_rounded_path(px, btn_y, prim_w, btn_h, btn_h / 2.0)
         if is_paused:
-            p_bg = _argb(255, 36, 150, 255) if self._hover_btn == "primary" else _argb(242, 22, 132, 242)
+            p_bg = _argb(245, 79, 146, 255) if self._hover_btn == "primary" else _argb(228, 59, 130, 246)
         else:
-            p_bg = _argb(70, 255, 255, 255) if self._hover_btn == "primary" else _argb(38, 255, 255, 255)
+            p_bg = _argb(54, 255, 255, 255) if self._hover_btn == "primary" else _argb(26, 255, 255, 255)
         pb = ctypes.c_void_p()
         if gp.GdipCreateSolidFill(p_bg, ctypes.byref(pb)) == 0 and pb.value:
             gp.GdipFillPath(gfx, pb, p_path)
             gp.GdipDeleteBrush(pb)
+        if not is_paused:
+            pp = ctypes.c_void_p()
+            if gp.GdipCreatePen1(_argb(38, 255, 255, 255), max(1.0, 1.0 * scale), 2, ctypes.byref(pp)) == 0 and pp.value:
+                gp.GdipDrawPath(gfx, pp, p_path)
+                gp.GdipDeletePen(pp)
         gp.GdipDeletePath(p_path)
 
-        # Draw abort button ([终止任务])
-        a_path = self._api.make_rounded_path(ax, btn_y, abort_w, btn_h, 9.0 * scale)
-        a_bg = _argb(115, 220, 56, 68) if self._hover_btn == "abort" else _argb(72, 196, 52, 62)
+        # Minimal circular ghost abort/close (×) icon button (only tints soft rose on hover!)
+        a_bg = _argb(76, 239, 68, 68) if self._hover_btn == "abort" else _argb(14, 255, 255, 255)
         ab = ctypes.c_void_p()
         if gp.GdipCreateSolidFill(a_bg, ctypes.byref(ab)) == 0 and ab.value:
-            gp.GdipFillPath(gfx, ab, a_path)
+            gp.GdipFillEllipse(gfx, ab, ax, btn_y, abort_d, abort_d)
             gp.GdipDeleteBrush(ab)
-        gp.GdipDeletePath(a_path)
+        x_col = _argb(250, 254, 202, 202) if self._hover_btn == "abort" else _argb(185, 203, 213, 225)
+        xp = ctypes.c_void_p()
+        if gp.GdipCreatePen1(x_col, max(1.3, 1.5 * scale), 2, ctypes.byref(xp)) == 0 and xp.value:
+            gp.GdipSetPenStartCap(xp, 2)  # LineCapRound
+            gp.GdipSetPenEndCap(xp, 2)
+            cx_a = ax + abort_d / 2.0
+            cy_a = btn_y + abort_d / 2.0
+            arm = 3.8 * scale
+            gp.GdipDrawLine(gfx, xp, cx_a - arm, cy_a - arm, cx_a + arm, cy_a + arm)
+            gp.GdipDrawLine(gfx, xp, cx_a + arm, cy_a - arm, cx_a - arm, cy_a + arm)
+            gp.GdipDeletePen(xp)
 
-        # Draw typography
+        # Single-row clean typography
         fam = self._get_font_family()
         if fam.value:
             fmt_left = ctypes.c_void_p()
@@ -859,15 +895,14 @@ class WindowsOverlayApp:
                         gp.GdipDeleteBrush(b)
                     gp.GdipDeleteFont(f)
 
-            text_x = 44.0 * scale
-            text_w = max(80.0 * scale, px - text_x - 6.0 * scale)
-            _draw_text("OONE Agent", _RectF(text_x, 6.0 * scale, text_w, 20.0 * scale), 12.5, True, _argb(255, 248, 250, 252), fmt_left)
-            sub_txt = "已由您接管（等待交回）" if is_paused else "Agent 正在控制"
-            _draw_text(sub_txt, _RectF(text_x, 26.0 * scale, text_w, 19.0 * scale), 10.5, False, dot_col, fmt_left)
+            text_x = 27.0 * scale
+            text_w = max(72.0 * scale, div_x - text_x - 6.0 * scale)
+            status_txt = "已接管 · 待交回" if is_paused else "OONE · 控制中"
+            status_col = _argb(255, 253, 230, 138) if is_paused else _argb(245, 241, 245, 249)
+            _draw_text(status_txt, _RectF(text_x, 0.0, text_w, float(h)), 11.2, False, status_col, fmt_left)
 
             p_label = "交回 Agent" if is_paused else "接管"
-            _draw_text(p_label, _RectF(px, btn_y, prim_w, btn_h), 11.5, True, _argb(255, 255, 255, 255), fmt_center)
-            _draw_text("终止任务", _RectF(ax, btn_y, abort_w, btn_h), 11.5, False, _argb(255, 252, 165, 165), fmt_center)
+            _draw_text(p_label, _RectF(px, btn_y, prim_w, btn_h), 10.8, is_paused, _argb(255, 255, 255, 255), fmt_center)
 
             if fmt_left.value:
                 gp.GdipDeleteStringFormat(fmt_left)
@@ -906,13 +941,15 @@ class WindowsOverlayApp:
         self._request_exit()
 
     def _handle_user_clicked_browser(self) -> None:
-        if self._control_status != "running":
+        now = time.monotonic()
+        if self._control_status != "running" or not self._lease.is_takeover_armed(now):
             return
-        if (time.monotonic() - self._last_resume_mono) < 0.4:
+        if (now - self._last_resume_mono) < 0.4:
             return
         self._store.set_control_status("paused", reason="user_clicked_browser")
         self._control_status = "paused"
-        self._action_label = "已由您接管（暂停中）"
+        self._action_label = "已接管 · 待交回"
+        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
         self._redraw_glow()
         self._redraw_pill()
 
@@ -930,8 +967,10 @@ class WindowsOverlayApp:
             n_code >= 0
             and self._auto_takeover_on_click
             and self._control_status == "running"
+            and self._overlay_shown
             and self._target_visible
             and self._target_hwnd
+            and self._lease.is_takeover_armed(time.monotonic())
             and w_param in (_WM_LBUTTONDOWN, _WM_RBUTTONDOWN)
         ):
             with suppress(Exception):
@@ -1029,14 +1068,20 @@ class WindowsOverlayApp:
                 continue
             kind = str(msg.get("type") or "")
             if kind == "ping":
+                now = time.monotonic()
                 reply = {
                     "ok": True,
                     "state": {
                         "backend": "windows_win32",
                         "control_status": self._control_status,
                         "target_visible": self._target_visible,
+                        "overlay_shown": self._overlay_shown,
+                        "lease_active": self._lease.is_active(now),
+                        "lease_waiting": self._lease.is_waiting(now),
                         "target_hwnd": self._target_hwnd,
                         "click_to_takeover": bool(self._mouse_hook),
+                        "capture_excluded": bool(self._capture_excluded_applied),
+                        "double_esc_takeover": True,
                         "cursor_visible": self._cursor_visible,
                         "action_label": self._action_label,
                     },
@@ -1046,6 +1091,18 @@ class WindowsOverlayApp:
             elif kind == "stop":
                 self._request_exit()
                 return False
+            elif kind == "lease":
+                now = time.monotonic()
+                self._lease.on_lease(
+                    now,
+                    active=bool(msg.get("active")),
+                    waiting=bool(msg.get("waiting")),
+                    ttl_seconds=float(msg.get("ttl_seconds") or 90.0),
+                    hold_seconds=float(msg.get("hold_seconds") if msg.get("hold_seconds") is not None else 4.0),
+                )
+                if not bool(msg.get("active")) and not bool(msg.get("waiting")):
+                    self._cursor_visible = False
+                dirty = True
             elif kind == "cursor":
                 if "x" in msg and "y" in msg:
                     self._cursor_css_x = float(msg["x"])
@@ -1053,10 +1110,12 @@ class WindowsOverlayApp:
                     self._cursor_visible = True
                 if msg.get("label"):
                     self._action_label = str(msg["label"])[:32]
+                self._lease.on_activity(time.monotonic(), hold_seconds=5.0)
                 dirty = True
             elif kind == "action":
                 if msg.get("label"):
                     self._action_label = str(msg["label"])[:32]
+                self._lease.on_activity(time.monotonic(), hold_seconds=5.0)
                 dirty = True
             elif kind == "viewport":
                 if float(msg.get("width") or 0) > 0:
@@ -1099,10 +1158,11 @@ class WindowsOverlayApp:
             return
         fl, ft, fw, fh = self._frame_rect
         scale = self._get_scale_for_hwnd(hwnd)
-        pw = min(max(240, int(round(368.0 * scale))), max(240, fw - 24))
-        ph = int(round(54.0 * scale))
+        base_w = 282.0 if self._control_status == "paused" else 244.0
+        pw = min(max(210, int(round(base_w * scale))), max(210, fw - 24))
+        ph = int(round(38.0 * scale))
         base_pl = fl + max(0, (fw - pw) // 2)
-        base_pt = ft + max(12, fh - ph - int(round(18.0 * scale)))
+        base_pt = ft + max(12, fh - ph - int(round(14.0 * scale)))
         # Clamp user drag offset strictly inside the Chrome frame
         min_pl, max_pl = fl + 12, max(fl + 12, fl + fw - pw - 12)
         min_pt, max_pt = ft + 12, max(ft + 12, ft + fh - ph - 12)
@@ -1137,34 +1197,42 @@ class WindowsOverlayApp:
         if self._tick_count % 5 == 0:
             self._sync_control_from_db()
 
+        now = time.monotonic()
+        lease_visible = self._lease.is_visible(now)
+        if self._lease.should_auto_exit(now):
+            self._request_exit()
+            return
+
         chrome_hwnd = self._find_target_chrome_hwnd()
         visible = False
         geom = None
-        if chrome_hwnd and self._api.user32.IsWindow(chrome_hwnd):
+        if lease_visible and chrome_hwnd and self._api.user32.IsWindow(chrome_hwnd):
             if self._api.user32.IsWindowVisible(chrome_hwnd) and not self._api.user32.IsIconic(chrome_hwnd):
                 geom = self._read_chrome_geometry(chrome_hwnd)
                 visible = geom is not None
 
         if visible and geom is not None:
             self._missing_ticks = 0
-            was_visible = self._target_visible
+            was_shown = self._overlay_shown
             frame_rect, client_rect = geom
-            geom_changed = (frame_rect != self._frame_rect) or (client_rect != self._client_rect) or (not was_visible)
+            geom_changed = (frame_rect != self._frame_rect) or (client_rect != self._client_rect) or (not was_shown)
             self._frame_rect = frame_rect
             self._client_rect = client_rect
             self._target_visible = True
+            self._overlay_shown = True
 
             fl, ft, fw, fh = frame_rect
             self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, geom_changed=geom_changed, udp_dirty=udp_dirty)
-            # Lightweight foreground-only double-Esc emergency stop (no global keyboard hook).
-            if self._control_status == "running":
+            # Lightweight foreground-only double-Esc emergency stop (armed ONLY while Agent is active).
+            if self._control_status == "running" and self._lease.is_takeover_armed(now):
                 fg_hwnd = int(self._api.user32.GetForegroundWindow() or 0)
-                if fg_hwnd == chrome_hwnd and (time.monotonic() - self._last_resume_mono) >= 0.4:
+                if fg_hwnd == chrome_hwnd and (now - self._last_resume_mono) >= 0.4:
                     esc_down = bool(self._api.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
-                    if self._esc_detector.feed(esc_down, time.monotonic()):
+                    if self._esc_detector.feed(esc_down, now):
                         self._control_status = "paused"
-                        self._action_label = "已由您接管（双击 Esc 暂停）"
+                        self._action_label = "已接管 · 待交回"
                         self._store.set_control_status("paused", reason="user_double_esc")
+                        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
                         self._redraw_glow()
                         self._redraw_pill()
                 else:
@@ -1173,8 +1241,10 @@ class WindowsOverlayApp:
                 self._esc_detector.reset()
         else:
             self._esc_detector.reset()
-            if self._target_visible:
+            if self._overlay_shown or self._target_visible:
                 self._target_visible = False
+                self._overlay_shown = False
+                self._cursor_visible = False
                 self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
                 self._api.user32.ShowWindow(self._pill_hwnd, _SW_HIDE)
             # Auto-exit cleanly once all tracked browser PIDs terminate

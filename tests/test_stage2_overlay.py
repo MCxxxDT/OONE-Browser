@@ -25,6 +25,7 @@ from oone_browser.overlay import (
     stop_overlay_udp,
     write_overlay_info,
 )
+from oone_browser.overlay.protocol import OverlayVisibilityLease
 from oone_browser.paths import BrowserPaths
 from oone_browser.service import BrowserService
 
@@ -220,6 +221,35 @@ def test_macos_and_linux_overlay_backends_and_swift_source(isolated_paths: Brows
     linux_be = LinuxNoopOverlayBackend()
     l_res = linux_be.launch(paths=isolated_paths, profile="default", cdp_port=9222, target_pids=[1234])
     assert l_res["running"] is False and l_res["degraded"] is True and l_res["zero_dom_injection"] is True
+
+
+def test_overlay_visibility_lease_auto_hides_and_disarms_when_idle() -> None:
+    lease = OverlayVisibilityLease(initial_hold_seconds=4.0, now_mono=100.0)
+    # Brief boot visibility pulse, then auto-hides & disarms click/Esc takeover once idle!
+    assert lease.is_visible(101.0) is True
+    assert lease.is_takeover_armed(101.0) is True
+    assert lease.is_visible(105.0) is False
+    assert lease.is_takeover_armed(105.0) is False
+
+    # Active Agent command arms & shows overlay; releasing holds briefly then auto-hides cleanly.
+    lease.on_lease(110.0, active=True, ttl_seconds=60.0)
+    assert lease.is_visible(120.0) is True
+    assert lease.is_takeover_armed(120.0) is True
+
+    lease.on_lease(125.0, active=False, waiting=False, hold_seconds=4.0)
+    assert lease.is_visible(127.0) is True
+    assert lease.is_visible(130.0) is False
+    assert lease.is_takeover_armed(130.0) is False
+
+    # Waiting for user handoff shows calm overlay without arming running-mode click-pause.
+    lease.on_lease(140.0, active=False, waiting=True, ttl_seconds=12.0)
+    assert lease.is_visible(145.0) is True
+    assert lease.is_waiting(145.0) is True
+    assert lease.is_takeover_armed(145.0) is False
+    assert lease.is_visible(155.0) is False
+
+    # Long idle (>15min) signals helper auto-exit.
+    assert lease.should_auto_exit(140.0 + 905.0) is True
 
 
 async def test_service_and_cli_overlay_lifecycle_and_live_cursor_streaming(

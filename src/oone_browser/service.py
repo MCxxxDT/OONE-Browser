@@ -60,6 +60,21 @@ from .state_store import CrossProcessFileLock, ProfileStateStore
 from .watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
 
 
+_AGENT_CONTROL_COMMANDS: frozenset[str] = frozenset(
+    {
+        "navigate",
+        "snapshot",
+        "read",
+        "screenshot",
+        "click",
+        "type",
+        "key",
+        "scroll",
+        "batch",
+    }
+)
+
+
 class BrowserService:
     """Single source-of-truth service facade invoked identically by CLI and MCP."""
 
@@ -180,42 +195,50 @@ class BrowserService:
         deadline = float(self._clock.monotonic()) + total_wait
         wall_elapsed = 0.0
         waited = 0.0
+        last_lease_ping = -999.0
 
-        while True:
-            try:
-                await enforce_control_gate(gate, profile=profile, command="await_resume")
-                break
-            except ControlBlockedError as exc:
-                if exc.code == ErrorCode.EXECUTION_ABORTED:
-                    raise
-                if float(self._clock.monotonic()) >= deadline or wall_elapsed >= total_wait:
-                    st_data, vis, own = await self._sessions.status(
-                        profile=profile, cdp_http=cdp_http, port=port
-                    )
-                    return (
-                        {
-                            "resumed": False,
-                            "still_paused": True,
-                            "waited_seconds": round(waited, 2),
-                            "control_reason": exc.message,
-                            "current_page": {
-                                "url": st_data.get("url", ""),
-                                "title": st_data.get("title", ""),
-                                "viewport": st_data.get("viewport"),
-                                "page_tab_count": st_data.get("page_tab_count", 0),
-                                "window_count": st_data.get("window_count", 0),
+        try:
+            while True:
+                now_mono = time.monotonic()
+                if (now_mono - last_lease_ping) >= 2.0:
+                    self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=12.0)
+                    last_lease_ping = now_mono
+                try:
+                    await enforce_control_gate(gate, profile=profile, command="await_resume")
+                    break
+                except ControlBlockedError as exc:
+                    if exc.code == ErrorCode.EXECUTION_ABORTED:
+                        raise
+                    if float(self._clock.monotonic()) >= deadline or wall_elapsed >= total_wait:
+                        st_data, vis, own = await self._sessions.status(
+                            profile=profile, cdp_http=cdp_http, port=port
+                        )
+                        return (
+                            {
+                                "resumed": False,
+                                "still_paused": True,
+                                "waited_seconds": round(waited, 2),
+                                "control_reason": exc.message,
+                                "current_page": {
+                                    "url": st_data.get("url", ""),
+                                    "title": st_data.get("title", ""),
+                                    "viewport": st_data.get("viewport"),
+                                    "page_tab_count": st_data.get("page_tab_count", 0),
+                                    "window_count": st_data.get("window_count", 0),
+                                },
                             },
-                        },
-                        vis,
-                        own,
-                    )
-                before_mono = float(self._clock.monotonic())
-                await self._sleep_fn(step)
-                after_mono = float(self._clock.monotonic())
-                dt = (after_mono - before_mono) if after_mono > before_mono else step
-                waited += dt
-                if after_mono <= before_mono:
-                    wall_elapsed += step
+                            vis,
+                            own,
+                        )
+                    before_mono = float(self._clock.monotonic())
+                    await self._sleep_fn(step)
+                    after_mono = float(self._clock.monotonic())
+                    dt = (after_mono - before_mono) if after_mono > before_mono else step
+                    waited += dt
+                    if after_mono <= before_mono:
+                        wall_elapsed += step
+        finally:
+            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=3.0)
 
         st_data, vis, own = await self._sessions.status(
             profile=profile, cdp_http=cdp_http, port=port
@@ -254,6 +277,9 @@ class BrowserService:
         visibility: WindowVisibilityState = "unknown"
         ownership: OwnershipMode = "none"
         resumed_from_pause = False
+        leases_overlay = command in _AGENT_CONTROL_COMMANDS
+        if leases_overlay:
+            self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
         try:
             self._paths.ensure_profile_dirs(profile)
             try:
@@ -398,6 +424,9 @@ class BrowserService:
                     details={},
                 ),
             )
+        finally:
+            if leases_overlay:
+                self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
 
     async def start(
         self,
@@ -1055,6 +1084,7 @@ class BrowserService:
             state = store.load_state()
             dec = store.set_control_status("paused", reason=reason)
             self._overlay.notify_control(profile, "paused", reason=reason)
+            self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=30.0)
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -1076,6 +1106,7 @@ class BrowserService:
             state = store.load_state()
             dec = store.set_control_status("running", reason="")
             self._overlay.notify_control(profile, "running", reason="")
+            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -1313,28 +1344,32 @@ class BrowserService:
                             cdp_http=cdp_http,
                             port=port,
                         ) as (store, _state, host, session, own):
-                            ownership = own
-                            visibility = await host.async_get_window_visibility_state(session=session)
-                            executor = self._make_executor(store, profile=profile)
-                            data, pw, pi = await execute_recipe_on_session(
-                                session,
-                                store,
-                                host,
-                                executor,
-                                recipe,
-                                profile=profile,
-                                variables=variables,
-                                start_step=current_start,
-                                stop_before_irreversible=stop_before_irreversible,
-                                dry_run=dry_run,
-                                fast=fast,
-                                visibility=visibility,
-                                ownership=own,
-                                clock=self._clock,
-                                on_overlay_label=lambda lbl: self._overlay.notify_action(
-                                    profile, "recipe", label=lbl
-                                ),
-                            )
+                            self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
+                            try:
+                                ownership = own
+                                visibility = await host.async_get_window_visibility_state(session=session)
+                                executor = self._make_executor(store, profile=profile)
+                                data, pw, pi = await execute_recipe_on_session(
+                                    session,
+                                    store,
+                                    host,
+                                    executor,
+                                    recipe,
+                                    profile=profile,
+                                    variables=variables,
+                                    start_step=current_start,
+                                    stop_before_irreversible=stop_before_irreversible,
+                                    dry_run=dry_run,
+                                    fast=fast,
+                                    visibility=visibility,
+                                    ownership=own,
+                                    clock=self._clock,
+                                    on_overlay_label=lambda lbl: self._overlay.notify_action(
+                                        profile, "recipe", label=lbl
+                                    ),
+                                )
+                            finally:
+                                self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
                             total_paced += pw
                             if pi is not None:
                                 last_pacing = pi

@@ -388,7 +388,7 @@ wheels = [
 
 [[package]]
 name = "oone-browser"
-version = "0.6.1"
+version = "0.6.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

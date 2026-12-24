@@ -157,6 +157,27 @@ class OverlayManager:
     def notify_control(self, profile: str, status: str, *, reason: str = "") -> bool:
         return self._emit(profile, "control", {"status": status, "reason": reason})
 
+    def notify_lease(
+        self,
+        profile: str,
+        *,
+        active: bool,
+        waiting: bool = False,
+        ttl_seconds: float = 90.0,
+        hold_seconds: float = 4.0,
+    ) -> bool:
+        """Signal active Agent control or handoff-wait lease so idle overlays auto-hide cleanly."""
+        return self._emit(
+            profile,
+            "lease",
+            {
+                "active": bool(active),
+                "waiting": bool(waiting),
+                "ttl_seconds": float(ttl_seconds),
+                "hold_seconds": float(hold_seconds),
+            },
+        )
+
     def notify_target(self, profile: str, pids: list[int]) -> bool:
         clean = [int(p) for p in pids if int(p) > 0]
         return self._emit(profile, "target", {"pids": clean})
