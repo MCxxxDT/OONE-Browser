@@ -1,0 +1,34 @@
+name: Cross-Platform Offline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev and MCP dependencies
+        run: uv sync --extra mcp --group dev
+
+      - name: Verify CLI startup & help smoke test
+        run: uv run --extra mcp oone-browser --help
+
+      - name: Run offline test suite
+        run: uv run --extra mcp pytest -q -s
