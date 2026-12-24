@@ -923,17 +923,19 @@ class WindowsOverlayApp:
         self._api.commit_layered_surface(self._pill_hwnd, pl, pt, pw, ph, self._draw_pill_surface)
 
     def _handle_primary_button(self) -> None:
+        now = time.monotonic()
         if self._control_status == "paused":
             self._store.set_control_status("running", reason="")
             self._control_status = "running"
             self._action_label = "Agent 正在恢复"
-            self._last_resume_mono = time.monotonic()
+            self._last_resume_mono = now
+            self._lease.on_lease(now, active=False, waiting=False, hold_seconds=2.0)
         else:
             self._store.set_control_status("paused", reason="user_takeover_button")
             self._control_status = "paused"
-            self._action_label = "已由您接管（暂停中）"
-        self._redraw_glow()
-        self._redraw_pill()
+            self._action_label = "已接管 · 待交回"
+            self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
+        self._position_pill_for_frame(update_glow=True, udp_dirty=True)
 
     def _handle_abort_button(self) -> None:
         self._store.set_control_status("aborted", reason="user_aborted_button")
@@ -950,8 +952,7 @@ class WindowsOverlayApp:
         self._control_status = "paused"
         self._action_label = "已接管 · 待交回"
         self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
-        self._redraw_glow()
-        self._redraw_pill()
+        self._position_pill_for_frame(update_glow=True, udp_dirty=True)
 
     def _hit_test_pill(self, lx: int, ly: int) -> str:
         px, py, pw, ph = self._primary_btn_local
@@ -1170,6 +1171,7 @@ class WindowsOverlayApp:
         pt = max(min_pt, min(max_pt, base_pt + self._pill_offset_y))
         self._pill_offset_x = pl - base_pl
         self._pill_offset_y = pt - base_pt
+        pill_size_changed = (pw, ph) != (self._pill_rect_screen[2], self._pill_rect_screen[3])
         self._pill_rect_screen = (pl, pt, pw, ph)
 
         insert_after = self._find_insert_after_above_chrome(hwnd)
@@ -1180,9 +1182,9 @@ class WindowsOverlayApp:
             self._api.user32.SetWindowPos(
                 self._glow_hwnd, self._pill_hwnd, fl, ft, fw, fh, _SWP_NOACTIVATE | _SWP_SHOWWINDOW
             )
-            if geom_changed or udp_dirty or (self._tick_count % 2 == 0):
+            if geom_changed or udp_dirty or pill_size_changed or (self._tick_count % 2 == 0):
                 self._redraw_glow()
-            if geom_changed or udp_dirty:
+            if geom_changed or udp_dirty or pill_size_changed:
                 self._redraw_pill()
         else:
             self._redraw_pill()
@@ -1233,8 +1235,7 @@ class WindowsOverlayApp:
                         self._action_label = "已接管 · 待交回"
                         self._store.set_control_status("paused", reason="user_double_esc")
                         self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
-                        self._redraw_glow()
-                        self._redraw_pill()
+                        self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, udp_dirty=True)
                 else:
                     self._esc_detector.reset()
             else:

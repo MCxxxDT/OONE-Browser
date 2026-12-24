@@ -480,14 +480,17 @@ final class MacOverlayCoordinator: NSObject {
     }
 
     private func handlePrimaryButton() {
+        let now = ProcessInfo.processInfo.systemUptime
         if state.controlStatus == "paused" {
             state.controlStatus = "running"
             state.actionLabel = "Agent 正在恢复"
-            state.lastResumeMonotonic = ProcessInfo.processInfo.systemUptime
+            state.lastResumeMonotonic = now
+            state.onLease(now: now, active: false, waiting: false, ttlSeconds: 90.0, holdSeconds: 2.0)
             invokeControlBridge(action: "resume")
         } else {
             state.controlStatus = "paused"
-            state.actionLabel = "已由您接管（暂停中）"
+            state.actionLabel = "已接管 · 待交回"
+            state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
             invokeControlBridge(action: "pause", reason: "user_takeover_button")
         }
         glowView.needsDisplay = true
@@ -517,7 +520,8 @@ final class MacOverlayCoordinator: NSObject {
             if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
                self.state.targetPids.contains(frontPid) {
                 self.state.controlStatus = "paused"
-                self.state.actionLabel = "已由您接管（暂停中）"
+                self.state.actionLabel = "已接管 · 待交回"
+                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
                 self.invokeControlBridge(action: "pause", reason: "user_clicked_browser")
                 self.glowView.needsDisplay = true
                 self.pillView.needsDisplay = true
@@ -538,12 +542,12 @@ final class MacOverlayCoordinator: NSObject {
                 self.state.lastEscPressMonotonic = 0
                 return
             }
-            let now = ProcessInfo.processInfo.systemUptime
             if now - self.state.lastResumeMonotonic < 0.4 { return }
             if self.state.lastEscPressMonotonic > 0 && (now - self.state.lastEscPressMonotonic) <= 0.8 {
                 self.state.lastEscPressMonotonic = 0
                 self.state.controlStatus = "paused"
-                self.state.actionLabel = "已由您接管（双击 Esc 暂停）"
+                self.state.actionLabel = "已接管 · 待交回"
+                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
                 self.invokeControlBridge(action: "pause", reason: "user_double_esc")
                 self.glowView.needsDisplay = true
                 self.pillView.needsDisplay = true
