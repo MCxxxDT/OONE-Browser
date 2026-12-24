@@ -205,6 +205,9 @@ class ProfileDaemonServer:
             "resume",
             "abort",
             "await_resume",
+            "overlay_start",
+            "overlay_status",
+            "overlay_stop",
         }
     )
 

@@ -1,4 +1,4 @@
-# oone-browser CLI 参考手册（v0.2.0）
+# oone-browser CLI 参考手册（v0.3.0）
 
 ## 全局选项
 
@@ -58,14 +58,15 @@
 }
 ```
 
-## 新增 Stage 1 子命令速查
+## Stage 1 & Stage 2 核心子命令速查
 
 | 命令 | 说明 |
 | :--- | :--- |
 | `oone-browser snapshot [--all] [--include-offscreen] [--max-elements 120]` | 零 `Runtime.enable` 紧凑 AX 树快照，生成 `@eN` 编号与精确 CSS 包围盒并缓存至 `state.db` |
-| `oone-browser click/type/scroll --ref @eN` | 按最新快照 `@eN` 精确包围盒执行拟人贝塞尔物理操作（自动带框内微抖动） |
+| `oone-browser click/type/scroll --ref @eN` | 按最新快照 `@eN` 精确包围盒执行拟人贝塞尔物理操作（自动带框内微抖动并同步驱动原生光标覆盖层） |
 | `oone-browser batch --stdin \| --steps <json> \| --steps-file <path> [--continue-on-error]` | 单进程、单 WebSocket、单互斥锁顺序执行多步动作流（支持中途被人工接管秒停并等待恢复） |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 跨平台本地轻守护（macOS/Linux 用 `0600` Unix Domain Socket，Windows 用 `127.0.0.1` 随机端口+令牌） |
+| `oone-browser overlay start \| status \| stop [--no-click-takeover]` | Windows / macOS 原生零 DOM 注入可视化覆盖层（发光蓝边、移动光标标签、可拖动「接管 / 交回 Agent / 终止任务」胶囊、一碰即停；`start` 时桌面端自动启用，可用 `--no-overlay` 关闭） |
 | `oone-browser pause / resume / abort / await-resume` | 人工接管控制门管理与零 Token 静默等待唤醒 |
 
 ## 错误码与恢复建议

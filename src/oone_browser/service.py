@@ -16,7 +16,7 @@ from .batch import execute_batch_on_session, parse_batch_steps
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_mapping, redact_text
 from .core.transport import CdpWebSocket
-from .core.window_host import ChromeWindowHost
+from .core.window_host import ChromeWindowHost, listening_pids_on_port
 from .errors import ControlBlockedError, ErrorCode, InvalidArgsError, OoneBrowserError
 from .hooks import (
     ActionEvent,
@@ -40,6 +40,7 @@ from .models import (
     WatchEvent,
     WindowVisibilityState,
 )
+from .overlay import OverlayManager, is_auto_overlay_enabled
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo
 from .screenshot import ImageFormat, capture_screenshot
@@ -69,6 +70,8 @@ class BrowserService:
         observers: Sequence[EventObserver] = (),
         control_gate: ControlGate | None = None,
         telemetry_sink: TelemetrySink | None = None,
+        overlay_manager: OverlayManager | None = None,
+        auto_overlay: bool | None = None,
         lock_timeout: float = 60.0,
         quiet_tail_seconds: float = 2.0,
     ) -> None:
@@ -79,6 +82,9 @@ class BrowserService:
         self._observer = CompositeEventObserver(observers)
         self._custom_control_gate = control_gate
         self._telemetry_sink = resolve_telemetry_sink(telemetry_sink)
+        self._listening_pids_fn = listening_pids_fn or listening_pids_on_port
+        self._overlay = overlay_manager or OverlayManager(self._paths)
+        self._auto_overlay = auto_overlay
         self._lock_timeout = float(lock_timeout)
         self._quiet_tail_seconds = float(quiet_tail_seconds)
         self._sessions = SessionManager(
@@ -110,7 +116,7 @@ class BrowserService:
             clock=self._clock,
         )
 
-    def _make_executor(self, store: ProfileStateStore) -> ActionExecutor:
+    def _make_executor(self, store: ProfileStateStore, *, profile: str = "default") -> ActionExecutor:
         return ActionExecutor(
             clock=self._clock,
             sleep_fn=self._sleep_fn,
@@ -118,7 +124,27 @@ class BrowserService:
             observer=self._observer,
             control_gate=self._control_gate_for(store),
             quiet_tail_seconds=self._quiet_tail_seconds,
+            on_cursor_fn=lambda x, y, lbl: self._overlay.notify_cursor(profile, x, y, label=lbl),
+            on_action_fn=lambda cmd, lbl: self._overlay.notify_action(profile, cmd, label=lbl),
         )
+
+    def _resolve_overlay_target_pids(self, profile: str, cdp_port: int) -> list[int]:
+        state = self.get_store(profile).load_state()
+        pids: set[int] = {int(p) for p in state.owned_pids if int(p) > 0}
+        if cdp_port > 0:
+            try:
+                pids.update(int(p) for p in self._listening_pids_fn(cdp_port) if int(p) > 0)
+            except Exception:
+                pass
+        return sorted(pids)
+
+    def _push_overlay_viewport(self, profile: str, viewport: Any) -> None:
+        if isinstance(viewport, dict):
+            w = float(viewport.get("width") or 0.0)
+            h = float(viewport.get("height") or 0.0)
+            dpr = float(viewport.get("device_scale_factor") or 1.0)
+            if w > 0 and h > 0:
+                self._overlay.notify_viewport(profile, width=w, height=h, device_scale_factor=dpr)
 
     async def _wait_until_resumed_unlocked(
         self,
@@ -369,6 +395,7 @@ class BrowserService:
         wait_timeout: float = 10.0,
         new_tab: bool = False,
         allow_url_new_tab: bool = False,
+        overlay: bool | None = None,
     ) -> CommandResponse:
         async def _op():
             data, vis, own = await self._sessions.start(
@@ -383,6 +410,19 @@ class BrowserService:
                 new_tab=new_tab,
                 allow_url_new_tab=allow_url_new_tab,
             )
+            want_overlay = is_auto_overlay_enabled(overlay if overlay is not None else self._auto_overlay)
+            if want_overlay:
+                cdp_port_val = int(data.get("cdp_port") or 0)
+                target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+                ov_state = await asyncio.to_thread(
+                    self._overlay.start,
+                    profile=profile,
+                    cdp_port=cdp_port_val,
+                    target_pids=target_pids,
+                )
+                data["overlay"] = ov_state
+                self._push_overlay_viewport(profile, data.get("viewport"))
+                self._overlay.notify_action(profile, "start", label="Agent 已连接")
             await self._observer.emit(
                 ActionEvent(
                     event_type="session.started",
@@ -451,6 +491,7 @@ class BrowserService:
         include_external: bool = False,
     ) -> CommandResponse:
         async def _op():
+            await asyncio.to_thread(self._overlay.stop, profile)
             data, vis, own = await self._sessions.stop(
                 profile=profile,
                 cdp_http=cdp_http,
@@ -524,6 +565,7 @@ class BrowserService:
         async def _op():
             store = self.get_store(profile)
             await enforce_control_gate(self._control_gate_for(store), profile=profile, command="navigate")
+            self._overlay.notify_action(profile, "navigate", label="正在打开页面")
             data, vis, own = await self._sessions.navigate(
                 url,
                 profile=profile,
@@ -580,6 +622,8 @@ class BrowserService:
                 )
                 store.save_snapshot(payload)
                 data = payload.model_dump()
+                self._push_overlay_viewport(profile, data.get("viewport"))
+                self._overlay.notify_action(profile, "snapshot", label="正在识别页面")
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
                 return data, vis, own, 0.0, None
@@ -684,7 +728,7 @@ class BrowserService:
             )
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
-                executor = self._make_executor(store)
+                executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.click(
                     session,
                     store,
@@ -747,7 +791,7 @@ class BrowserService:
             )
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
-                executor = self._make_executor(store)
+                executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.type_text(
                     session,
                     store,
@@ -804,7 +848,7 @@ class BrowserService:
             )
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
-                executor = self._make_executor(store)
+                executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.press_key(
                     session,
                     store,
@@ -860,7 +904,7 @@ class BrowserService:
             )
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
-                executor = self._make_executor(store)
+                executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await executor.scroll(
                     session,
                     store,
@@ -919,7 +963,8 @@ class BrowserService:
             )
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
-                executor = self._make_executor(store)
+                self._overlay.notify_action(profile, "batch", label="正在批量执行")
+                executor = self._make_executor(store, profile=profile)
                 data, paced_wait, pacing_info = await execute_batch_on_session(
                     session,
                     store,
@@ -960,6 +1005,7 @@ class BrowserService:
             store = self.get_store(profile)
             state = store.load_state()
             dec = store.set_control_status("paused", reason=reason)
+            self._overlay.notify_control(profile, "paused", reason=reason)
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -980,6 +1026,7 @@ class BrowserService:
             store = self.get_store(profile)
             state = store.load_state()
             dec = store.set_control_status("running", reason="")
+            self._overlay.notify_control(profile, "running", reason="")
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -1001,6 +1048,7 @@ class BrowserService:
             store = self.get_store(profile)
             state = store.load_state()
             dec = store.set_control_status("aborted", reason=reason)
+            self._overlay.notify_control(profile, "aborted", reason=reason)
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -1010,6 +1058,61 @@ class BrowserService:
             )
 
         return await self._run_command(command="abort", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_start(
+        self,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        auto_takeover_on_click: bool = True,
+    ) -> CommandResponse:
+        """Start (or re-attach) the OS-native zero-DOM-injection overlay for the active browser."""
+        async def _op():
+            st_data, vis, own = await self._sessions.status(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            cdp_port_val = int(st_data.get("cdp_port") or 0)
+            target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+            ov = await asyncio.to_thread(
+                self._overlay.start,
+                profile=profile,
+                cdp_port=cdp_port_val,
+                target_pids=target_pids,
+                auto_takeover_on_click=auto_takeover_on_click,
+            )
+            self._push_overlay_viewport(profile, st_data.get("viewport"))
+            return ov, vis, own, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_status(
+        self,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Inspect native overlay status and platform capabilities."""
+        async def _op():
+            state = self.get_store(profile).load_state()
+            ov = await asyncio.to_thread(self._overlay.status, profile)
+            return ov, "unknown", state.ownership, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)
+
+    async def overlay_stop(
+        self,
+        *,
+        profile: str = "default",
+    ) -> CommandResponse:
+        """Stop the OS-native overlay helper without closing the browser."""
+        async def _op():
+            state = self.get_store(profile).load_state()
+            ov = await asyncio.to_thread(self._overlay.stop, profile)
+            return ov, "unknown", state.ownership, 0.0, None
+
+        return await self._run_command(command="overlay", profile=profile, use_lock=False, fn=_op)
 
     async def await_resume(
         self,

@@ -90,6 +90,13 @@ class BrowserPaths:
     def daemon_info_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "daemon.json"
 
+    def overlay_info_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / "overlay.json"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self._root / "bin"
+
     def ensure_profile_dirs(self, profile: str = "default") -> Path:
         """Idempotently create profile, chrome-profile, and screenshots directories."""
         pdir = self.profile_dir(profile)

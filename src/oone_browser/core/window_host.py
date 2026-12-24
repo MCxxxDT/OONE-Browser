@@ -292,7 +292,11 @@ def build_chrome_launch_args(
     window_height: int = 860,
     keep_background_alive: bool = True,
 ) -> list[str]:
-    """Build Chrome CLI args locked to 127.0.0.1 loopback with Patchright-grade anti-automation hygiene."""
+    """Build vanilla Chrome CLI args locked to 127.0.0.1 loopback without automation flags or infobars.
+
+    Omitting both `--enable-automation` and `--disable-blink-features=AutomationControlled` keeps
+    `navigator.webdriver === false` natively while avoiding Chrome 130+'s unsupported-flag infobar.
+    """
     args = [
         str(chrome_exe),
         "--remote-debugging-address=127.0.0.1",
@@ -301,7 +305,6 @@ def build_chrome_launch_args(
         "--no-first-run",
         "--no-default-browser-check",
         "--hide-crash-restore-bubble",
-        "--disable-blink-features=AutomationControlled",
         f"--window-size={max(800, int(window_width))},{max(600, int(window_height))}",
     ]
     if keep_background_alive:

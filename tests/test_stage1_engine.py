@@ -46,9 +46,10 @@ from fake_cdp import FakeCdpBrowser, FakeCdpHub
 def test_patchright_anti_bot_launch_flags_and_platform_adapters(tmp_path: Path) -> None:
     pdir = tmp_path / "OONE Space Profile" / "chrome-profile"
     args = build_chrome_launch_args("chrome", cdp_port=9335, profile_dir=pdir)
-    assert "--disable-blink-features=AutomationControlled" in args
     assert "--hide-crash-restore-bubble" in args
     assert "--enable-automation" not in args
+    # Avoid Chrome 130+ unsupported-flag infobar; vanilla Chrome without --enable-automation already has webdriver=false.
+    assert "--disable-blink-features=AutomationControlled" not in args
 
     # Factory routing across all three target OS families.
     assert get_platform_adapter("win32").os_name == "windows"

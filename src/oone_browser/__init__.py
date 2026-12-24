@@ -46,10 +46,11 @@ from .models import (
     WatchEvent,
     WindowVisibilityState,
 )
+from .overlay import OverlayManager
 from .paths import BrowserPaths
 from .service import BrowserService
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ActionEvent",
@@ -76,6 +77,7 @@ __all__ = [
     "LockTimeoutError",
     "NoopTelemetrySink",
     "OoneBrowserError",
+    "OverlayManager",
     "OwnershipMode",
     "PaceMode",
     "PacingSnapshot",

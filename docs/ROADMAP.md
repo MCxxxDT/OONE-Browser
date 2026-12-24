@@ -16,13 +16,14 @@
 - [x] **跨平台轻量常驻守护 (`daemon`)**：macOS/Linux 使用 `0600` Unix Domain Socket，Windows 使用本机随机端口 + 32 字节 Bearer 密钥且无控制台黑框闪现。
 - [x] **零 Token 无缝人工接管 (`pause` / `resume` / `abort` / `await-resume` / `--on-pause wait`)**：用户介入期间释放并发锁并静默等待不断对话，交回后唤醒并返回最新页面状态提示重新核对。
 
-### Stage 2（下一步规划）Windows + macOS 原生零 DOM 注入可视化覆盖层
-- [ ] **零网页侵入原则**：绝不向业务页面注入任何 `<div/>` 或 JS（防 `MutationObserver` / Shadow DOM 检测），全部在操作系统窗口层独立绘制。
-- [ ] **视觉状态反馈**：紧贴受控浏览器窗口外沿的荧光蓝细边框、随拟人贝塞尔轨迹移动的半透明 Agent 光标胶囊、底部/顶角「我来接管 / 交回 Agent」快捷按钮。
-- [ ] **与 Stage 1 暂停引擎原生联动**：点击「我来接管」或主动点击页面即刻触发 `pause`，Agent 100ms 内平滑停手并进入零 Token 静默等待；点击「交回 Agent」触发 `resume` 自动唤醒续跑。
-- [ ] **跨端实现分域**：
-  - Windows：Win32 分层透明窗口 (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) + 独立可点击接管胶囊 + 窗口位置跟随；
-  - macOS：原生 `AppKit` 无焦点浮窗（`NSWindow` / `NSPanel`，`ignoresMouseEvents = true` + 独立接管控制条），兼容 TCC 权限降级。
+### Stage 2（v0.3.0 — 已完成并真机视觉验收）Windows + macOS 原生零 DOM 注入可视化覆盖层
+- [x] **零网页侵入原则**：绝不向业务页面注入任何 `<div/>` 或 JS（防 `MutationObserver` / Shadow DOM 检测），全部在操作系统窗口层独立绘制。
+- [x] **视觉状态反馈**：紧贴受控浏览器窗口外沿的发光蓝边（接管暂停时切换为柔和暖琥珀色）、随拟人贝塞尔轨迹移动的矢量 Agent 光标与中文状态胶囊、底部居中且支持按住拖动的暗色毛玻璃「接管 / 交回 Agent / 终止任务」控制条；Z 轴精准贴在目标浏览器正上方绝不压盖其他应用。
+- [x] **与 Stage 1 暂停引擎原生联动**：点击「接管」或物理鼠标点入浏览器页面（一碰即停）即刻写入暂停状态，Agent 平滑停手并进入零 Token 静默等待；点击「交回 Agent」立即唤醒挂起中的 Agent 并返回最新页面状态。
+- [x] **跨端实现分域** (`src/oone_browser/overlay/`)：
+  - Windows (`windows_overlay.py`)：Win32 + GDI+ 双层分层透明窗（`DWMWA_EXTENDED_FRAME_BOUNDS` 贴边、`GW_HWNDPREV` Z 轴贴合、`WH_MOUSE_LL` 低延迟物理点击自停、Per-Monitor DPI v2 高分屏锐利渲染）；
+  - macOS (`macos_overlay.swift` + `macos_backend.py`)：原生 AppKit + CoreGraphics 双窗伴生程序（按源码 SHA-256 自动编译缓存、`NSWindow.order(.above, relativeTo:)` Z 轴贴合、零权限底部按钮、授权后自动开启全局点击自停）；
+  - Linux (`linux_backend.py`)：Wayland/X11/无头环境自动优雅降级，绝不阻塞核心流程。
 
 ### Stage 3（远期规划）高频流程轻量加速与零 Token 回放
 - [ ] 可选动作录制与步骤缓存（重复固定步骤减少 LLM 规划消耗，遇到页面改版自动回退 `snapshot` + 视觉兜底）。

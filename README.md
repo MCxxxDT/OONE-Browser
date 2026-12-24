@@ -7,7 +7,7 @@
 - **100% 通用、技术中立**：不绑定任何业务站点、不含任何专属选择器或业务 DOM 解析；提供零 `Runtime.enable` 的紧凑无障碍语义快照（`@eN`）与按需视觉截屏，让上层 Agent 兼具高准确度与低 Token 消耗。
 - **独立自包含 & 跨平台原生适配**：零外部本地仓路径依赖，所有底层核心（零 `Runtime.enable` + `Page.createIsolatedWorld` 隔离世界裸 CDP 传输、Windows / macOS / Linux 原生窗口与进程查活、拟人键鼠、自然节拍、凭证与 URL 脱敏）均独立内化在 `src/oone_browser/` 内，开箱即用。
 - **防风控加固 & 防多窗口护栏**：
-  - 始终驱动原版 Chrome / Edge / Brave / Arc，托管启动默认启用 `--disable-blink-features=AutomationControlled` 与 `--hide-crash-restore-bubble`；
+  - 始终驱动原版 Chrome / Edge / Brave / Arc，不传 `--enable-automation` 亦不触发新版 Chrome 的不支持命令行警告条（原生 `navigator.webdriver === false`），同时屏蔽崩溃恢复气泡；
   - Profile 级单实例防重拉机制：启动前先按 `--user-data-dir` 跨平台扫描活进程，避免同目录重复开窗或触发 `ProcessSingleton` 静默新开标签；
   - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
   - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
@@ -15,7 +15,9 @@
   - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 输出超紧凑 `@eN` 控件列表与精准包围盒，配合 `click --ref @eN` / `type --ref @eN` 解决密集控件点偏并大幅节省视觉 Token；
   - `batch`：单进程单连接连续执行多步表单操作，支持同批内动态引用 `@eN`，减少多轮对话往返；
   - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），显著降低 CLI 冷启开销并消除 Windows 控制台闪现。
-- **无缝人工接管与零 Token 等待**：日常后台模拟焦点不抢占前台；遇到登录、二次认证或高风险确认时可 `show` + `pause` + `await-resume`（或默认 `--on-pause wait` 自动等待），在人工操作期间释放并发锁且**零 Token 消耗、不断对话**，用户点击恢复后自动唤醒并提示 Agent 重新核对最新页面。
+- **原生零 DOM 注入覆盖层、一碰即停与零 Token 无缝等待**：
+  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件；
+  - 物理鼠标点击浏览器页面（一碰即停）或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。
 - **程序目录 100% 只读**：所有运行态状态库（SQLite WAL）、截图与独立浏览器配置目录统一落盘至系统用户数据区（Windows 为 `%LOCALAPPDATA%\oone-browser\`，macOS 为 `~/Library/Application Support/oone-browser/`，Linux 为 `~/.local/share/oone-browser/`，均可通过 `--data-dir` 或 `OONE_BROWSER_DATA_DIR` 覆盖）。
 
 ## 快速开始

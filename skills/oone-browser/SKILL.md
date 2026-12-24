@@ -3,9 +3,10 @@ name: oone-browser
 description: >-
   面向多模态 Coding Agent 的跨平台（Windows / macOS / Linux）原生 CDP 浏览器交互工具与操作纪律规范。
   支持零 Runtime.enable 隔离世界防风控、紧凑 AX 语义快照与 @eN 拟人点击、单进程 batch 批执行、
-  跨平台常驻轻守护、零 Token 人工接管等待续跑，以及通用页面变化监听。
+  跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
+  零 Token 人工接管等待续跑，以及通用页面变化监听。
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
   owner: OONE
 ---
 
@@ -34,9 +35,11 @@ metadata:
 4. **遵守自然人机节拍与结果复核**：
    - 保持默认 `--pace auto`，尊重 `meta.next_recommended_cooldown_seconds` 建议（工具在连续 10 步未休息时亦会自动插入温和换气停顿）；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
    - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
-5. **无缝人工接管与零 Token 等待（绝不轻易断对话）**：
+5. **零 DOM 注入原生覆盖层、一碰即停与零 Token 等待（绝不轻易断对话）**：
+   - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制）。
+   - 用户直接点击浏览器页面（一碰即停）或点底部 `接管` 按钮时，工具 100ms 内平滑停手并进入零 Token 静默挂起等待；点底部 `交回 Agent` 按钮即可唤醒原对话继续执行。
    - 遇到**登录、扫码、二次认证、人机校验、支付/资金确认或高风险提交**时，立即停手，调用 `oone-browser show` 置前、执行 `oone-browser pause --reason "manual_step"`，告知用户需完成的操作并执行 `oone-browser await-resume` 静默等待（零 Token 消耗、不断对话）。
-   - 默认 `--on-pause wait` 模式下，若用户在执行途中手动介入暂停，命令会释放锁并静默等待用户恢复；**一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**
+   - **一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**
 6. **单轮轻量退出（防长驻空转）**：
    - 被 `watch` 唤醒的单轮任务完成后立即退出释放上下文；持续监听统一交给 `oone-browser watch`。
 
@@ -67,11 +70,14 @@ oone-browser scroll --dy 500 --ref @e1
 # 5. 按需截屏（优先局部裁剪 JPEG 省视觉 Token）
 oone-browser screenshot --clip 120,80,600,360 --format jpeg --quality 85
 
-# 6. 显式人工接管与零 Token 等待恢复（不断对话）
+# 6. 显式人工接管、零 DOM 覆盖层控制与零 Token 等待恢复（不断对话）
+oone-browser overlay status
+oone-browser overlay start
+oone-browser overlay stop
 oone-browser show
 oone-browser pause --reason "user_login"
 oone-browser await-resume
-# 用户完成后（或由覆盖层按钮触发）：
+# 用户完成后（或直接点击浏览器底部悬浮胶囊上的「交回 Agent」）：
 oone-browser resume
 
 # 7. 零 LLM 消耗通用页面变化监听

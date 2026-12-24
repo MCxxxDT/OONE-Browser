@@ -89,6 +89,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly allow programmatic URL new-tab creation when an active page already exists",
     )
+    p_start.add_argument(
+        "--overlay",
+        dest="overlay",
+        action="store_true",
+        default=None,
+        help="Explicitly enable OS-native zero-DOM-injection visual overlay",
+    )
+    p_start.add_argument(
+        "--no-overlay",
+        dest="overlay",
+        action="store_false",
+        help="Disable OS-native visual overlay on start",
+    )
 
     sub.add_parser("status", parents=[sub_common], help="Inspect browser connection, visibility, page info, and pacing")
     sub.add_parser("show", parents=[sub_common], help="Bring browser window & bound tab to foreground for user handoff")
@@ -181,6 +194,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon = sub.add_parser("daemon", parents=[sub_common], help="Manage per-profile local background daemon")
     p_daemon.add_argument("daemon_action", choices=["start", "status", "stop"], help="Daemon lifecycle command")
     p_daemon.add_argument("--idle-timeout", type=float, default=1800.0, help="Auto-exit idle timeout in seconds")
+
+    p_overlay = sub.add_parser(
+        "overlay",
+        parents=[sub_common],
+        help="Manage OS-native zero-DOM-injection visual overlay (Windows/macOS)",
+    )
+    p_overlay.add_argument("overlay_action", choices=["start", "status", "stop"], help="Overlay lifecycle command")
+    p_overlay.add_argument(
+        "--no-click-takeover",
+        action="store_true",
+        help="Disable physical click-on-browser auto-pause (keep bottom control pill active)",
+    )
 
     p_pause = sub.add_parser("pause", parents=[sub_common], help="Pause Agent control gate for manual user takeover")
     p_pause.add_argument("--reason", default="user_takeover", help="Optional pause reason")
@@ -374,6 +399,7 @@ async def execute_cli_args(
                 "wait_timeout": args.wait_timeout,
                 "new_tab": args.new_tab,
                 "allow_url_new_tab": args.allow_url_new_tab,
+                "overlay": args.overlay,
             },
         )
     elif cmd == "status":
@@ -571,6 +597,22 @@ async def execute_cli_args(
                 "pause_wait_timeout": pause_wait_timeout,
             },
         )
+    elif cmd == "overlay":
+        ov_action = str(args.overlay_action)
+        if ov_action == "start":
+            resp = await _dispatch(
+                "overlay_start",
+                {
+                    "profile": args.profile,
+                    "cdp_http": args.cdp_http,
+                    "port": args.port,
+                    "auto_takeover_on_click": not bool(args.no_click_takeover),
+                },
+            )
+        elif ov_action == "status":
+            resp = await _dispatch("overlay_status", {"profile": args.profile})
+        else:
+            resp = await _dispatch("overlay_stop", {"profile": args.profile})
     elif cmd == "pause":
         resp = await _dispatch("pause", {"profile": args.profile, "reason": args.reason})
     elif cmd == "resume":

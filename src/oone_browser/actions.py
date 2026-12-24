@@ -42,6 +42,8 @@ class ActionExecutor:
         quiet_tail_seconds: float = 2.0,
         input_timeout: float = 15.0,
         batch_size: int = 5,
+        on_cursor_fn: Callable[[float, float, str], None] | None = None,
+        on_action_fn: Callable[[str, str], None] | None = None,
     ) -> None:
         self._clock: Clock = clock or DEFAULT_CLOCK
         self._sleep_fn = sleep_fn
@@ -51,6 +53,15 @@ class ActionExecutor:
         self._quiet_tail_seconds = max(0.0, float(quiet_tail_seconds))
         self._input_timeout = float(input_timeout)
         self._batch_size = max(1, int(batch_size))
+        self._on_cursor_fn = on_cursor_fn
+        self._on_action_fn = on_action_fn
+
+    def _notify_action(self, command: str, label: str = "") -> None:
+        if self._on_action_fn is not None:
+            try:
+                self._on_action_fn(command, label)
+            except Exception:
+                pass
 
     def _make_human_input(
         self,
@@ -73,6 +84,7 @@ class ActionExecutor:
             activate_hidden_tab=False,
             input_timeout=self._input_timeout,
             check_control_fn=_mid_action_control if self._control_gate is not None else None,
+            on_cursor_fn=self._on_cursor_fn,
         )
 
     @staticmethod
@@ -188,6 +200,7 @@ class ActionExecutor:
             )
         )
         before_tabs = await self._list_page_target_ids(session)
+        self._notify_action("click", f"正在点击 {resolved_ref}" if resolved_ref else "正在点击目标")
         lease = store.acquire_suppression_lease(reason="click", ttl_seconds=60.0)
         try:
             hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="click")
@@ -304,6 +317,7 @@ class ActionExecutor:
             )
         )
         before_tabs = await self._list_page_target_ids(session)
+        self._notify_action("type", f"正在输入到 {resolved_ref}" if resolved_ref else "正在输入文本")
         lease = store.acquire_suppression_lease(reason="type", ttl_seconds=120.0)
         try:
             hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="type")
@@ -401,6 +415,7 @@ class ActionExecutor:
             )
         )
         before_tabs = await self._list_page_target_ids(session)
+        self._notify_action("key", f"正在按键 {clean_key}")
         lease = store.acquire_suppression_lease(reason="key", ttl_seconds=60.0)
         try:
             hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="key")
@@ -495,6 +510,7 @@ class ActionExecutor:
             )
         )
         lease = store.acquire_suppression_lease(reason="scroll", ttl_seconds=60.0)
+        self._notify_action("scroll", "正在滚动页面")
         try:
             hi = self._make_human_input(session, fast=eff_fast, profile=profile, command="scroll")
             if x is not None and y is not None:

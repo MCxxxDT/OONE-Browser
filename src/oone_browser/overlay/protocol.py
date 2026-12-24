@@ -1,0 +1,228 @@
+"""Cross-platform overlay IPC protocol, authenticated local UDP telemetry, and coordinate mapping."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import socket
+import time
+from typing import Any, Literal
+
+from ..paths import BrowserPaths
+
+OverlayBackendKind = Literal["windows_win32", "macos_appkit", "linux_noop", "custom"]
+
+DEFAULT_ACTION_LABELS: dict[str, str] = {
+    "idle": "Agent 正在控制",
+    "start": "正在连接浏览器",
+    "navigate": "正在打开页面",
+    "snapshot": "正在识别页面",
+    "screenshot": "正在查看画面",
+    "click": "正在点击目标",
+    "move": "正在移动光标",
+    "type": "正在输入文本",
+    "key": "正在按键操作",
+    "scroll": "正在滚动页面",
+    "batch": "正在批量执行",
+    "paused": "已由您接管（暂停中）",
+    "aborted": "任务已终止",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayViewportRect:
+    """Browser viewport metrics in CSS pixels plus devicePixelRatio for pixel-accurate cursor mapping."""
+
+    width: float
+    height: float
+    device_scale_factor: float = 1.0
+
+
+def css_to_physical_viewport_offset(
+    css_x: float,
+    css_y: float,
+    *,
+    client_left: int,
+    client_top: int,
+    client_width: int,
+    client_height: int,
+    viewport_width: float,
+    viewport_height: float,
+    device_scale_factor: float = 1.0,
+) -> tuple[float, float]:
+    """Map CDP CSS viewport coordinates into OS physical screen coordinates without hardcoded toolbar heights.
+
+    Chrome renders the web viewport flush against the bottom of the client area (below the tab bar,
+    omnibox, and optional bookmarks bar), so `client_bottom - viewport_height * dpr` locates the exact
+    top of the web page regardless of bookmarks-bar visibility or display scaling.
+    """
+    dpr = max(0.5, float(device_scale_factor or 1.0))
+    vp_phys_h = max(0.0, float(viewport_height) * dpr)
+    vp_phys_w = max(0.0, float(viewport_width) * dpr)
+
+    if vp_phys_h > 0 and vp_phys_h <= float(client_height) + 4.0:
+        content_top = float(client_top + client_height) - vp_phys_h
+    else:
+        # Fallback if viewport height was not yet reported.
+        content_top = float(client_top) + min(110.0 * dpr, float(client_height) * 0.18)
+
+    if vp_phys_w > 0 and vp_phys_w <= float(client_width) + 4.0:
+        content_left = float(client_left)
+    else:
+        content_left = float(client_left)
+
+    screen_x = content_left + float(css_x) * dpr
+    screen_y = content_top + float(css_y) * dpr
+    # Clamp strictly within the client rect so the visual cursor never escapes the browser frame.
+    max_x = float(client_left + max(1, client_width) - 1)
+    max_y = float(client_top + max(1, client_height) - 1)
+    screen_x = max(float(client_left), min(max_x, screen_x))
+    screen_y = max(float(client_top), min(max_y, screen_y))
+    return (round(screen_x, 1), round(screen_y, 1))
+
+
+def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str, Any] | None:
+    """Read persisted `<profile>/overlay.json` metadata if present and valid."""
+    info_path = paths.overlay_info_path(profile)
+    if not info_path.is_file():
+        return None
+    try:
+        parsed = json.loads(info_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def write_overlay_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
+    """Atomically write `<profile>/overlay.json` with 0600 permissions on POSIX."""
+    info_path = paths.overlay_info_path(profile)
+    info_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = info_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+    tmp_path.replace(info_path)
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(info_path, 0o600)
+    return info_path
+
+
+def remove_overlay_info(
+    paths: BrowserPaths,
+    profile: str,
+    *,
+    expected_token: str | None = None,
+) -> None:
+    """Remove `<profile>/overlay.json` only if it matches `expected_token` (or unconditionally if None)."""
+    info_path = paths.overlay_info_path(profile)
+    if expected_token is not None:
+        current = read_overlay_info(paths, profile)
+        if current and current.get("token") != expected_token:
+            return
+    with suppress(OSError):
+        info_path.unlink(missing_ok=True)
+
+
+def send_overlay_udp(
+    info: dict[str, Any],
+    event_type: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    """Fire-and-forget authenticated loopback UDP update (<0.1ms, never blocks automation)."""
+    try:
+        port = int(info.get("udp_port") or 0)
+        token = str(info.get("token") or "")
+        if port <= 0 or not token:
+            return False
+        packet = {
+            "token": token,
+            "type": str(event_type),
+            "ts": time.monotonic(),
+            **(payload or {}),
+        }
+        raw = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+        if len(raw) > 8192:
+            return False
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.sendto(raw, ("127.0.0.1", port))
+            return True
+        finally:
+            sock.close()
+    except Exception:
+        return False
+
+
+def ping_overlay_udp(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    timeout: float = 0.6,
+) -> dict[str, Any] | None:
+    """Synchronously ping the running overlay helper via loopback UDP and return its live state."""
+    info = read_overlay_info(paths, profile)
+    if not info:
+        return None
+    port = int(info.get("udp_port") or 0)
+    token = str(info.get("token") or "")
+    if port <= 0 or not token:
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(max(0.1, float(timeout)))
+        req = json.dumps({"token": token, "type": "ping"}).encode("utf-8")
+        sock.sendto(req, ("127.0.0.1", port))
+        data, _addr = sock.recvfrom(8192)
+        reply = json.loads(data.decode("utf-8", errors="replace"))
+        if isinstance(reply, dict) and reply.get("ok"):
+            merged = dict(info)
+            merged.pop("token", None)
+            if isinstance(reply.get("state"), dict):
+                merged.update(reply["state"])
+            merged["running"] = True
+            return merged
+        return None
+    except Exception:
+        return None
+    finally:
+        sock.close()
+
+
+def stop_overlay_udp(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    wait_seconds: float = 1.5,
+) -> dict[str, Any]:
+    """Request clean shutdown of the profile's overlay helper and clean stale metadata if dead."""
+    info = read_overlay_info(paths, profile)
+    if not info:
+        return {"stopped": False, "was_running": False}
+    token = str(info.get("token") or "")
+    was_alive = ping_overlay_udp(paths, profile, timeout=0.4) is not None
+    if not was_alive:
+        remove_overlay_info(paths, profile, expected_token=token)
+        return {"stopped": False, "was_running": False, "cleaned_stale": True}
+
+    send_overlay_udp(info, "stop", {})
+    deadline = time.monotonic() + max(0.3, float(wait_seconds))
+    while time.monotonic() < deadline:
+        if ping_overlay_udp(paths, profile, timeout=0.15) is None:
+            remove_overlay_info(paths, profile, expected_token=token)
+            return {"stopped": True, "was_running": True, "pid": info.get("pid")}
+        time.sleep(0.08)
+
+    # Best-effort hard kill if helper refused to exit.
+    pid = int(info.get("pid") or 0)
+    if pid > 0:
+        with suppress(Exception):
+            import signal
+
+            os.kill(pid, signal.SIGTERM)
+    remove_overlay_info(paths, profile, expected_token=token)
+    return {"stopped": True, "was_running": True, "pid": pid, "forced": True}

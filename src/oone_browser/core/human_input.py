@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 import math
 import os
 import random
@@ -234,6 +234,7 @@ class HumanInput:
         activate_hidden_tab: bool | Callable[[], bool] = False,
         input_timeout: float | None = 15.0,
         check_control_fn: Callable[[], Awaitable[None]] | None = None,
+        on_cursor_fn: Callable[[float, float, str], None] | None = None,
     ) -> None:
         if input_timeout is not None and float(input_timeout) <= 0:
             raise ValueError("input_timeout must be positive or None")
@@ -245,6 +246,12 @@ class HumanInput:
         self._activate_hidden_tab = activate_hidden_tab
         self._input_timeout: float | None = float(input_timeout) if input_timeout is not None else None
         self._check_control_fn = check_control_fn
+        self._on_cursor_fn = on_cursor_fn
+
+    def _emit_cursor(self, x: float, y: float, label: str = "") -> None:
+        if self._on_cursor_fn is not None:
+            with suppress(Exception):
+                self._on_cursor_fn(float(x), float(y), label)
 
     async def _check_control(self) -> None:
         if self._check_control_fn is not None:
@@ -321,6 +328,7 @@ class HumanInput:
         for idx, (px, py) in enumerate(bezier_mouse_path(start, target, rng=self._rng)):
             if idx % 6 == 0:
                 await self._check_control()
+            self._emit_cursor(px, py, "正在移动光标")
             await self._dispatch_input(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseMoved", "x": px, "y": py},
@@ -351,6 +359,7 @@ class HumanInput:
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
             await self.move(tx, ty)
+            self._emit_cursor(tx, ty, "正在点击目标")
             await self._pause(gauss_delay(0.025, 0.075, rng=self._rng))
             for idx in range(1, max(1, int(click_count)) + 1):
                 await self._dispatch_input(
@@ -453,6 +462,8 @@ class HumanInput:
         next_breath_at = r.randint(55, 90)
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
+            if self._session.cursor_pos is not None:
+                self._emit_cursor(self._session.cursor_pos[0], self._session.cursor_pos[1], "正在输入文本")
             if clear_first:
                 await self._check_control()
                 await self.select_all_and_clear()
@@ -532,6 +543,7 @@ class HumanInput:
 
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
+            self._emit_cursor(wx, wy, "正在滚动页面")
             for step_dy in chunks:
                 if step_dy == 0:
                     continue

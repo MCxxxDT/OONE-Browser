@@ -29,6 +29,9 @@ MCP_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     {"name": "browser_resume", "description": "Hand control back to Agent and wake waiting commands."},
     {"name": "browser_abort", "description": "Abort Agent execution on this profile."},
     {"name": "browser_await_resume", "description": "Wait quietly (zero LLM tokens) until user resumes or aborts."},
+    {"name": "browser_overlay_start", "description": "Start OS-native zero-DOM-injection visual overlay (glow border, cursor, takeover pill)."},
+    {"name": "browser_overlay_status", "description": "Inspect native visual overlay status and platform capabilities."},
+    {"name": "browser_overlay_stop", "description": "Stop native visual overlay without closing the browser."},
 )
 
 
@@ -363,6 +366,31 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
     ) -> dict[str, Any]:
         """Wait quietly (zero LLM tokens) until user resumes or aborts."""
         return (await svc.await_resume(profile=profile, port=port, timeout=timeout)).model_dump()
+
+    @mcp.tool(name="browser_overlay_start")
+    async def browser_overlay_start(
+        profile: str = "default",
+        port: int | None = None,
+        auto_takeover_on_click: bool = True,
+    ) -> dict[str, Any]:
+        """Start OS-native zero-DOM-injection visual overlay (glow border, cursor, takeover pill)."""
+        return (
+            await svc.overlay_start(
+                profile=profile,
+                port=port,
+                auto_takeover_on_click=auto_takeover_on_click,
+            )
+        ).model_dump()
+
+    @mcp.tool(name="browser_overlay_status")
+    async def browser_overlay_status(profile: str = "default") -> dict[str, Any]:
+        """Inspect native visual overlay status and platform capabilities."""
+        return (await svc.overlay_status(profile=profile)).model_dump()
+
+    @mcp.tool(name="browser_overlay_stop")
+    async def browser_overlay_stop(profile: str = "default") -> dict[str, Any]:
+        """Stop native visual overlay without closing the browser."""
+        return (await svc.overlay_stop(profile=profile)).model_dump()
 
     return mcp
 
