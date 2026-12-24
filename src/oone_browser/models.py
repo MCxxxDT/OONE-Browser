@@ -210,6 +210,7 @@ class BatchStep(BaseModel):
     button: Literal["left", "right", "middle"] = "left"
     click_count: int = Field(default=1, validation_alias=AliasChoices("click_count", "count"))
     jitter: bool = True
+    force: bool = False
     text: str | None = None
     clear_first: bool = Field(default=False, validation_alias=AliasChoices("clear_first", "clear"))
     newline_mode: Literal["shift-enter", "enter"] = Field(

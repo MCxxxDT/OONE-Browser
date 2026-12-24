@@ -296,8 +296,9 @@ async def test_ax_snapshot_ref_actions_new_tab_detection_and_zero_jitter_warning
         assert "1 offscreen" in snap_res.data["text"]
         assert "test@example.com" not in snap_res.data["text"]
         assert "[REDACTED_EMAIL]" in snap_res.data["text"]
-        assert '@e1 button "保存简历"' in snap_res.data["text"]
-        assert '@e2 textbox "项目名称"' in snap_res.data["text"]
+        assert '@e1 textbox "项目名称"' in snap_res.data["text"]
+        assert '@e2 link "联系邮箱 [REDACTED_EMAIL]"' in snap_res.data["text"]
+        assert '@e3 button "保存简历"' in snap_res.data["text"]
         assert "Offscreen Button" not in snap_res.data["text"]
 
         # Opt-in --include-elements returns full structured elements array when requested.
@@ -310,26 +311,26 @@ async def test_ax_snapshot_ref_actions_new_tab_detection_and_zero_jitter_warning
         assert bad_ref.ok is False and bad_ref_code == 2
         assert bad_ref.error is not None and "PowerShell" in bad_ref.error.message
 
-        # 2. Click by @e1 resolves exact bounds (600,420,96,36 -> center 648,438) and detects click-opened tab!
+        # 2. Click by @e3 ("保存简历") resolves exact bounds (600,420,96,36 -> center 648,438) and detects click-opened tab!
         fake_browser.open_new_tab_on_next_click = "https://example.invalid/clicked-detail"
-        clk_res, clk_code = await execute_cli_args(["--fast", "click", "--ref", "@e1"], service=svc)
+        clk_res, clk_code = await execute_cli_args(["--fast", "click", "--ref", "@e3"], service=svc)
         assert clk_res.ok is True and clk_code == 0
         assert clk_res.data is not None
-        assert clk_res.data["ref"] == "@e1"
+        assert clk_res.data["ref"] == "@e3"
         assert 600.0 <= clk_res.data["x"] <= 696.0
         assert 420.0 <= clk_res.data["y"] <= 456.0
         assert len(clk_res.data["new_tabs_opened"]) == 1
         assert clk_res.meta.page_tab_count == 2
         assert len(clk_res.meta.new_tabs_opened) == 1
 
-        # 3. Type by --ref @e2 focuses exact textbox and types without echoing text.
+        # 3. Type by --ref @e1 ("项目名称") focuses exact textbox and types without echoing text.
         typ_res, typ_code = await execute_cli_args(
-            ["--fast", "type", "--ref", "@e2", "--text", "核心项目名称"],
+            ["--fast", "type", "--ref", "@e1", "--text", "核心项目名称"],
             service=svc,
         )
         assert typ_res.ok is True and typ_code == 0
         assert typ_res.data is not None
-        assert typ_res.data["ref"] == "@e2"
+        assert typ_res.data["ref"] == "@e1"
         assert typ_res.data["clicked"] is True
         assert "核心项目名称" not in typ_res.model_dump_json()
 

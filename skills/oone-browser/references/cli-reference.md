@@ -1,4 +1,4 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.7.2）
+# oone-browser CLI 与 MCP 全量参考手册（v0.8.0）
 
 > 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **29 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
@@ -75,13 +75,13 @@
 | `oone-browser stop [--force] [--include-external]` | `browser_stop` | 优雅关闭托管浏览器（杀进程前跨平台核验 PID 身份防误杀）或从外部浏览器干净断开 |
 | `oone-browser tabs` | `browser_tabs` | 列出全部已打开页面标签（自动脱敏 URL 与标题） |
 | `oone-browser tab <target_id>` | `browser_select_tab` | 绑定并激活指定标签页（不抢系统焦点，同步唤醒合成面） |
-| `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签） |
+| `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；严格核验页面提交状态，超时或落入错误页显式报 `ACTION_TIMEOUT` 绝不静默成功） |
 
 ### 2. 页面感知与读取（3 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照，输出 `@eN` 控件列表与页面世代栅栏（默认省 ~90% Token，需要全量数组加 `--include-elements`） |
+| `oone-browser snapshot [--all] [--include-offscreen] [--include-elements] [--max-elements 120]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX 树快照，按真实视觉阅读顺序排列（截断时优先保留表单与提交控件防被长列表淹没），输出 `@eN` 控件列表与页面世代栅栏 |
 | `oone-browser read [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读并自动脱敏，免去为读正文/弹窗反复截屏 |
 | `oone-browser screenshot [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（滚动页 `--clip` 自动对齐当前视口；MCP 默认直出图片内容 + 元数据） |
 
@@ -89,10 +89,10 @@
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser click [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--pace auto\|none]` | `browser_click` | 拟人贝塞尔点击（带页面世代栅栏防旧坐标误点、视口边缘夹紧；PowerShell 下写 `e1` 或 `'@e1'`） |
-| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--pace auto\|none]` | `browser_type` | 拟人中英混排逐字输入与长文本换气停顿（返回体绝不回显明文） |
+| `oone-browser click [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--force] [--pace auto\|none]` | `browser_click` | 拟人贝塞尔点击（带页面世代栅栏、视口边缘夹紧、禁用态拦截 `ELEMENT_DISABLED` 与遮挡命中检测 `ELEMENT_OCCLUDED`；PowerShell 下写 `e1` 或 `'@e1'`） |
+| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|none]` | `browser_type` | 拟人中英混排逐字输入与长文本换气停顿（拦截禁用输入框，附带零明文回显的长度变更 `verification` 核验） |
 | `oone-browser key --key <name> [--modifiers ctrl,shift,alt,meta] [--pace auto\|none]` | `browser_key` | 发送原生键盘按键或组合快捷键 |
-| `oone-browser scroll --dy <px> [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器） |
+| `oone-browser scroll --dy <px> [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器，返回真实观测位移 `actual_delta_y`、`moved` 与 `at_top`/`at_bottom` 边界） |
 | `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--continue-on-error]` | `browser_batch` | 单进程单连接批执行，支持批内语义 `match`、`wait_text`、`assert_text` 与 `read`，遇接管/过期/断言失败立即撤单 |
 | `oone-browser wait [--seconds N \| --reading-chars N \| --cooldown] [--dry-run]` | `browser_wait` | 自然阅读停顿、显式等待或节拍冷却 |
 
@@ -141,7 +141,7 @@
 | `10` | `BROWSER_MISSING` | 未找到本机 Chrome/Edge/Brave/Chromium/Arc，传入 `--browser-exe <path>` |
 | `10` | `PORT_CONFLICT` | 端口被占用，或同 `profile` 已有存活 Chrome 锁定配置目录（请省略 `--port` 直接复用，或先 `stop`） |
 | `10` | `MCP_DEPENDENCY_MISSING` / `MCP_DEPENDENCY_INCOMPATIBLE` | 未安装 `[mcp]` 扩展或版本不兼容，请执行 `uv sync --extra mcp` 并用 `uv run --extra mcp oone-browser mcp` 启动 |
-| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期，或配方某步锚点缺失/歧义（`RECIPE_STEP_FAILED` 附带最新快照供 AI 自愈并 `recipe patch`） |
+| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `ELEMENT_DISABLED` / `ELEMENT_OCCLUDED` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期、目标控件处于禁用态或被弹窗/蒙层遮挡（可先关弹窗或确认后 `--force`），或配方某步锚点缺失/歧义 |
 | `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `read`/`snapshot` 核实现状 |
 | `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
 | `13` | `JS_DIALOG_OPEN` | 在 `--dialog-policy manual` 下检测到未处理的浏览器原生弹窗（`alert`/`confirm`/`prompt`），可切回 `dismiss`/`accept` 或交由人工处理 |

@@ -42,6 +42,26 @@ INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
     }
 )
 
+# High-priority form/action roles preserved against truncation when long link/list menus precede forms.
+FORM_PRIORITY_ROLES: frozenset[str] = frozenset(
+    {
+        "textbox",
+        "searchbox",
+        "combobox",
+        "listbox",
+        "checkbox",
+        "radio",
+        "switch",
+        "slider",
+        "spinbutton",
+        "date",
+        "time",
+        "month",
+        "week",
+        "button",
+    }
+)
+
 SECONDARY_CONTENT_ROLES: frozenset[str] = frozenset(
     {
         "heading",
@@ -480,32 +500,36 @@ async def capture_ax_snapshot(
             }
         )
 
-    # Cap backend DOM lookups before resolving geometry so giant DOMs remain fast.
+    # Cap backend DOM lookups before resolving geometry so giant DOMs remain fast,
+    # while ALWAYS preserving high-priority form/action controls ahead of long link/list menus.
     lookup_cap = min(len(candidates), max_elements * 2 + 40)
+    truncated = len(candidates) > lookup_cap
+    if len(candidates) > lookup_cap:
+        priority_cands = [c for c in candidates if c["role"] in FORM_PRIORITY_ROLES]
+        other_cands = [c for c in candidates if c["role"] not in FORM_PRIORITY_ROLES]
+        selected_candidates = priority_cands[:lookup_cap] + other_cands[: max(0, lookup_cap - len(priority_cands))]
+    else:
+        selected_candidates = candidates
+
     sem = asyncio.Semaphore(32)
     bounds_list = await asyncio.gather(
         *[
             _resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout))
-            for c in candidates[:lookup_cap]
+            for c in selected_candidates
         ]
     )
 
     elements: list[SnapshotElement] = []
     offscreen_count = 0
-    truncated = len(candidates) > lookup_cap
-    for cand, bounds in zip(candidates[:lookup_cap], bounds_list):
+    for cand, bounds in zip(selected_candidates, bounds_list):
         if bounds is None:
             continue
         if not include_offscreen and not _is_in_viewport(bounds, vp_w, vp_h):
             offscreen_count += 1
             continue
-        if len(elements) >= max_elements:
-            truncated = True
-            break
-        ref = f"@e{len(elements) + 1}"
         elements.append(
             SnapshotElement(
-                ref=ref,
+                ref="",
                 role=cand["role"],
                 name=cand["name"],
                 value=cand["value"],
@@ -572,9 +596,6 @@ async def capture_ax_snapshot(
 
     # 2. Append uncaptured clickable Vue/React controls (filter pills, icon buttons, custom tabs).
     for item in dom_clickables:
-        if len(elements) >= max_elements:
-            truncated = True
-            break
         try:
             ix, iy = float(item["x"]), float(item["y"])
             iw, ih = float(item["w"]), float(item["h"])
@@ -599,7 +620,7 @@ async def capture_ax_snapshot(
         role = str(item.get("role") or "clickable").strip().lower()
         elements.append(
             SnapshotElement(
-                ref=f"@e{len(elements) + 1}",
+                ref="",
                 role=role,
                 name=txt,
                 bounds=ib,
@@ -610,9 +631,6 @@ async def capture_ax_snapshot(
 
     # 3. Append clickable list/card items that had NO AX link/button inside them (common in SPA frameworks).
     for c_idx, (card, cb) in enumerate(parsed_cards):
-        if len(elements) >= max_elements:
-            truncated = True
-            break
         if c_idx in enriched_card_indices or not bool(card.get("clickable")):
             continue
         if not include_offscreen and not _is_in_viewport(cb, vp_w, vp_h):
@@ -633,13 +651,30 @@ async def capture_ax_snapshot(
             continue
         elements.append(
             SnapshotElement(
-                ref=f"@e{len(elements) + 1}",
+                ref="",
                 role="card",
                 name=txt,
                 bounds=cb,
                 focusable=True,
             )
         )
+
+    # 4. Sort in natural visual reading order (top-to-bottom 12px bands, left-to-right) and
+    #    preserve form/action controls ahead of long link/card lists when truncating to `max_elements`.
+    def _visual_order_key(el: SnapshotElement) -> tuple[int, float, float]:
+        return (int(round(el.bounds.y / 12.0)), round(el.bounds.x, 1), round(el.bounds.y, 1))
+
+    if len(elements) > max_elements:
+        truncated = True
+        form_els = sorted((el for el in elements if el.role in FORM_PRIORITY_ROLES), key=_visual_order_key)
+        other_els = sorted((el for el in elements if el.role not in FORM_PRIORITY_ROLES), key=_visual_order_key)
+        kept = form_els[:max_elements] + other_els[: max(0, max_elements - len(form_els))]
+        elements = sorted(kept, key=_visual_order_key)
+    else:
+        elements.sort(key=_visual_order_key)
+
+    for idx, el in enumerate(elements, start=1):
+        el.ref = f"@e{idx}"
 
     now_utc = ensure_utc(clk.now()).isoformat()
     url_clean = redact_url(str(page_info.get("url") or ""))

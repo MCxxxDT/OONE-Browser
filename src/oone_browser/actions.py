@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 import random
 from typing import Any, Literal
 
+from .action_probes import probe_active_input_state, probe_click_target, probe_scroll_state
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.human_input import HumanInput, is_fast_mode, parse_modifiers
 from .core.pacing import (
@@ -16,14 +17,14 @@ from .core.pacing import (
     compute_soft_enforced_rest,
 )
 from .core.transport import RawCdpSession
-from .errors import InvalidArgsError, OoneBrowserError
+from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .hooks import (
     ActionEvent,
     CompositeEventObserver,
     ControlGate,
     enforce_control_gate,
 )
-from .models import OwnershipMode, PaceMode, WindowVisibilityState
+from .models import OwnershipMode, PaceMode, SnapshotElement, WindowVisibilityState
 from .session_manager import read_page_fence
 from .snapshot import resolve_ref_target
 from .state_store import ProfileStateStore
@@ -194,9 +195,10 @@ class ActionExecutor:
         required: bool,
         partial_coords_msg: str,
         negative_coords_msg: str,
-    ) -> tuple[float | None, float | None, float, float, str | None]:
+    ) -> tuple[float | None, float | None, float, float, str | None, SnapshotElement | None]:
         """Validate and resolve `--ref @eN` (with page-fence + viewport clamp) or explicit `(x, y)`."""
         resolved_ref: str | None = None
+        resolved_elem: SnapshotElement | None = None
         if ref is not None:
             if x is not None or y is not None:
                 raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
@@ -218,6 +220,7 @@ class ActionExecutor:
                 vp_h,
             )
             resolved_ref = elem.ref
+            resolved_elem = elem
         elif required and (x is None or y is None):
             raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
         elif (x is None) != (y is None):
@@ -225,7 +228,7 @@ class ActionExecutor:
 
         if x is not None and y is not None and (x < 0 or y < 0 or width < 0 or height < 0):
             raise InvalidArgsError(negative_coords_msg)
-        return x, y, width, height, resolved_ref
+        return x, y, width, height, resolved_ref, resolved_elem
 
     async def _execute_guarded_action(
         self,
@@ -317,12 +320,13 @@ class ActionExecutor:
         button: Literal["left", "right", "middle"] = "left",
         click_count: int = 1,
         jitter: bool = True,
+        force: bool = False,
         pace: PaceMode = "auto",
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
-        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+        rx, ry, width, height, resolved_ref, resolved_elem = await self._resolve_target_box(
             session,
             store,
             x=x,
@@ -337,8 +341,54 @@ class ActionExecutor:
         assert rx is not None and ry is not None
         if click_count < 1 or click_count > 3:
             raise InvalidArgsError("click_count must be between 1 and 3.")
+        if not force and resolved_elem is not None and resolved_elem.disabled:
+            raise TargetNotFoundError(
+                f"Target {resolved_elem.ref} ({resolved_elem.role} {resolved_elem.name!r}) is disabled; refusing click (pass --force to override).",
+                code=ErrorCode.ELEMENT_DISABLED,
+                details={
+                    "ref": resolved_elem.ref,
+                    "role": resolved_elem.role,
+                    "name": resolved_elem.name,
+                    "reason": "snapshot_disabled",
+                },
+            )
 
         async def _do_click(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
+            hit = await probe_click_target(
+                session,
+                rx,
+                ry,
+                expected_bounds=(resolved_elem.bounds if resolved_elem is not None else None),
+                expected_role=(resolved_elem.role if resolved_elem is not None else ""),
+                expected_name=(resolved_elem.name if resolved_elem is not None else ""),
+            )
+            if hit.get("probed"):
+                hit_el = hit.get("hit_element") if isinstance(hit.get("hit_element"), dict) else None
+                if not force and hit.get("disabled"):
+                    raise TargetNotFoundError(
+                        f"Target at ({rx}, {ry}) is disabled in live DOM; refusing click (pass --force to override).",
+                        code=ErrorCode.ELEMENT_DISABLED,
+                        details={
+                            "x": rx,
+                            "y": ry,
+                            "ref": resolved_ref,
+                            "reason": "live_dom_disabled",
+                            "hit_element": hit_el,
+                        },
+                    )
+                if not force and hit.get("occluded"):
+                    raise TargetNotFoundError(
+                        f"Target at ({rx}, {ry}) is occluded ({hit.get('occlusion_reason') or 'covered'}); refusing blind click (pass --force to override).",
+                        code=ErrorCode.ELEMENT_OCCLUDED,
+                        details={
+                            "x": rx,
+                            "y": ry,
+                            "ref": resolved_ref,
+                            "reason": str(hit.get("occlusion_reason") or "occluded"),
+                            "occluding_element": hit_el,
+                        },
+                    )
+
             tx, ty = await hi.click(
                 rx,
                 ry,
@@ -362,6 +412,14 @@ class ActionExecutor:
                 result_data["ref"] = resolved_ref
             if repeated_zero_jitter:
                 result_data["zero_jitter_warning"] = True
+            if hit.get("probed"):
+                hit_el = hit.get("hit_element") if isinstance(hit.get("hit_element"), dict) else {}
+                result_data["hit_test"] = {
+                    "verified": not bool(hit.get("disabled") or hit.get("occluded")),
+                    "forced": bool(force and (hit.get("disabled") or hit.get("occluded"))),
+                    "tag": str(hit_el.get("tag") or ""),
+                    "role": str(hit_el.get("role") or ""),
+                }
             return result_data, tx, ty
 
         return await self._execute_guarded_action(
@@ -395,12 +453,13 @@ class ActionExecutor:
         height: float = 0.0,
         clear_first: bool = False,
         newline_mode: Literal["shift-enter", "enter"] = "shift-enter",
+        force: bool = False,
         pace: PaceMode = "auto",
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
-        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+        rx, ry, width, height, resolved_ref, resolved_elem = await self._resolve_target_box(
             session,
             store,
             x=x,
@@ -412,6 +471,17 @@ class ActionExecutor:
             partial_coords_msg="Both --x and --y must be provided together when focusing before typing.",
             negative_coords_msg="Coordinates and box dimensions must be non-negative.",
         )
+        if not force and resolved_elem is not None and resolved_elem.disabled:
+            raise TargetNotFoundError(
+                f"Target {resolved_elem.ref} ({resolved_elem.role} {resolved_elem.name!r}) is disabled; refusing type (pass --force to override).",
+                code=ErrorCode.ELEMENT_DISABLED,
+                details={
+                    "ref": resolved_elem.ref,
+                    "role": resolved_elem.role,
+                    "name": resolved_elem.name,
+                    "reason": "snapshot_disabled",
+                },
+            )
 
         async def _do_type(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             clicked_coords: tuple[float, float] | None = None
@@ -423,12 +493,24 @@ class ActionExecutor:
                     height=height,
                     focus=True,
                 )
+            before_input = await probe_active_input_state(session)
+            if not force and before_input.get("probed") and before_input.get("disabled"):
+                raise TargetNotFoundError(
+                    "Focused input element is disabled in live DOM; refusing type (pass --force to override).",
+                    code=ErrorCode.ELEMENT_DISABLED,
+                    details={
+                        "ref": resolved_ref,
+                        "reason": "live_dom_disabled",
+                        "active_tag": str(before_input.get("tag") or ""),
+                    },
+                )
             typed = await hi.type_text(
                 text,
                 clear_first=clear_first,
                 newline_mode=newline_mode,
                 focus=True,
             )
+            after_input = await probe_active_input_state(session)
             # Never echo typed text back in JSON output or logs (protects secrets/PII).
             data: dict[str, Any] = {
                 "chars": int(typed["chars"]),
@@ -441,6 +523,31 @@ class ActionExecutor:
             if clicked_coords is not None:
                 data["x"] = clicked_coords[0]
                 data["y"] = clicked_coords[1]
+            if before_input.get("probed") and after_input.get("probed"):
+                before_len = int(before_input.get("value_length") or 0)
+                after_len = int(after_input.get("value_length") or 0)
+                delta = after_len - before_len
+                editable = bool(after_input.get("editable"))
+                if len(text) == 0:
+                    verified = editable or (clear_first and after_len == 0)
+                elif clear_first:
+                    verified = editable and after_len > 0
+                else:
+                    verified = editable and (after_len > before_len or (after_len > 0 and delta != 0))
+                data["verification"] = {
+                    "probed": True,
+                    "editable": editable,
+                    "active_tag": str(after_input.get("tag") or ""),
+                    "input_type": str(after_input.get("input_type") or ""),
+                    "value_length_before": before_len,
+                    "value_length_after": after_len,
+                    "value_length_delta": delta,
+                    "verified": verified,
+                }
+                if not verified:
+                    data["verification_warning"] = (
+                        "active_element_not_editable" if not editable else "value_length_unchanged"
+                    )
             return (
                 data,
                 clicked_coords[0] if clicked_coords else None,
@@ -519,7 +626,7 @@ class ActionExecutor:
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
-        rx, ry, width, height, resolved_ref = await self._resolve_target_box(
+        rx, ry, width, height, resolved_ref, _resolved_elem = await self._resolve_target_box(
             session,
             store,
             x=x,
@@ -533,6 +640,7 @@ class ActionExecutor:
         )
 
         async def _do_scroll(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
+            before_scroll = await probe_scroll_state(session, x=rx, y=ry)
             if rx is not None and ry is not None:
                 scrolled = await hi.wheel_in_box(
                     rx,
@@ -545,10 +653,42 @@ class ActionExecutor:
                 )
             else:
                 scrolled = await hi.wheel(delta_y, steps=steps, focus=True)
+            after_scroll = await probe_scroll_state(session, x=rx, y=ry)
             data: dict[str, Any] = {
                 "delta_y": scrolled,
+                "requested_delta_y": scrolled,
                 "cursor": list(session.cursor_pos) if session.cursor_pos else None,
             }
+            if before_scroll.get("probed") and after_scroll.get("probed"):
+                win_before = float(before_scroll.get("window_scroll_y") or 0.0)
+                win_after = float(after_scroll.get("window_scroll_y") or 0.0)
+                win_delta = round(win_after - win_before, 1)
+                use_container = False
+                if before_scroll.get("has_container") and after_scroll.get("has_container"):
+                    c_before = float(before_scroll.get("container_scroll_y") or 0.0)
+                    c_after = float(after_scroll.get("container_scroll_y") or 0.0)
+                    c_delta = round(c_after - c_before, 1)
+                    if abs(c_delta) >= abs(win_delta):
+                        use_container = True
+                        actual_delta = c_delta
+                        before_y = c_before
+                        after_y = c_after
+                        at_top = bool(after_scroll.get("container_at_top"))
+                        at_bottom = bool(after_scroll.get("container_at_bottom"))
+                if not use_container:
+                    actual_delta = win_delta
+                    before_y = win_before
+                    after_y = win_after
+                    at_top = bool(after_scroll.get("window_at_top"))
+                    at_bottom = bool(after_scroll.get("window_at_bottom"))
+                data["delta_y"] = actual_delta
+                data["actual_delta_y"] = actual_delta
+                data["scroll_target"] = "container" if use_container else "window"
+                data["scroll_y_before"] = before_y
+                data["scroll_y_after"] = after_y
+                data["moved"] = abs(actual_delta) > 0.5
+                data["at_top"] = at_top
+                data["at_bottom"] = at_bottom
             if resolved_ref is not None:
                 data["ref"] = resolved_ref
             return data, None, None
