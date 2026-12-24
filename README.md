@@ -1,5 +1,7 @@
 # OONE Browser
 
+中文 | [English](README.en.md)
+
 面向多模态 Coding Agent（Antigravity、Claude Code、Codex 等）的**跨平台（Windows / macOS / Linux）通用原生 CDP 浏览器拟人交互工具（CLI / MCP）与配套 Skill**。
 
 ## 核心定位

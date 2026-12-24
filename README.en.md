@@ -1,0 +1,90 @@
+# OONE Browser
+
+[中文](README.md) | English
+
+[![CI](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml/badge.svg)](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![License](https://img.shields.io/badge/license-source--available%20(non--commercial)-orange)
+
+**The controllable browser hand for coding agents.** OONE Browser drives your *stock* Chrome / Edge / Brave / Arc — with your real login state — through raw CDP, and gives you a native overlay to take over at any moment: touch the mouse, double-tap `Esc`, and the agent stops instantly and waits at zero token cost until you hand control back.
+
+Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a CLI + MCP server + bundled Skill. No model lock-in: OONE is the hand, your agent is the brain.
+
+## Why OONE
+
+- **Your browser, your login state.** No new browser to adopt, no profile migration, no `--enable-automation` flag (`navigator.webdriver === false`), no crash-restore bubbles.
+- **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — glowing border, agent cursor, control capsule (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page and is excluded from screen capture so vision models don't see themselves. Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
+- **Compact semantic snapshots.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel`, zero `Runtime.enable`, isolated-world execution. `@eN` refs with bounding boxes, page-generation fence, credential/URL redaction — accurate targeting at a fraction of screenshot token cost. `read` extracts visible text in milliseconds instead of screenshot-and-OCR loops.
+- **Deterministic replay with a gate.** `recipe` replays frequent flows at **0 tokens** using semantic anchors and parameters, with strict start-URL/anchor preconditions. Before an irreversible step (submit, pay, delete) it **stops and waits for you**. If the site changed, it stops and hands the agent a fresh snapshot to self-heal instead of blindly running the old plan.
+- **Human-paced input.** Natural mouse trajectories, typing cadence with breathing pauses, anti-multi-window and non-click new-tab guards (`NEW_TAB_BLOCKED`) to avoid tripping risk controls.
+- **Batch + daemon.** Multi-step `batch` in one process/connection with semantic `match`, `wait_text` and `assert_text`; a lightweight daemon keeps warm CDP sessions so step latency stays low.
+
+## Quick start
+
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/MCxxxDT/OONE-Browser.git
+cd OONE-Browser
+uv sync --extra mcp --group dev
+
+# Start or attach to your browser (single-instance, anti-multi-window)
+uv run oone-browser start --url "https://example.com"
+
+# Compact semantic snapshot, then click by ref
+uv run oone-browser snapshot
+uv run oone-browser click --ref e1
+
+# Read visible text without screenshots
+uv run oone-browser read
+
+# Multi-step batch in one connection
+echo '[{"op":"snapshot"},{"op":"scroll","dy":320},{"op":"status"}]' | uv run oone-browser batch --stdin
+
+# Need the human? Pause at zero token cost, resume when done
+uv run oone-browser pause --reason "user_login"
+uv run oone-browser await-resume
+uv run oone-browser resume
+
+# MCP server for your coding agent (keep --extra mcp so uv doesn't drop it)
+uv run --extra mcp oone-browser mcp
+```
+
+> Tip: to reuse your daily Chrome, enable local debugging at `chrome://inspect/#remote-debugging`, or launch a dedicated profile with `--remote-debugging-port=9222`. Attaching to an external browser never closes it on `stop`.
+
+The bundled Skill lives in `skills/oone-browser/` — symlink it into your coding agent's skills directory.
+
+## How it compares
+
+Honest version, including where OONE loses:
+
+| | OONE Browser | agent-browser | ego(lite) | Chrome DevTools MCP | Playwright MCP |
+|---|---|---|---|---|---|
+| Browser | Your stock Chrome/Edge/Brave/Arc | Chrome for Testing / attach | Own Chromium (must switch) | Chrome | Bundled engines |
+| Login state | Daily profile, direct | Auth vault / saved state | Imported from Chrome | Attach possible | Mostly fresh profile |
+| Takeover | **Native overlay, click-to-stop, double-Esc, zero-token wait** | Dashboard viewing | Space hand-off | Headed viewing | — |
+| Replay | **Semantic recipe + irreversible-step gate, 0 tokens** | Saved flows (experimental) | Scripts | — | Test scripts |
+| Debugging (console/network/perf) | — | Partial | Partial | **Best in class** | Strong (trace/mock) |
+| Parallel tasks | Single instance by design | Named sessions | **Spaces** | — | Grid/CI |
+| Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
+| License | Source-available, non-commercial | Apache-2.0 | MIT repo, closed browser | Apache-2.0 | Apache-2.0 |
+
+If you need a debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
+
+## Safety model
+
+- Zero `Runtime.enable`; page JS runs in an isolated world; main-world fallback is **off by default** and explicitly marked when enabled.
+- Passwords and sensitive URLs are redacted from snapshots and reads.
+- JavaScript dialogs are handled by policy (`--dialog-policy dismiss|accept|manual`, default dismiss) instead of bricking the page.
+- Daemon forwarding never re-executes a non-idempotent action on uncertain delivery; requests carry IDs with an idempotency cache.
+- `stop` verifies process identity before terminating anything it owns, and never closes an externally attached browser.
+- All runtime state lives in the OS user-data directory; the program directory stays read-only.
+
+## Status
+
+Actively developed; CI runs the test suite on Windows, macOS and Ubuntu. Known gaps, in the open: file upload/download, cookie/storage import-export, lightweight console/network logs, parallel task isolation, one-command install. Issues and PRs welcome.
+
+## License
+
+Source-available under a personal non-commercial license — see [LICENSE](LICENSE). This is not an OSI open-source license; commercial use needs the author's permission.
