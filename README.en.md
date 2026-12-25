@@ -5,7 +5,7 @@
 [![CI](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml/badge.svg)](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
-![License](https://img.shields.io/badge/license-source--available%20(non--commercial)-orange)
+![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue)
 
 **The controllable browser hand for coding agents.** OONE Browser drives your *stock* Chrome / Edge / Brave / Arc — with your real login state — through raw CDP, and gives you a native overlay to take over at any moment: touch the mouse, double-tap `Esc`, and the agent stops instantly and waits at zero token cost until you hand control back.
 
@@ -83,7 +83,7 @@ Honest version, including where OONE loses:
 | Debugging (console/network/perf) | — | Partial | Partial | **Best in class** | Strong (trace/mock) |
 | Parallel tasks | Single instance per profile (`--profile` for isolated multi-profile) | Named sessions | **Spaces** | — | Grid/CI |
 | Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
-| License | Source-available, non-commercial | Apache-2.0 | MIT repo, closed browser | BSD-3-Clause | Apache-2.0 |
+| License | AGPL-3.0 / Commercial | Apache-2.0 | MIT repo, closed browser | BSD-3-Clause | Apache-2.0 |
 
 ### Five hard metrics
 
@@ -118,6 +118,7 @@ If you need a debugger, use Chrome DevTools MCP. If you need parallel task works
 
 Actively developed (`v0.10.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
-## License
+## License & Trademark
 
-Source-available under a personal non-commercial license — see [LICENSE](LICENSE). This is not an OSI open-source license; commercial use needs the author's permission.
+- **Dual-licensed under [GNU AGPL-3.0](LICENSE) + Commercial License.** Free for personal use, personal commercial workflows, research, and open-source projects complying with AGPL-3.0 (including network-service source disclosure). If you want to embed, package, resell, or host OONE Browser in a **closed-source commercial product or proprietary paid SaaS/API** without AGPL-3.0 copyleft obligations, a separate written Commercial License is required.
+- **OONE Trademark Protection (AGPL-3.0 Section 7(e)).** All rights to the **"OONE"** and **"OONE Browser"** marks are strictly reserved — code licensing grants zero trademark rights, and derivative distributions must rebrand. See [TRADEMARK.md](TRADEMARK.md) and [NOTICE](NOTICE).
