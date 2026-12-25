@@ -44,7 +44,12 @@ WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONDOWN = 0x0204
 WM_MOUSELEAVE = 0x02A3
+WM_NCHITTEST = 0x0084
 WM_APP_CLICK_PAUSE = 0x8001
+SMTO_ABORTIFHUNG = 0x0002
+NON_CLIENT_TAKEOVER_IGNORE_CODES: frozenset[int] = frozenset(
+    {-2, -1, 0, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21}
+)
 
 WH_MOUSE_LL = 14
 WIN32_HELPER_FLAGS = 0x08000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -233,6 +238,11 @@ class Win32GdiPlusApi:
         u.KillTimer.restype = wintypes.BOOL
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
+        u.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        u.SendMessageTimeoutW.restype = LRESULT
         u.PostQuitMessage.argtypes = [ctypes.c_int]
         u.PostQuitMessage.restype = None
         u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]

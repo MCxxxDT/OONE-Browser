@@ -44,6 +44,8 @@ from .win32_gdiplus import (
     HOOKPROC as _HOOKPROC,
     MA_NOACTIVATE as _MA_NOACTIVATE,
     MSLLHOOKSTRUCT as _MSLLHOOKSTRUCT,
+    NON_CLIENT_TAKEOVER_IGNORE_CODES as _NC_IGNORE_CODES,
+    SMTO_ABORTIFHUNG as _SMTO_ABORTIFHUNG,
     SW_HIDE as _SW_HIDE,
     SWP_NOACTIVATE as _SWP_NOACTIVATE,
     SWP_SHOWWINDOW as _SWP_SHOWWINDOW,
@@ -57,6 +59,7 @@ from .win32_gdiplus import (
     WM_MOUSEACTIVATE as _WM_MOUSEACTIVATE,
     WM_MOUSELEAVE as _WM_MOUSELEAVE,
     WM_MOUSEMOVE as _WM_MOUSEMOVE,
+    WM_NCHITTEST as _WM_NCHITTEST,
     WM_RBUTTONDOWN as _WM_RBUTTONDOWN,
     WM_TIMER as _WM_TIMER,
     WNDCLASSEXW as _WNDCLASSEXW,
@@ -286,11 +289,35 @@ class WindowsOverlayApp:
         self._control_status = "aborted"
         self._request_exit()
 
-    def _handle_user_clicked_browser(self) -> None:
+    def _is_window_chrome_click(self, screen_x: int, screen_y: int) -> bool:
+        """Return True for min/max/close/caption/border clicks so backgrounding never pauses the Agent."""
+        hwnd = self._target_hwnd
+        if not hwnd:
+            return False
+        fl, ft, fw, fh = self._frame_rect
+        scale = self._get_scale_for_hwnd(hwnd)
+        if fw > 0 and fh > 0:
+            if (fl + fw - int(round(148.0 * scale))) <= screen_x <= (fl + fw) and ft <= screen_y <= (ft + int(round(44.0 * scale))):
+                return True
+        if hasattr(self._api.user32, "SendMessageTimeoutW"):
+            hit_res = ctypes.c_size_t(0)
+            lp = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
+            ok = self._api.user32.SendMessageTimeoutW(
+                hwnd, _WM_NCHITTEST, 0, lp, _SMTO_ABORTIFHUNG, 50, ctypes.byref(hit_res)
+            )
+            if ok:
+                hit_code = ctypes.c_ssize_t(hit_res.value).value
+                if hit_code in _NC_IGNORE_CODES:
+                    return True
+        return False
+
+    def _handle_user_clicked_browser(self, screen_x: int | None = None, screen_y: int | None = None) -> None:
         now = time.monotonic()
         if self._control_status != "running" or not self._lease.is_takeover_armed(now):
             return
         if (now - self._last_resume_mono) < 0.4:
+            return
+        if screen_x is not None and screen_y is not None and self._is_window_chrome_click(screen_x, screen_y):
             return
         self._store.set_control_status("paused", reason="user_clicked_browser")
         self._control_status = "paused"
@@ -325,7 +352,8 @@ class WindowsOverlayApp:
                     if hit_hwnd:
                         root_hwnd = int(self._api.user32.GetAncestor(hit_hwnd, _GA_ROOT) or hit_hwnd)
                         if root_hwnd == self._target_hwnd and root_hwnd != self._pill_hwnd:
-                            self._api.user32.PostMessageW(self._pill_hwnd, _WM_APP_CLICK_PAUSE, 0, 0)
+                            lp_xy = ((int(info.pt.y) & 0xFFFF) << 16) | (int(info.pt.x) & 0xFFFF)
+                            self._api.user32.PostMessageW(self._pill_hwnd, _WM_APP_CLICK_PAUSE, 0, lp_xy)
         return int(self._api.user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param))
 
     def _glow_wndproc(self, hwnd: int, msg: int, w_param: int, l_param: int) -> int:
@@ -371,7 +399,9 @@ class WindowsOverlayApp:
         if msg == _WM_MOUSEACTIVATE:
             return _MA_NOACTIVATE
         if msg == _WM_APP_CLICK_PAUSE:
-            self._handle_user_clicked_browser()
+            sx = ctypes.c_short(l_param & 0xFFFF).value
+            sy = ctypes.c_short((l_param >> 16) & 0xFFFF).value
+            self._handle_user_clicked_browser(int(sx), int(sy))
             return 0
         if msg == _WM_MOUSEMOVE:
             self._on_pill_mousemove(l_param)

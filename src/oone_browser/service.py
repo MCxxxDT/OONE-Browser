@@ -39,6 +39,7 @@ from .models import (
     WindowVisibilityState,
 )
 from .overlay import OverlayManager
+from .overlay.protocol import resolve_overlay_hold_seconds
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo, listening_pids_on_port
 from .recipes import RecipeStore
@@ -356,4 +357,6 @@ class BrowserService(
             )
         finally:
             if leases_overlay:
-                self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
+                self._overlay.notify_lease(
+                    profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds()
+                )
