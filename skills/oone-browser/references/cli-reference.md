@@ -135,7 +135,7 @@
 | `oone-browser recipe delete <name>` | `browser_recipe_delete` | 删除指定配方 |
 | `oone-browser recipe patch <name> --step <idx> [--anchor-json <json>] [--label <str>] [--text-template <str>] [--url-pattern <str>]` | `browser_recipe_patch_step` | 单步自愈修补改版后的配方步骤并自增版本号 |
 | `oone-browser recipe run <name> [--var K=V] [--vars-json <json>] [--start-step 0] [--after-takeover handoff\|verify] [--confirm-policy by_risk\|ask_all\|allow_all] [--allow-irreversible] [--skip-gates] [--dry-run]` | `browser_recipe_run` | 0 Token 拟人回放固定流程（支持低/中/高三级风险分级确认，默认 `by_risk` 在高危或不可逆步骤前自动停手，人工接管后默认交回 AI 复核） |
-| `oone-browser recipe record-start <name> [--url-pattern <pat>] [--description <text>]` | `browser_recipe_record_start` | 开启语义配方录制（零 `Runtime.enable`，捕获后续动作的语义 AX 锚点；输入文本自动参数化为 `{{input_N}}` 绝不落盘明文，自动识别高危步骤） |
+| `oone-browser recipe record-start <name> [--url-pattern <pat>] [--description <text>]` | `browser_recipe_record_start` | 开启语义配方录制（零 `Runtime.enable`，仅捕获录制期间通过 OONE CLI/MCP 发出的语义动作与 AX 锚点，不含浏览器内人手直接点击；输入文本自动参数化为 `{{input_N}}` 绝不落盘明文，自动识别高危步骤） |
 | `oone-browser recipe record-status` | `browser_recipe_record_status` | 查看当前正在录制的配方草稿状态与已捕获步数 |
 | `oone-browser recipe record-stop [--no-save] [--discard]` | `browser_recipe_record_stop` | 停止录制并校验/落盘生成标准 Stage 3 配方（可仅返回 JSON 草稿或丢弃） |
 
