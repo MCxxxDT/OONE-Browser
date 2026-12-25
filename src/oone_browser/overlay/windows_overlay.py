@@ -220,6 +220,15 @@ class WindowsOverlayApp:
             hops += 1
         return prev  # 0 == HWND_TOP
 
+    def _z_order_is_aligned(self, chrome_hwnd: int) -> bool:
+        u = self._api.user32
+        return (
+            int(u.GetWindow(chrome_hwnd, _GW_HWNDPREV) or 0) == self._glow_hwnd
+            and int(u.GetWindow(self._glow_hwnd, _GW_HWNDPREV) or 0) == self._pill_hwnd
+            and bool(u.IsWindowVisible(self._glow_hwnd))
+            and bool(u.IsWindowVisible(self._pill_hwnd))
+        )
+
     def _draw_glow_surface(self, gfx: ctypes.c_void_p, w: int, h: int) -> None:
         draw_glow_surface(
             self._api,
@@ -527,23 +536,36 @@ class WindowsOverlayApp:
         pl = max(min_pl, min(max_pl, base_pl + self._pill_offset_x))
         pt = max(min_pt, min(max_pt, base_pt + self._pill_offset_y))
         self._pill_offset_x, self._pill_offset_y = pl - base_pl, pt - base_pt
+        pill_rect_changed = (pl, pt, pw, ph) != self._pill_rect_screen
         pill_size_changed = (pw, ph) != (self._pill_rect_screen[2], self._pill_rect_screen[3])
         self._pill_rect_screen = (pl, pt, pw, ph)
 
-        insert_after = self._find_insert_after_above_chrome(hwnd)
-        self._api.user32.SetWindowPos(
-            self._pill_hwnd, insert_after, pl, pt, pw, ph, _SWP_NOACTIVATE | _SWP_SHOWWINDOW
-        )
-        if update_glow:
-            self._api.user32.SetWindowPos(
-                self._glow_hwnd, self._pill_hwnd, fl, ft, fw, fh, _SWP_NOACTIVATE | _SWP_SHOWWINDOW
-            )
-            if geom_changed or udp_dirty or pill_size_changed or (self._tick_count % 2 == 0):
+        redraw_glow = update_glow and (geom_changed or udp_dirty or pill_size_changed or (self._tick_count % 4 == 0))
+        redraw_pill = (not update_glow) or geom_changed or udp_dirty or pill_size_changed
+        need_reposition = geom_changed or pill_rect_changed or not self._z_order_is_aligned(hwnd)
+        # Commit layered bitmaps before showing hidden/resized surfaces to prevent blank-frame flashes.
+        showing_fresh = need_reposition and (geom_changed or not self._api.user32.IsWindowVisible(self._glow_hwnd))
+        if showing_fresh:
+            if redraw_glow:
                 self._redraw_glow()
-            if geom_changed or udp_dirty or pill_size_changed:
+            if redraw_pill:
                 self._redraw_pill()
-        else:
-            self._redraw_pill()
+
+        if need_reposition:
+            insert_after = self._find_insert_after_above_chrome(hwnd)
+            self._api.user32.SetWindowPos(
+                self._pill_hwnd, insert_after, pl, pt, pw, ph, _SWP_NOACTIVATE | _SWP_SHOWWINDOW
+            )
+            if update_glow:
+                self._api.user32.SetWindowPos(
+                    self._glow_hwnd, self._pill_hwnd, fl, ft, fw, fh, _SWP_NOACTIVATE | _SWP_SHOWWINDOW
+                )
+
+        if not showing_fresh:
+            if redraw_glow:
+                self._redraw_glow()
+            if redraw_pill:
+                self._redraw_pill()
 
     def _poll_double_esc(self, chrome_hwnd: int, now: float) -> None:
         if self._control_status == "running" and self._lease.is_takeover_armed(now):
