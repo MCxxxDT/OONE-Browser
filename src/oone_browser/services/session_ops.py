@@ -182,6 +182,7 @@ class SessionServiceMixin:
         allow_url_new_tab: bool = False,
         wait_seconds: float = 0.0,
         wait_timeout: float = 8.0,
+        wait_until: str = "auto",
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -199,6 +200,7 @@ class SessionServiceMixin:
                 allow_url_new_tab=allow_url_new_tab,
                 wait_seconds=wait_seconds,
                 wait_timeout=wait_timeout,
+                wait_until=wait_until,
                 quiet_tail_seconds=self._quiet_tail_seconds,
                 dialog_policy=dialog_policy,
             )

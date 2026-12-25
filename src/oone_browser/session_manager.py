@@ -611,10 +611,13 @@ class SessionManager:
 
         await self.invalidate_warm_session(profile)
         store.clear_session()
+        closed_flag = bool(shutdown_res.get("closed"))
+        port_closed_verified = (not await self._is_cdp_reachable(target_http, retries=1)) if closed_flag else False
         return (
             {
-                "closed": bool(shutdown_res.get("closed")),
+                "closed": closed_flag,
                 "detached": True,
+                "port_closed_verified": port_closed_verified,
                 "previous_ownership": ownership,
                 "reason": str(shutdown_res.get("reason") or ""),
                 "terminated_pids": list(shutdown_res.get("terminated_pids") or []),
@@ -727,10 +730,11 @@ class SessionManager:
         allow_url_new_tab: bool = False,
         wait_seconds: float = 0.0,
         wait_timeout: float = 8.0,
+        wait_until: str = "auto",
         quiet_tail_seconds: float = 2.0,
         dialog_policy: DialogPolicy | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
-        """Navigate bound tab (or a guarded new tab) and verify commit instead of silently succeeding on timeout."""
+        """Navigate bound tab (or a guarded new tab) with tiered commit verification."""
         from .session_start import execute_session_navigate
 
         return await execute_session_navigate(
@@ -743,6 +747,7 @@ class SessionManager:
             allow_url_new_tab=allow_url_new_tab,
             wait_seconds=wait_seconds,
             wait_timeout=wait_timeout,
+            wait_until=wait_until,
             quiet_tail_seconds=quiet_tail_seconds,
             dialog_policy=dialog_policy,
         )
