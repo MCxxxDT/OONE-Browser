@@ -73,15 +73,12 @@ async def _capture_post_takeover_page(
 
     async with service._make_lock(profile).acquire():
         try:
-            store_post, _st_post, host_post, sess_post, own_post = (
-                await service._sessions.open_attached_session(
-                    profile=profile,
-                    cdp_http=cdp_http,
-                    port=port,
-                )
-            )
-            ownership = own_post
-            try:
+            async with service._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            ) as (store_post, _st_post, host_post, sess_post, own_post):
+                ownership = own_post
                 visibility = await host_post.async_get_window_visibility_state(session=sess_post)
                 post_targets = await sess_post.get_page_targets()
                 post_info = await read_sanitized_page_info(sess_post)
@@ -101,8 +98,6 @@ async def _capture_post_takeover_page(
                     clock=service._clock,
                 )
                 store_post.save_snapshot(fresh_snap)
-            finally:
-                await sess_post.close()
         except (OoneBrowserError, OSError, TimeoutError, ValueError):
             fresh_snap = None
     return after_page, fresh_snap, visibility, ownership
