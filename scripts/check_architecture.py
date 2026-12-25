@@ -204,6 +204,33 @@ def _iter_functions(tree: ast.AST) -> list[tuple[str, ast.AST]]:
     return found
 
 
+FORBIDDEN_CDP_METHOD_LITERALS = frozenset(
+    {
+        "runtime.enable",
+        "console.enable",
+        "log.enable",
+        "debugger.enable",
+    }
+)
+
+
+def _find_forbidden_cdp_calls(tree: ast.AST, rel: str) -> list[str]:
+    """Static AST redline (Issue #28): forbid Runtime.enable/Console.enable/Log.enable/Debugger.enable calls."""
+    if rel == "core/cdp_http.py":
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        all_args: list[ast.AST] = list(node.args) + [kw.value for kw in node.keywords]
+        for arg in all_args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                val = arg.value.strip().lower()
+                if val in FORBIDDEN_CDP_METHOD_LITERALS:
+                    hits.append(f"FORBIDDEN_CDP_CALL: {rel}:{node.lineno} passes forbidden CDP method {arg.value!r}")
+    return hits
+
+
 def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
     violations: list[str] = []
     broad_except_total = 0
@@ -235,6 +262,9 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
         broad_except_total += len(re.findall(r"\bexcept\s+Exception\b", text))
 
         tree = ast.parse(text, filename=rel)
+
+        # 2b. Static AST forbidden CDP redline (zero Runtime.enable / Console.enable / Log.enable / Debugger.enable)
+        violations.extend(_find_forbidden_cdp_calls(tree, rel))
 
         # 3. Layer dependency direction checks (skip TYPE_CHECKING-only imports cleanly)
         runtime_tree = ast.Module(
