@@ -50,13 +50,13 @@ def is_overlay_capture_excluded() -> bool:
     }
 
 
-def resolve_overlay_hold_seconds(default: float = 12.0) -> float:
+def resolve_overlay_hold_seconds(default: float = 60.0) -> float:
     """Post-command overlay hold window (overridable via `OONE_BROWSER_OVERLAY_HOLD_SECONDS`)."""
     raw = os.getenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "").strip()
     if raw:
         with suppress(ValueError):
-            return max(1.0, min(120.0, float(raw)))
-    return max(1.0, min(120.0, float(default)))
+            return max(1.0, min(300.0, float(raw)))
+    return max(1.0, min(300.0, float(default)))
 
 
 class OverlayVisibilityLease:

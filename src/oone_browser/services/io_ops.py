@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import suppress
 import inspect
 from typing import Any, Literal
 
 from ..diagnostics import collect_page_logs
+from ..overlay.protocol import resolve_overlay_hold_seconds
 from ..file_transfer import (
     configure_download_directory,
     list_profile_downloads,
@@ -270,6 +272,17 @@ class IoServiceMixin:
                 clock=self._clock,
                 sleep_fn=self._sleep_fn,
             )
+            stop_lease = asyncio.Event()
+
+            async def _keep_watch_overlay_alive() -> None:
+                while not stop_lease.is_set():
+                    self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=12.0)
+                    try:
+                        await asyncio.wait_for(stop_lease.wait(), timeout=4.0)
+                    except TimeoutError:
+                        continue
+
+            lease_task = asyncio.create_task(_keep_watch_overlay_alive())
             try:
                 vis = await host.async_get_window_visibility_state(session=session)
                 emitted = await watcher.run(max_events=effective_max)
@@ -285,6 +298,13 @@ class IoServiceMixin:
                     None,
                 )
             finally:
+                stop_lease.set()
+                lease_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await lease_task
+                self._overlay.notify_lease(
+                    profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds()
+                )
                 await session.close()
 
         return await self._run_command(command="watch", profile=profile, use_lock=False, fn=_op)

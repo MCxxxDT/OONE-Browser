@@ -82,12 +82,64 @@ def test_page_client_click_still_pauses_immediately(tmp_path: Path) -> None:
 
 def test_resolve_overlay_hold_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", raising=False)
-    assert resolve_overlay_hold_seconds() == 12.0
+    assert resolve_overlay_hold_seconds() == 60.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "25")
     assert resolve_overlay_hold_seconds() == 25.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "999")
-    assert resolve_overlay_hold_seconds() == 120.0
+    assert resolve_overlay_hold_seconds() == 300.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "0.1")
     assert resolve_overlay_hold_seconds() == 1.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "not-a-number")
-    assert resolve_overlay_hold_seconds() == 12.0
+    assert resolve_overlay_hold_seconds() == 60.0
+
+
+async def test_watch_keeps_overlay_lease_alive_and_releases_with_hold(
+    isolated_paths: Path, fake_clock, cdp_hub, fake_browser
+) -> None:
+    from oone_browser.service import BrowserService
+
+    lease_calls: list[dict[str, object]] = []
+
+    class _LeaseRecorder:
+        def notify_lease(self, profile: str, *, active: bool, waiting: bool = False, ttl_seconds: float = 90.0, hold_seconds: float = 4.0) -> bool:
+            lease_calls.append({"active": active, "waiting": waiting, "ttl": ttl_seconds, "hold": hold_seconds})
+            return True
+
+        def notify_control(self, *args, **kwargs) -> bool:
+            return True
+
+        def notify_action(self, *args, **kwargs) -> bool:
+            return True
+
+        def notify_cursor(self, *args, **kwargs) -> bool:
+            return True
+
+        def notify_viewport(self, *args, **kwargs) -> bool:
+            return True
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            overlay_manager=_LeaseRecorder(),  # type: ignore[arg-type]
+            probe_ports=(9222,),
+        )
+        try:
+            await svc.start()
+            lease_calls.clear()
+            import asyncio
+
+            async def _trigger() -> None:
+                await asyncio.sleep(0.05)
+                fake_browser.set_tab_state(title="New Message (1)")
+
+            t = asyncio.create_task(_trigger())
+            r = await svc.watch(modes=("title",), poll_interval_seconds=0.05, debounce_seconds=0.05, min_interval_seconds=0.0, once=True)
+            await t
+            assert r.ok is True
+            assert any(c["waiting"] is True and c["active"] is False for c in lease_calls)
+            assert lease_calls[-1] == {"active": False, "waiting": False, "ttl": 90.0, "hold": 60.0}
+        finally:
+            await svc.close()
