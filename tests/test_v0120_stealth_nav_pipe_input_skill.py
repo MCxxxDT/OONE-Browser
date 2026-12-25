@@ -28,10 +28,15 @@ from oone_browser.core.cdp_pipe import CdpPipeTransport, build_chrome_pipe_launc
 from oone_browser.core.clock import FakeClock
 from oone_browser.core.human_input import HumanInput
 from oone_browser.core.input_cadence import evaluate_input_distributions
+from oone_browser.core.redaction import compact_url_for_display
 from oone_browser.core.window_host import build_chrome_launch_args
+from oone_browser.diagnostics import collect_page_logs
+from oone_browser.models import ElementBounds, SnapshotElement
 from oone_browser.page_meta import wait_for_navigation_commit
 from oone_browser.paths import BrowserPaths
 from oone_browser.service import BrowserService
+from oone_browser.snapshot import _format_compact_snapshot, _is_in_viewport as snapshot_in_viewport
+from oone_browser.snapshot_dom import _is_duplicate_of_existing, _is_in_viewport as dom_in_viewport
 
 from fake_cdp import FakeCdpBrowser, FakeCdpHub
 
@@ -65,7 +70,7 @@ async def test_issue25_tiered_navigate_wait_until_and_partial_rendered_fallback(
     monkeypatch.setattr("oone_browser.page_meta.asyncio.sleep", _fast_sleep)
 
     # 1. Page committed with rendered DOM but stuck in readyState='loading' (long-polling / challenge script).
-    # Under `wait_until="snapshot-ready"`, returns immediately as committed & usable.
+    # Under `wait_until="snapshot-ready"`, returns immediately as committed & usable with status='snapshot_ready'.
     sess_ready = _MetaSeqSession(
         [
             {
@@ -89,7 +94,36 @@ async def test_issue25_tiered_navigate_wait_until_and_partial_rendered_fallback(
     assert res_snap["committed"] is True
     assert res_snap["timed_out"] is False
     assert res_snap["partial"] is False
+    assert res_snap["status"] == "snapshot_ready"
+    assert res_snap["ready_state"] == "loading"
     assert res_snap["rendered_evidence"]["body_text_len"] == 180
+
+    # 1b. Under `wait_until="auto"`, once DOM has been rendered >= 1.5s while readyState='loading',
+    # completion_status reports 'rendered' (not misleading 'loading') while preserving raw ready_state='loading'.
+    sess_auto_rendered = _MetaSeqSession(
+        [
+            {
+                "url": "https://example.invalid/stream-auto",
+                "title": "Rendered Stream",
+                "is_top": True,
+                "ready_state": "loading",
+                "body_text_len": 4000,
+                "interactive_count": 12,
+            }
+        ]
+    )
+    res_auto = await wait_for_navigation_commit(
+        sess_auto_rendered,  # type: ignore[arg-type]
+        expected_url="https://example.invalid/stream-auto",
+        previous_url="https://example.invalid/home",
+        timeout=3.0,
+        wait_until="auto",
+        clock=FakeClock(),
+    )
+    assert res_auto["committed"] is True
+    assert res_auto["partial"] is False
+    assert res_auto["status"] == "rendered"
+    assert res_auto["ready_state"] == "loading"
 
     # 2. Short timeout with rendered title only (body_text_len=10, loading): under `auto`, falls back cleanly to `partial`.
     sess_partial = _MetaSeqSession(
@@ -274,3 +308,135 @@ def test_issue29_standalone_human_browser_input_skill_exists_and_complete() -> N
     assert "minimum-jerk" in text.lower()
     assert "log-normal" in text.lower()
     assert "OONE Browser" in text
+
+
+def test_issue31_compact_url_redacts_and_folds_bloated_snapshot_header() -> None:
+    """Bug 1: opaque anti-bot/login query params are redacted and folded in compact snapshot headers."""
+    sec_blob = "A1B2C3D4E5" * 35
+    lgt_blob = "Z9Y8X7W6V5" * 28
+    redir_blob = "https://example.invalid/checkout/session?" + ("p=1234567890&" * 24)
+    bloated = (
+        f"https://example.invalid/challenge/verify?x5secdata={sec_blob}"
+        f"&redirect_url={redir_blob}&_lgt_={lgt_blob}&lang=en"
+    )
+    assert len(bloated) > 900
+
+    compacted = compact_url_for_display(bloated)
+    assert sec_blob[:20] not in compacted
+    assert lgt_blob[:20] not in compacted
+    assert "x5secdata=[REDACTED]" in compacted
+    assert len(compacted) <= 190
+
+    header_snap = _format_compact_snapshot(
+        title="Challenge Gate",
+        url=bloated,
+        vp_w=1280.0,
+        vp_h=900.0,
+        page_tab_count=1,
+        elements=[],
+        offscreen_count=0,
+        truncated=False,
+    )
+    assert len(header_snap) < 280
+    assert sec_blob[:20] not in header_snap
+
+    short_url = "https://example.invalid/search?q=usb+hub&page=2"
+    assert compact_url_for_display(short_url) == short_url
+
+
+def _box(x: float, y: float, w: float, h: float) -> ElementBounds:
+    return ElementBounds(x=x, y=y, width=w, height=h, center_x=x + w / 2.0, center_y=y + h / 2.0)
+
+
+def test_issue31_dom_dedup_includes_description_and_viewport_clip_threshold() -> None:
+    """Bug 2 & UX 2: DOM fallback dedup checks existing description, and severely clipped cards (<30%) are excluded."""
+    existing = SnapshotElement(
+        ref="@e4",
+        role="link",
+        name="All-in-One Charging Station",
+        description="Learn More  Shop Now",
+        bounds=_box(216.0, 371.0, 111.0, 38.0),
+    )
+    inner_cta = _box(236.0, 382.0, 71.0, 17.0)
+    assert _is_duplicate_of_existing([existing], inner_cta, "Shop Now") is True
+    assert _is_duplicate_of_existing([existing], inner_cta, "Compare Specs") is False
+
+    # Carousel card with only 31/210 (14.8%) visible width inside viewport is excluded.
+    severely_clipped_left = _box(-179.0, 658.0, 210.0, 266.0)
+    assert snapshot_in_viewport(severely_clipped_left, 1280.0, 900.0) is False
+    assert dom_in_viewport(severely_clipped_left, 1280.0, 900.0) is False
+
+    # Card with 20/100 (20%) visible height at bottom edge is excluded.
+    severely_clipped_bottom = _box(100.0, 880.0, 200.0, 100.0)
+    assert snapshot_in_viewport(severely_clipped_bottom, 1280.0, 900.0) is False
+    assert dom_in_viewport(severely_clipped_bottom, 1280.0, 900.0) is False
+
+    # Card with 51/75 (68%) visible height near bottom edge remains included.
+    mostly_visible = _box(49.0, 715.0, 348.0, 75.0)
+    assert snapshot_in_viewport(mostly_visible, 1266.0, 766.0) is True
+    assert dom_in_viewport(mostly_visible, 1266.0, 766.0) is True
+
+    # Oversized page container taller than viewport remains included.
+    tall_container = _box(0.0, 0.0, 1280.0, 2000.0)
+    assert snapshot_in_viewport(tall_container, 1280.0, 900.0) is True
+    assert dom_in_viewport(tall_container, 1280.0, 900.0) is True
+
+
+async def test_issue31_diagnostics_normalizes_unknown_zero_http_status() -> None:
+    """Bug 3: PerformanceTiming responseStatus=0 maps to status=None, status_known=False (not HTTP 0)."""
+
+    class _DiagSession:
+        events: list[dict[str, Any]] = []
+
+        async def evaluate_isolated(self, _expression: str, **_kwargs: Any) -> str:
+            return json.dumps(
+                {
+                    "kind": "oone_page_diagnostics",
+                    "ready_state": "complete",
+                    "navigation": [
+                        {
+                            "name": "https://example.invalid/catalog",
+                            "type": "navigate",
+                            "status": 0,
+                            "duration_ms": 1420,
+                            "dom_interactive_ms": 620,
+                        },
+                        {
+                            "name": "https://example.invalid/detail",
+                            "type": "navigate",
+                            "status": 200,
+                            "duration_ms": 810,
+                            "dom_interactive_ms": 400,
+                        },
+                    ],
+                    "resources": [
+                        {
+                            "url": "https://cdn.example.invalid/app.js",
+                            "initiator": "script",
+                            "status": 0,
+                            "transfer_bytes": 0,
+                            "duration_ms": 95,
+                        },
+                        {
+                            "url": "https://example.invalid/api/missing",
+                            "initiator": "fetch",
+                            "status": 404,
+                            "transfer_bytes": 210,
+                            "duration_ms": 42,
+                        },
+                    ],
+                    "visible_alerts": [],
+                }
+            )
+
+    res = await collect_page_logs(_DiagSession(), include_resources=True)  # type: ignore[arg-type]
+    nav = res["navigation_timing"]
+    assert len(nav) == 2
+    assert nav[0]["status"] is None and nav[0]["status_known"] is False
+    assert nav[1]["status"] == 200 and nav[1]["status_known"] is True
+
+    perf = res["performance_resources"]
+    assert len(perf) == 2
+    assert perf[0]["status"] is None and perf[0]["status_known"] is False
+    assert perf[1]["status"] == 404 and perf[1]["status_known"] is True
+

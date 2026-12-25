@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
-from .core.redaction import redact_text, redact_url
+from .core.redaction import compact_url_for_display, redact_text, redact_url
 from .core.transport import RawCdpSession
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
@@ -162,9 +162,13 @@ async def _resolve_backend_node_bounds(
 def _is_in_viewport(bounds: ElementBounds, vp_w: float, vp_h: float) -> bool:
     if vp_w <= 0 or vp_h <= 0:
         return True
-    if bounds.x + bounds.width <= 0 or bounds.y + bounds.height <= 0:
+    vis_w = min(bounds.x + bounds.width, vp_w) - max(bounds.x, 0.0)
+    vis_h = min(bounds.y + bounds.height, vp_h) - max(bounds.y, 0.0)
+    if vis_w <= 0 or vis_h <= 0:
         return False
-    if bounds.x >= vp_w or bounds.y >= vp_h:
+    if bounds.width > 0 and bounds.width <= vp_w and (vis_w / bounds.width) < 0.30:
+        return False
+    if bounds.height > 0 and bounds.height <= vp_h and (vis_h / bounds.height) < 0.30:
         return False
     return True
 
@@ -186,8 +190,9 @@ def _format_compact_snapshot(
     if truncated:
         extra_parts.append("truncated")
     suffix = f" ({'; '.join(extra_parts)})" if extra_parts else ""
+    display_url = compact_url_for_display(url) if url else "about:blank"
     header = (
-        f"[page] {title or '(untitled)'} | {url or 'about:blank'} "
+        f"[page] {title or '(untitled)'} | {display_url} "
         f"| viewport={int(round(vp_w))}x{int(round(vp_h))} tabs={page_tab_count} "
         f"elements={len(elements)}{suffix}"
     )

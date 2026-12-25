@@ -84,6 +84,12 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "sig",
         "signature",
         "auth",
+        "csrf",
+        "csrf_token",
+        "xsrf",
+        "nonce",
+        "x5secdata",
+        "_lgt_",
     }
 )
 
@@ -198,3 +204,48 @@ def redact_mapping(value: Any, *, _in_secret_subtree: bool = False) -> Any:
     if _in_secret_subtree and value is not None:
         return REDACTED
     return value
+
+
+def _compact_query_string(query: str, *, max_query_chars: int) -> str:
+    if not query or len(query) <= max_query_chars:
+        return query
+    folded_pairs: list[str] = []
+    for k, v in parse_qsl(query, keep_blank_values=True):
+        if v == REDACTED:
+            folded_pairs.append(f"{quote_plus(k)}={REDACTED}")
+        elif len(v) > 36:
+            folded_pairs.append(f"{quote_plus(k)}={quote_plus(v[:18])}...[+{len(v) - 18}c]")
+        else:
+            folded_pairs.append(f"{quote_plus(k)}={quote_plus(v)}")
+    rejoined = "&".join(folded_pairs)
+    if len(rejoined) > max_query_chars:
+        omitted = len(rejoined) - max_query_chars
+        return f"{rejoined[:max_query_chars]}...[+{omitted} chars]"
+    return rejoined
+
+
+def compact_url_for_display(
+    url: str,
+    *,
+    max_query_chars: int = 80,
+    max_total_chars: int = 160,
+) -> str:
+    """Fold excessively long query strings and opaque params for token-efficient snapshot headers."""
+    safe = redact_url(url)
+    if not safe:
+        return safe
+    try:
+        parts = urlsplit(safe)
+    except ValueError:
+        extra = len(safe) - max_total_chars
+        return f"{safe[:max_total_chars]}...[+{extra} chars]" if extra > 0 else safe
+
+    if len(safe) <= max_total_chars and len(parts.query) <= max_query_chars:
+        return safe
+
+    query = _compact_query_string(parts.query, max_query_chars=max_query_chars)
+    rebuilt = urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+    if len(rebuilt) > max_total_chars:
+        omitted = len(rebuilt) - max_total_chars
+        return f"{rebuilt[:max_total_chars]}...[+{omitted} chars]"
+    return rebuilt

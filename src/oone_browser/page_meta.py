@@ -230,6 +230,12 @@ def _is_nav_tier_satisfied(
     )
 
 
+def _resolve_tier_completion_status(mode: str, ready_state: str) -> str:
+    if ready_state == "loading":
+        return "snapshot_ready" if mode == "snapshot-ready" else "rendered"
+    return ready_state or "complete"
+
+
 async def wait_for_navigation_commit(
     session: RawCdpSession,
     *,
@@ -286,7 +292,14 @@ async def wait_for_navigation_commit(
             if _is_nav_tier_satisfied(mode, ready_state=ready_state, evidence=evidence, since_commit=elapsed - committed_elapsed):
                 session._isolated_world_ids.clear()
                 return _nav_commit_result(
-                    committed=True, timed_out=False, error_page=False, ready_state=ready_state or "complete", current_url=cur_url, elapsed_seconds=elapsed, rendered_evidence=evidence
+                    committed=True,
+                    timed_out=False,
+                    error_page=False,
+                    status=_resolve_tier_completion_status(mode, ready_state),
+                    ready_state=ready_state or "complete",
+                    current_url=cur_url,
+                    elapsed_seconds=elapsed,
+                    rendered_evidence=evidence,
                 )
 
         before_mono = float(clk.monotonic())
