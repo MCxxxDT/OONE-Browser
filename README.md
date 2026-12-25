@@ -93,11 +93,11 @@ uv run oone-browser daemon stop
 - `oone-browser start --attach` / `--port 9222`：显式接管已有调试端口。
 - `oone-browser start --managed`：强制拉起独立的常规窗口托管实例（不探测外部端口）。
 
-> 提示：若希望复用日常 Chrome 浏览器，可在 Chrome 内打开 `chrome://inspect/#remote-debugging` 开启本机调试，或使用带 `--remote-debugging-port=9222` 的独立用户目录快捷方式启动。
+> **三档风控等级**：`--attach` 日常原厂浏览器（最佳，保留真实历史/Cookie/扩展）> `--managed` 有头原厂窗口 / POSIX 零端口 `--remote-debugging-pipe`（隔离任务适用，`start` 会输出 `fingerprint_risk_hint`）> `--headless`（仅限自动化 CI 与无账号 E2E，切勿用于自有账号）。
 
-## 配套 Skill 挂载（`skills/oone-browser/`）
+## 配套 Skill 挂载（`skills/oone-browser/` & `skills/human-browser-input/`）
 
-配套通用 Skill 存放在本项目 `skills/oone-browser/` 目录内，可在项目根目录直接通过符号链接/目录 Junction 挂载到你的 Coding Agent（无需复制副本）：
+本项目提供两套通用 Skill：① 完整控制手册 `skills/oone-browser/`；② 通道无关的独立拟人输入规范 [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md)（可被任何浏览器控制工具复用）。可在项目根目录直接通过符号链接/目录 Junction 挂载到你的 Coding Agent（无需复制副本）：
 
 **Windows (PowerShell)**：
 

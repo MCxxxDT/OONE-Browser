@@ -13,6 +13,14 @@ from typing import Any, Literal
 
 from ..errors import InvalidArgsError, OoneBrowserError
 from .clock import Clock, DEFAULT_CLOCK
+from .input_cadence import (
+    maybe_sample_typo_char,
+    minimum_jerk_progress,
+    sample_hover_dwell_seconds,
+    sample_idle_micro_drift_path,
+    sample_keystroke_delay_seconds,
+    sample_mouse_step_delay,
+)
 from .pacing import gauss_delay
 from .transport import RawCdpSession
 
@@ -202,7 +210,7 @@ def bezier_mouse_path(
     pts: list[tuple[float, float]] = []
     for i in range(1, n_steps + 1):
         u = i / n_steps
-        t = u * u * (3.0 - 2.0 * u)
+        t = minimum_jerk_progress(u)
         mt = 1.0 - t
         bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * tx
         by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ty
@@ -359,13 +367,33 @@ class HumanInput:
                 {"type": "mouseMoved", "x": px, "y": py},
             )
             progress = (idx + 1) / total_pts
-            if progress >= 0.78:
-                await self._pause(gauss_delay(0.005, 0.012, rng=self._rng))
-            else:
-                await self._pause(gauss_delay(0.002, 0.006, rng=self._rng))
+            await self._pause(sample_mouse_step_delay(progress, rng=self._rng))
 
         self._session.cursor_pos = target
         return target
+
+    async def idle_micro_drift(
+        self,
+        *,
+        enabled: bool = False,
+        max_radius_px: float = 6.0,
+        steps: int = 3,
+    ) -> list[tuple[float, float]]:
+        """Optional subtle cursor micro-drift during waits (off by default to avoid interfering with takeover)."""
+        if not enabled or self._session.cursor_pos is None:
+            return []
+        pts = sample_idle_micro_drift_path(
+            self._session.cursor_pos,
+            max_radius_px=max_radius_px,
+            steps=steps,
+            rng=self._rng,
+        )
+        for px, py in pts:
+            await self._check_control()
+            await self._dispatch_input("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
+            self._session.cursor_pos = (px, py)
+            await self._pause(sample_mouse_step_delay(0.85, rng=self._rng))
+        return pts
 
     async def click(
         self,
@@ -379,7 +407,7 @@ class HumanInput:
         jitter: bool = True,
         focus: bool = True,
     ) -> tuple[float, float]:
-        """Natural click: focus emulation -> Bezier move -> hover -> press hold -> release."""
+        """Natural click: focus emulation -> Bezier move -> hover dwell -> press hold -> release."""
         tx, ty = (
             jitter_point_in_box(x, y, width=width, height=height, rng=self._rng)
             if jitter
@@ -389,7 +417,7 @@ class HumanInput:
         async with ctx:
             await self.move(tx, ty)
             self._emit_cursor(tx, ty, "正在点击目标")
-            await self._pause(gauss_delay(0.014, 0.042, rng=self._rng))
+            await self._pause(sample_hover_dwell_seconds(rng=self._rng))
             for idx in range(1, max(1, int(click_count)) + 1):
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
@@ -482,18 +510,21 @@ class HumanInput:
         rng: Any,
         chars_since_breath: int,
         next_breath_at: int,
+        typo_rate: float = 0.0,
     ) -> tuple[int, int, int]:
-        punct_pause_chars = frozenset(",.?!;:，。？！；：")
         segs = 0
+        prev_ch = ""
         for ch in run:
             await self._check_control()
+            typo_ch = maybe_sample_typo_char(ch, typo_rate=typo_rate, rng=self._rng)
+            if typo_ch is not None:
+                await self.press_key(typo_ch, focus=False)
+                await self._pause(sample_keystroke_delay_seconds(typo_ch, prev_ch, rng=self._rng))
+                await self.press_key("Backspace", focus=False)
+                await self._pause(sample_keystroke_delay_seconds(" ", typo_ch, rng=self._rng))
             await self.press_key(ch, focus=False)
-            if ch in punct_pause_chars:
-                await self._pause(gauss_delay(0.06, 0.17, rng=self._rng))
-            elif ch == " ":
-                await self._pause(gauss_delay(0.028, 0.075, rng=self._rng))
-            else:
-                await self._pause(gauss_delay(0.018, 0.058, rng=self._rng))
+            await self._pause(sample_keystroke_delay_seconds(ch, prev_ch, rng=self._rng))
+            prev_ch = ch
             segs += 1
             chars_since_breath += 1
             if chars_since_breath >= next_breath_at:
@@ -535,6 +566,7 @@ class HumanInput:
         clear_first: bool = False,
         newline_mode: Literal["shift-enter", "enter"] = "shift-enter",
         focus: bool = True,
+        typo_rate: float = 0.0,
     ) -> dict[str, Any]:
         """Type mixed ASCII/CJK text naturally (ASCII via key events, CJK via Input.insertText)."""
         r = self._rng or random
@@ -566,7 +598,11 @@ class HumanInput:
                     chars_since_breath += 1
                 elif kind == "ascii":
                     segs, chars_since_breath, next_breath_at = await self._type_ascii_run(
-                        run, rng=r, chars_since_breath=chars_since_breath, next_breath_at=next_breath_at
+                        run,
+                        rng=r,
+                        chars_since_breath=chars_since_breath,
+                        next_breath_at=next_breath_at,
+                        typo_rate=typo_rate,
                     )
                     seg_count += segs
                 else:

@@ -517,3 +517,48 @@ async def test_real_chrome_batch_dialog_upload_screenshot_logs_and_daemon(
         assert r_stop.data["closed"] is False
     finally:
         await svc.close()
+
+
+async def test_real_chrome_zero_port_pipe_mode_end_to_end(
+    tmp_path: Path,
+    e2e_http_base_url: str,
+) -> None:
+    """Launch real Chrome with `--remote-debugging-pipe` (POSIX) and verify full CDP + snapshot + read with zero TCP port (Issue #28)."""
+    if os.name != "posix":
+        pytest.skip("Zero-port --remote-debugging-pipe FD 3/4 transport requires POSIX.")
+    chrome_bin = _find_chromium_binary()
+    if not chrome_bin:
+        pytest.skip("No Chrome/Chromium binary found for real E2E tests.")
+
+    from oone_browser.core.cdp_pipe import open_pipe_cdp_session, terminate_pipe_process
+    from oone_browser.page_meta import wait_for_navigation_commit
+    from oone_browser.page_read import read_page_text
+    from oone_browser.snapshot import capture_ax_snapshot
+
+    proc, session, _browser_name = await open_pipe_cdp_session(
+        profile_dir=tmp_path / "pipe_profile",
+        browser_exe=chrome_bin,
+        headless=True,
+        timeout=15.0,
+    )
+    try:
+        ver = await session.send("Browser.getVersion")
+        assert "Chrome" in str(ver.get("product") or "") or "Chromium" in str(ver.get("product") or "")
+        await session.ensure_single_tab()
+        await session.navigate(f"{e2e_http_base_url}/")
+        nav = await wait_for_navigation_commit(
+            session,
+            expected_url=f"{e2e_http_base_url}/",
+            timeout=10.0,
+            wait_until="snapshot-ready",
+        )
+        assert nav["committed"] is True
+        snap = await capture_ax_snapshot(session)
+        assert snap.element_count >= 5
+        assert "Save Draft" in snap.text
+        rd = await read_page_text(session)
+        assert "OONE E2E Workbench" in rd["text"]
+    finally:
+        await session.close()
+        terminate_pipe_process(proc)
+

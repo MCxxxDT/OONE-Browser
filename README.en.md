@@ -66,9 +66,9 @@ uv run oone-browser resume
 uv run --extra mcp oone-browser mcp
 ```
 
-> **Anti-detection best practice:** When operating your own accounts, **prefer attaching to your daily stock Chrome profile** (`chrome://inspect/#remote-debugging` or a dedicated shortcut with `--remote-debugging-port`) over a brand-new `--managed` profile, which has no browsing history or extensions. Close the remote-debugging port when finished to minimize localhost exposure. Attaching to an external browser never closes it on `stop`.
+> **Three-tier stealth hierarchy:** **Tier 1 (Best)** — `--attach` to your daily stock Chrome/Edge/Brave/Arc profile (`chrome://inspect/#remote-debugging` or a dedicated `--remote-debugging-port` shortcut) for real history, cookies, and extensions; **Tier 2 (Good)** — `--managed` headed stock browser (or POSIX zero-port `--remote-debugging-pipe` via `oone_browser.core.cdp_pipe`) for isolated tasks; **Tier 3 (CI Only)** — `--headless`, strictly for unauthenticated E2E/CI and never for personal accounts. Close the remote-debugging port when finished; `stop` never closes externally attached browsers.
 
-The bundled Skill lives in `skills/oone-browser/` — symlink it into your coding agent's skills directory.
+Two reusable Skills ship in `skills/`: `skills/oone-browser/` (CLI/MCP playbook) and [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md) (channel-agnostic humanized input policy reusable across any browser controller) — symlink either into your coding agent's skills directory.
 
 ## How it compares
 
@@ -116,7 +116,7 @@ If you need a debugger, use Chrome DevTools MCP. If you need parallel task works
 
 ## Status
 
-Actively developed (`v0.10.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
+Actively developed (`v0.11.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines, static AST zero-`Runtime.enable` guard) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
 ## License & Trademark
 
