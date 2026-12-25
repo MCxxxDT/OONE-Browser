@@ -33,8 +33,14 @@ class _FakeApi:
         self.user32 = user32
 
 
-def _make_app(tmp_path: Path, hit_code: int = 1) -> tuple[WindowsOverlayApp, _HitTestUser32]:
+def _make_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hit_code: int = 1
+) -> tuple[WindowsOverlayApp, _HitTestUser32]:
     paths = BrowserPaths(data_dir=tmp_path / "data")
+    fake_u = _HitTestUser32(hit_code=hit_code)
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._Win32GdiPlusApi", lambda: _FakeApi(fake_u))
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._WNDPROC", lambda fn: fn)
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._HOOKPROC", lambda fn: fn)
     app = WindowsOverlayApp(
         paths=paths,
         profile="default",
@@ -48,15 +54,13 @@ def _make_app(tmp_path: Path, hit_code: int = 1) -> tuple[WindowsOverlayApp, _Hi
     app._control_status = "running"
     app._last_resume_mono = 0.0
     app._lease.on_lease(time.monotonic(), active=True, ttl_seconds=60.0)
-    fake_u = _HitTestUser32(hit_code=hit_code)
-    app._api = _FakeApi(fake_u)  # type: ignore[assignment]
     app._position_pill_for_frame = lambda **_kwargs: None  # type: ignore[method-assign]
     return app, fake_u
 
 
 @pytest.mark.parametrize("hit_code", [2, 3, 8, 9, 10, 11, 17, 20, -1, -2])
-def test_non_client_clicks_do_not_pause(tmp_path: Path, hit_code: int) -> None:
-    app, u = _make_app(tmp_path, hit_code=hit_code)
+def test_non_client_clicks_do_not_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hit_code: int) -> None:
+    app, u = _make_app(tmp_path, monkeypatch, hit_code=hit_code)
     # Center of window -> only WM_NCHITTEST decides.
     app._handle_user_clicked_browser(500, 400)
     assert u.queried is True
@@ -64,16 +68,18 @@ def test_non_client_clicks_do_not_pause(tmp_path: Path, hit_code: int) -> None:
     assert app._store.get_control_status().status == "running"
 
 
-def test_top_right_caption_button_zone_does_not_pause_even_if_htclient(tmp_path: Path) -> None:
-    app, _u = _make_app(tmp_path, hit_code=1)
+def test_top_right_caption_button_zone_does_not_pause_even_if_htclient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _u = _make_app(tmp_path, monkeypatch, hit_code=1)
     # Frame is (100, 50) .. (1000, 750); top-right min/max/close strip is roughly (852..1000, 50..94).
     app._handle_user_clicked_browser(920, 68)
     assert app._control_status == "running"
     assert app._store.get_control_status().status == "running"
 
 
-def test_page_client_click_still_pauses_immediately(tmp_path: Path) -> None:
-    app, u = _make_app(tmp_path, hit_code=1)
+def test_page_client_click_still_pauses_immediately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, u = _make_app(tmp_path, monkeypatch, hit_code=1)
     app._handle_user_clicked_browser(400, 350)
     assert u.queried is True
     assert app._control_status == "paused"
@@ -131,13 +137,30 @@ async def test_watch_keeps_overlay_lease_alive_and_releases_with_hold(
             lease_calls.clear()
             import asyncio
 
+            done = asyncio.Event()
+
             async def _trigger() -> None:
-                await asyncio.sleep(0.05)
-                fake_browser.set_tab_state(title="New Message (1)")
+                for i in range(1, 20):
+                    await asyncio.sleep(0.05)
+                    if done.is_set():
+                        return
+                    fake_browser.set_tab_state(title=f"New Message ({i})")
 
             t = asyncio.create_task(_trigger())
-            r = await svc.watch(modes=("title",), poll_interval_seconds=0.05, debounce_seconds=0.05, min_interval_seconds=0.0, once=True)
-            await t
+            try:
+                r = await asyncio.wait_for(
+                    svc.watch(
+                        modes=("title",),
+                        poll_interval_seconds=0.05,
+                        debounce_seconds=0.05,
+                        min_interval_seconds=0.0,
+                        once=True,
+                    ),
+                    timeout=5.0,
+                )
+            finally:
+                done.set()
+                await t
             assert r.ok is True
             assert any(c["waiting"] is True and c["active"] is False for c in lease_calls)
             assert lease_calls[-1] == {"active": False, "waiting": False, "ttl": 90.0, "hold": 60.0}

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from oone_browser.overlay.windows_overlay import WindowsOverlayApp
 from oone_browser.paths import BrowserPaths
 
@@ -42,8 +44,12 @@ class _FakeApi:
         self.user32 = user32
 
 
-def _make_app(tmp_path: Path) -> tuple[WindowsOverlayApp, _FakeUser32]:
+def _make_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[WindowsOverlayApp, _FakeUser32]:
     paths = BrowserPaths(data_dir=tmp_path / "data")
+    fake_u = _FakeUser32(glow_hwnd=200, pill_hwnd=300, chrome_hwnd=100)
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._Win32GdiPlusApi", lambda: _FakeApi(fake_u))
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._WNDPROC", lambda fn: fn)
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._HOOKPROC", lambda fn: fn)
     app = WindowsOverlayApp(
         paths=paths,
         profile="default",
@@ -58,15 +64,15 @@ def _make_app(tmp_path: Path) -> tuple[WindowsOverlayApp, _FakeUser32]:
     app._target_visible = True
     app._frame_rect = (100, 50, 900, 700)
     app._client_rect = (100, 50, 900, 700)
-    fake_u = _FakeUser32(glow_hwnd=200, pill_hwnd=300, chrome_hwnd=100)
-    app._api = _FakeApi(fake_u)  # type: ignore[assignment]
     app._redraw_glow = lambda: fake_u.calls.append(("redraw_glow", 200))  # type: ignore[method-assign]
     app._redraw_pill = lambda: fake_u.calls.append(("redraw_pill", 300))  # type: ignore[method-assign]
     return app, fake_u
 
 
-def test_overlay_commits_surfaces_before_showing_and_skips_redundant_set_window_pos(tmp_path: Path) -> None:
-    app, u = _make_app(tmp_path)
+def test_overlay_commits_surfaces_before_showing_and_skips_redundant_set_window_pos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, u = _make_app(tmp_path, monkeypatch)
 
     # 1. First show commits both layered surfaces BEFORE calling SetWindowPos(SWP_SHOWWINDOW).
     app._tick_count = 1

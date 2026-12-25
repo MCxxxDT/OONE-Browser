@@ -1,6 +1,6 @@
 [project]
 name = "oone-browser"
-version = "0.11.0"
+version = "0.11.1"
 description = "General-purpose, human-paced raw CDP browser interaction CLI and MCP server for multimodal Coding Agents."
 readme = "README.md"
 requires-python = ">=3.12"
