@@ -522,6 +522,18 @@ def serialize_snapshot_output(
     )
     if eligible and previous_snapshot is not None:
         delta_meta, delta_text = compute_snapshot_delta(payload, previous_snapshot)
+        full_text = payload.text or ""
+        if full_text and len(delta_text) >= len(full_text):
+            out["delta_mode"] = False
+            out["delta"] = {
+                **delta_meta,
+                "mode": "full_fallback",
+                "requested_since": str(since_requested),
+                "fallback_reason": "delta_larger_than_full",
+                "delta_chars": len(delta_text),
+                "full_chars": len(full_text),
+            }
+            return out
         out["text"] = delta_text
         out["delta_mode"] = True
         out["base_snapshot_id"] = previous_snapshot.snapshot_id
