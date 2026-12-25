@@ -146,8 +146,9 @@ OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/
 - CDP 协议暴露面与行为防风控说明：[docs/CDP_EXPOSURE_AND_STEALTH.md](docs/CDP_EXPOSURE_AND_STEALTH.md)
 - 可复现五指标公开跑分报告：[benchmarks/RESULTS.md](benchmarks/RESULTS.md)（脚本见 [benchmarks/run_benchmark.py](benchmarks/run_benchmark.py)）
 
-## 版权与许可
+## 版权、开源许可与商标保护
 
-Copyright (c) 2026 MCxxxDT & OONE Contributors. All Rights Reserved.
+Copyright (c) 2026 MCxxxDT & OONE Contributors.
 
-本项目采用**公开源码、仅限个人学习与非商业自用许可（Personal Non-Commercial Use Only）**，**严禁任何形式的商业使用、收费服务/SaaS 封装、企业生产部署或转售**。完整条款见 [LICENSE](LICENSE)。
+- **双许可模式（AGPL-3.0 + 商业授权）**：本项目采用 **[GNU AGPL-3.0](LICENSE)** 开源协议，同时提供**商业授权（Commercial License）**。个人自用、个人商用及遵守 AGPL-3.0 开源义务的社区项目均可免费使用；如需闭源集成、商业打包售卖或闭源收费 SaaS/API 托管（免除 AGPL-3.0 传染开源义务），请联系版权方获取书面商业授权。
+- **OONE 商标保护（AGPL-3.0 第 7(e) 条）**：`OONE` 与 `OONE Browser` 商标权由版权方严格保留，开源代码许可**不授予任何商标使用权**；任何修改版或衍生分发版本必须更换名称、不得冒用官方品牌。完整条款见 [TRADEMARK.md](TRADEMARK.md) 与 [NOTICE](NOTICE)。
