@@ -450,11 +450,11 @@ async def _execute_cli_only_command(
         return resp, _exit_code_for_response(resp)
 
     if cmd == "mcp":
-        from .mcp_server import run_mcp_stdio
+        from .mcp_server import run_mcp_stdio_async
         from .models import CommandResponse
 
         try:
-            run_mcp_stdio(get_service())
+            await run_mcp_stdio_async(get_service())
             resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
             return resp, _exit_code_for_response(resp)
         except OoneBrowserError as exc:
@@ -618,8 +618,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _write_json_dict(err_dict)
         return 130
-    sys.stdout.write(resp.model_dump_json() + "\n")
-    sys.stdout.flush()
+    if not (resp.command == "mcp" and resp.ok):
+        sys.stdout.write(resp.model_dump_json() + "\n")
+        sys.stdout.flush()
     return code
 
 

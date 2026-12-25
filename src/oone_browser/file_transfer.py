@@ -250,6 +250,17 @@ async def wait_for_download_on_session(
 
     queue, unsubscribe = session.subscribe_events(maxsize=256)
     seen_guid: dict[str, dict[str, Any]] = {}
+    for prev_ev in session.events:
+        if str(prev_ev.get("method") or "") != "Browser.downloadWillBegin":
+            continue
+        prev_p = prev_ev.get("params") if isinstance(prev_ev.get("params"), dict) else {}
+        prev_guid = str(prev_p.get("guid") or "")
+        if prev_guid:
+            seen_guid[prev_guid] = {
+                "guid": prev_guid,
+                "suggested_filename": str(prev_p.get("suggestedFilename") or ""),
+                "url": redact_url(str(prev_p.get("url") or "")),
+            }
     total_wait = max(0.2, float(timeout))
     deadline = float(clk.monotonic()) + total_wait
     wall_elapsed = 0.0

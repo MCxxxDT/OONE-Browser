@@ -466,7 +466,7 @@ class SessionManager:
             else:
                 await self.invalidate_warm_session(profile)
         finally:
-            if page_retained and session.is_connected and session.sid:
+            if page_retained and session.is_connected and session.sid and session.active_dialog is None:
                 with suppress(Exception):
                     await session.release_page_domain()
 
@@ -491,7 +491,7 @@ class SessionManager:
             try:
                 yield opened
             finally:
-                if page_retained and session.is_connected and session.sid:
+                if page_retained and session.is_connected and session.sid and session.active_dialog is None:
                     with suppress(Exception):
                         await session.release_page_domain()
                 await session.close()

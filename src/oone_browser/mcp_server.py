@@ -229,6 +229,12 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
     return mcp
 
 
+async def run_mcp_stdio_async(service: BrowserService | None = None) -> None:
+    """Start the MCP server over stdio inside an existing asyncio event loop."""
+    server = create_mcp_server(service)
+    await server.run_stdio_async()
+
+
 def run_mcp_stdio(service: BrowserService | None = None) -> None:
     """Start the MCP server over stdio."""
     server = create_mcp_server(service)

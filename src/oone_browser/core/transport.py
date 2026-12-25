@@ -235,9 +235,11 @@ class RawCdpSession:
             if self._page_refcount <= 0:
                 self._page_refcount = 0
                 return
+            if self._active_dialog is not None:
+                return
             self._page_refcount -= 1
             if self._page_refcount == 0 and self._ws is not None and self.sid:
-                await self.send("Page.disable", session_id=self.sid)
+                await self.send("Page.disable", session_id=self.sid, timeout=min(2.0, self._command_timeout))
 
     async def connect(
         self,
@@ -420,13 +422,15 @@ class RawCdpSession:
             handle_params: dict[str, Any] = {"accept": accept}
             if accept and active_snap.get("type") == "prompt" and active_snap.get("default_prompt"):
                 handle_params["promptText"] = str(active_snap["default_prompt"])
-            with suppress(Exception):
+            handled_ok = False
+            try:
                 await self.send(
                     "Page.handleJavaScriptDialog",
                     handle_params,
                     session_id=str(active_snap.get("session_id") or session_id),
                     timeout=3.0,
                 )
+                handled_ok = True
                 self._handled_dialogs.append(
                     {
                         **{k: v for k, v in active_snap.items() if k != "session_id"},
@@ -434,7 +438,12 @@ class RawCdpSession:
                         "handled": True,
                     }
                 )
-            if self._active_dialog is active_snap:
+            except OoneBrowserError as exc:
+                if "no dialog is showing" in str(exc).lower():
+                    handled_ok = True
+            except (OSError, TimeoutError):
+                handled_ok = False
+            if handled_ok and self._active_dialog is active_snap:
                 self._active_dialog = None
 
     def _raise_cdp_reply_error(self, clean_method: str, session_id: str | None, error_obj: Any) -> None:
