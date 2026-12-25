@@ -486,10 +486,10 @@ class SessionManager:
     ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
         session = bundle[3]
         session.set_dialog_policy(dialog_policy or "dismiss")
-        page_retained = False
-        with suppress(Exception):
-            await session.retain_page_domain()
-            page_retained = True
+        # Keep Page domain enabled once per warm tab to cut 2 CDP round-trips & toggles per command.
+        if getattr(session, "_page_refcount", 0) == 0:
+            with suppress(Exception):
+                await session.retain_page_domain()
         try:
             yield bundle
         except Exception as exc:
@@ -507,10 +507,6 @@ class SessionManager:
                     entry_cur.last_used_mono = time.monotonic()
             else:
                 await self.invalidate_warm_session(profile)
-        finally:
-            if page_retained and session.is_connected and session.sid and session.active_dialog is None:
-                with suppress(Exception):
-                    await session.release_page_domain()
 
     @asynccontextmanager
     async def attached_session(

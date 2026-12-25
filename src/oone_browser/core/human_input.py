@@ -305,25 +305,36 @@ class HumanInput:
             timeout=self._input_timeout,
         )
 
+    async def _probe_page_focus_state(self) -> str:
+        try:
+            raw = await self._session.evaluate_isolated(
+                "document.visibilityState + ':' + (document.hasFocus() ? '1' : '0')"
+            )
+            return str(raw or "").strip().lower()
+        except (OoneBrowserError, OSError, TimeoutError):
+            return ""
+
     @asynccontextmanager
     async def ensure_input_focus(self) -> AsyncIterator[None]:
-        """Enable native CDP focus emulation without stealing OS foreground focus."""
+        """Enable CDP focus emulation only when tab is unfocused/hidden (cuts 2 RTTs on foreground tabs)."""
         already_active = self._session.is_focus_emulation_active
         emulation_enabled = False
+        focus_state = ""
         if not already_active:
-            try:
-                await self._dispatch_input("Emulation.setFocusEmulationEnabled", {"enabled": True})
-                emulation_enabled = True
-            except (OoneBrowserError, OSError, TimeoutError):
-                pass
+            focus_state = await self._probe_page_focus_state()
+            if focus_state != "visible:1":
+                try:
+                    await self._dispatch_input("Emulation.setFocusEmulationEnabled", {"enabled": True})
+                    emulation_enabled = True
+                except (OoneBrowserError, OSError, TimeoutError):
+                    pass
 
         try:
             if self._should_activate_hidden_tab() and self._session.tab_id:
-                try:
-                    vis = await self._session.evaluate_isolated("document.visibilityState")
-                except (OoneBrowserError, OSError, TimeoutError):
-                    vis = None
-                if str(vis or "").strip().lower() == "hidden":
+                vis_hidden = focus_state.startswith("hidden:") if focus_state else False
+                if not focus_state:
+                    vis_hidden = (await self._probe_page_focus_state()).startswith("hidden:")
+                if vis_hidden:
                     try:
                         await self._session.activate_tab()
                     except (OoneBrowserError, OSError, TimeoutError):
