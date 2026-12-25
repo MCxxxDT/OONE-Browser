@@ -52,19 +52,27 @@ To avoid robotic statistical fingerprints while remaining fast for AI agents:
 
 ## 3. Process, Port & Visual Overlay Hygiene
 
-- **No `--enable-automation` flag**: Managed launches use stock Chromium/Chrome/Edge/Brave/Arc binaries with `--disable-blink-features=AutomationControlled` and `--hide-crash-restore-bubble`, never bundled headless/Playwright-patched browsers.
-- **Random Ephemeral Loopback Port**: Fresh managed browser instances allocate a free high loopback port instead of hardcoding a predictable debugging port like `9335`.
+- **Headed Stock Chrome by Default (Zero `--enable-automation`)**: Managed launches (`oone_browser.core.window_host.build_chrome_launch_args`) always start a **headed stock Chrome / Edge / Brave / Arc** window (`1280x860` default, OS locale/timezone preserved, zero `--headless`, zero `--enable-automation`, zero Chrome 130+ unsupported-flag infobars) so `navigator.webdriver === false`, real WebGL/GPU, and real plugins are intact natively.
+- **Static + Runtime CDP Side-Effect Redline**: In addition to `FORBIDDEN_CDP_METHODS` blocking `Runtime.enable` / `Console.enable` / `Log.enable` / `Debugger.enable` at transport runtime, `scripts/check_architecture.py` enforces a **static AST redline** in CI forbidding any call site in `src/oone_browser/` from passing those methods (preventing accidental regressions that would re-open `Error.prepareStackTrace` side-channel detection).
+- **Random Ephemeral Loopback Port + Shutdown Verification**: Managed launches allocate a free ephemeral high loopback port (`127.0.0.1`) rather than a predictable port, and `stop` verifies the debugging port is unreachable (`port_closed_verified`) after closing managed instances.
+- **Zero-Port `--remote-debugging-pipe` Mode (POSIX Managed)**: `oone_browser.core.cdp_pipe` (`open_pipe_cdp_session`) launches managed stock Chrome with `--remote-debugging-pipe` over POSIX FDs 3/4 with **zero listening TCP ports** — completely immune to webpage `localhost` port-timing probes (see `scripts/audit_port_exposure.py --check-pipe`).
 - **Zero DOM Overlay Injection**: Native visual feedback (glow border, live cursor, takeover pill) runs as an independent OS window (`Win32/GDI+` on Windows, `AppKit/CoreGraphics` on macOS) with OS capture exclusion enabled by default (`WDA_EXCLUDEFROMCAPTURE` / `NSWindow.sharingType = .none`). Zero `<div/>` or script tags are ever added to target pages.
 
 ---
 
-## 4. Honest Exposure Boundaries & Best Practices
+## 4. Three-Tier Stealth Hierarchy & Honest Exposure Boundaries
 
-1. **Prefer Attaching to Your Daily Browser (`--attach`) for High-Sensitivity Accounts**:
-   - A fresh `--managed` profile starts with an empty cookie jar, empty history, and fresh local storage — even with perfect CDP hygiene, brand-new profiles naturally attract higher scrutiny on sensitive sites.
-   - Launching your regular daily browser with `--remote-debugging-port=<port>` and connecting with `oone-browser start --attach --port <port>` preserves your genuine browser profile, extensions, and long-lived session trust.
+| Stealth Tier | Launch Mode | Fingerprint Profile | Recommended Use Case |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 (Best)** | `--attach` your daily stock browser | Real cookies, long-lived history, real extensions, hardware GPU, OS locale/timezone | **Daily personal accounts & high-sensitivity workflows** (strongly recommended) |
+| **Tier 2 (Good)** | `--managed` headed stock browser (or POSIX `--remote-debugging-pipe`) | Real headed Chrome (CreepJS `0% headless`, sannysoft `webdriver` passed), but brand-new empty profile with no history/cookies | Isolated non-sensitive tasks, multi-profile separation, zero-port managed runs (`start` emits `fingerprint_risk_hint`) |
+| **Tier 3 (CI Only)** | `--headless=new` (explicit opt-in / E2E fixtures only) | Missing GPU/plugins & synthetic headless signals (e.g. CreepJS `100% headless` on headless Linux) | **Automated CI & unauthenticated local E2E testing ONLY — never for real accounts** |
+
+### Honest Boundaries & Best Practices
+
+1. **Close Local Remote-Debugging Ports When Finished**:
+   - Launching any browser with `--remote-debugging-port` exposes a `127.0.0.1` loopback port for the duration of the browser process. OONE Browser emits `port_exposure_hint` on `--attach`, provides `scripts/audit_port_exposure.py` for quick checks, and supports zero-port `--remote-debugging-pipe` for POSIX managed workflows.
 2. **What Local CDP Cannot Hide**:
-   - Launching any browser with `--remote-debugging-port` binds a local `127.0.0.1` WebSocket endpoint visible to local processes; OONE Browser binds loopback only and never exposes remote interfaces.
    - Site-side IP reputation, account trust score, server-side rate limits, and behavioral anomaly models over days/weeks cannot be bypassed by any client-side protocol choice.
 3. **Explicit Non-Goals (Hard Red Lines)**:
    - OONE Browser **never** attempts to solve or bypass CAPTCHAs, proof-of-work gates, or mandatory human verification — when encountered, agents must hand control to the human user (`show` + `pause` + `await-resume` / click-to-takeover).

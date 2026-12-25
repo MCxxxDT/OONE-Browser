@@ -1,10 +1,11 @@
 [project]
 name = "oone-browser"
-version = "0.10.0"
+version = "0.11.0"
 description = "General-purpose, human-paced raw CDP browser interaction CLI and MCP server for multimodal Coding Agents."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { file = "LICENSE" }
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE", "TRADEMARK.md"]
 dependencies = [
     "pydantic>=2.0",
     "websockets>=13.0",

@@ -78,7 +78,12 @@
   - 拆分清零全仓全部 25 个 McCabe `C901 > 15` 复杂度热点与全部超 800 行大模块（全仓 62 个模块均 `<= 800` 行、`C901 <= 15`、`except Exception <= 15/18`，清零全部历史宽容上限）；
   - 延迟 `cli.py` 顶层 `asyncio` 导入并新增纯标准库同步守护转发客户端 `daemon_client.py`（跳过 `asyncio`/`pydantic` 热转发且完整保留 Issue #3 非幂等防重跑语义），CLI 模块冷导入提速约 62%、`--version` 提速约 41%；
   - 新增可选真实 Chromium 无头端到端冒烟套件 `tests/e2e/test_real_chrome_e2e.py`（默认离线 `pytest` 自动跳过，支持 `--run-e2e` / `OONE_RUN_E2E=1`）及每周定时/手动触发工作流 `.github/workflows/e2e-chromium.yml`。
-- [ ] **后续演进**：30 秒实机演示 GIF 与可选 PyPI 发包（#9）、内置多标签工作区编排、Linux 原生状态提示条。
+- [x] **防风控纵深加固、导航分级完成、零端口 Pipe 模式与独立拟人输入 Skill（Issue #25–#29）**：
+  - `navigate` 新增 `--wait-until auto|complete|interactive|domcontentloaded|snapshot-ready` 分级判定与已渲染 DOM `partial` 可用降级返回（解决长连接/挑战页误报超时，Issue #25）；
+  - `check_architecture.py` 新增静态 AST 红线（全仓源码禁止传入 `Runtime.enable`/`Console.enable`/`Log.enable`/`Debugger.enable`），新增 POSIX 零 TCP 端口 `--remote-debugging-pipe` 传输层（`core/cdp_pipe.py`）与端口暴露自测脚本（`scripts/audit_port_exposure.py`），`stop` 增补关闭后端口验证（Issue #28）；
+  - `start` 输出 `stealth_tier` 与 `fingerprint_risk_hint`/`port_exposure_hint`，文档明晰三档风控等级（`attach 日常浏览器 > managed 有头 / pipe > headless 仅 CI`，Issue #26）；
+  - 新增 `core/input_cadence.py`（minimum-jerk 钟形鼠标速度曲线、对数正态内容相关打字间隔、点击前 hover dwell、可选空闲微动与回删修正）与分布自测 `benchmarks/audit_input_distribution.py`（Issue #27），并沉淀通道无关的独立复用 Skill `skills/human-browser-input/`（Issue #29）。
+- [ ] **后续演进**：30 秒实机演示 GIF 与可选 PyPI 发包（#9）、同机真 Chrome 竞品 A/B 实测（#12）、内置多标签工作区编排、Linux 原生状态提示条。
 
 ---
 

@@ -250,6 +250,8 @@ class RawCdpSession:
             if self._ws is not None:
                 return
             target_ws_url = ws_url
+            if not target_ws_url and self._cdp_http.startswith("pipe://"):
+                target_ws_url = self._cdp_http
             if not target_ws_url:
                 ver = await discover_cdp_version(
                     self._cdp_http,

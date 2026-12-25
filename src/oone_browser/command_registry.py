@@ -196,8 +196,9 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ),
             CliArgSpec(("--wait-seconds",), param="wait_seconds", arg_type=float, default=0.0, has_default=True, help="Optional post-navigation wait"),
             CliArgSpec(("--wait-timeout",), param="wait_timeout", arg_type=float, default=8.0, has_default=True, help="Max seconds to wait for navigation commit"),
+            CliArgSpec(("--wait-until",), param="wait_until", choices=("auto", "complete", "interactive", "domcontentloaded", "snapshot-ready"), default="auto", has_default=True, help="Tiered completion target (default auto; allows partial rendered fallback on timeout)"),
         ),
-        mcp_params=("url", "profile", "port", "new_tab", "allow_url_new_tab", "wait_seconds", "wait_timeout", "on_pause"),
+        mcp_params=("url", "profile", "port", "new_tab", "allow_url_new_tab", "wait_seconds", "wait_timeout", "wait_until", "on_pause"),
         mcp_default_overrides=(("on_pause", "wait"),),
     ),
     CommandSpec(

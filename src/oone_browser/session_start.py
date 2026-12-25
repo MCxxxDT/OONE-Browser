@@ -386,6 +386,7 @@ async def execute_session_start(
         "window_count": window_count,
         **page_info,
     }
+    _apply_stealth_tier_hints(data, ownership=target.ownership, cdp_port=target.cdp_port)
     if nav_commit is not None:
         data["navigation_committed"] = bool(nav_commit["committed"])
         if nav_commit["timed_out"]:
@@ -393,6 +394,23 @@ async def execute_session_start(
         if nav_commit["error_page"]:
             data["navigation_error_page"] = True
     return data, visibility, target.ownership
+
+
+def _apply_stealth_tier_hints(data: dict[str, Any], *, ownership: OwnershipMode, cdp_port: int) -> None:
+    if ownership == "external":
+        data["stealth_tier"] = "tier1_attach_daily"
+        data["port_exposure_hint"] = (
+            f"Attached to local loopback debugging port 127.0.0.1:{cdp_port}. "
+            "Close the browser's remote-debugging port after sensitive sessions to minimize local port exposure."
+        )
+    elif ownership == "managed":
+        data["stealth_tier"] = "tier2_managed_headed"
+        data["fingerprint_risk_hint"] = (
+            "Managed mode launches a fresh headed stock browser profile without daily history, cookies, or extensions. "
+            "For high-sensitivity personal accounts, prefer `--attach` to your daily Chrome/Edge/Brave/Arc profile (Tier 1)."
+        )
+    else:
+        data["stealth_tier"] = "unknown"
 
 
 def _raise_if_nav_commit_failed(clean_url: str, commit_info: dict[str, Any], wait_timeout: float) -> None:
@@ -413,7 +431,7 @@ def _raise_if_nav_commit_failed(clean_url: str, commit_info: dict[str, Any], wai
                 "elapsed_seconds": commit_info["elapsed_seconds"],
             },
         )
-    if commit_info["timed_out"]:
+    if commit_info["timed_out"] and not commit_info.get("committed"):
         raise ActionTimeoutError(
             f"Navigation to {redact_url(clean_url)} timed out after {float(wait_timeout):.1f}s without committing "
             f"(current: {cur_redacted or 'unknown'}, ready_state={commit_info['ready_state'] or 'unknown'}).",
@@ -441,10 +459,11 @@ async def execute_session_navigate(
     allow_url_new_tab: bool,
     wait_seconds: float,
     wait_timeout: float,
+    wait_until: str = "auto",
     quiet_tail_seconds: float,
     dialog_policy: Any,
 ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
-    """Navigate bound tab (or a guarded new tab) and verify commit instead of silently succeeding on timeout."""
+    """Navigate bound tab (or a guarded new tab) with tiered readiness & partial rendered fallback."""
     import asyncio
     from contextlib import suppress
     from .core.redaction import redact_url
@@ -478,6 +497,7 @@ async def execute_session_navigate(
             expected_url=clean_url,
             previous_url=previous_url,
             timeout=max(0.2, float(wait_timeout)),
+            wait_until=wait_until,
             clock=mgr._clock,
         )
         _raise_if_nav_commit_failed(clean_url, commit_info, wait_timeout)
@@ -488,17 +508,23 @@ async def execute_session_navigate(
         page_tab_count, window_count = await mgr.collect_runtime_counts(session, host)
         dialogs_handled = session.consume_handled_dialogs()
         mw_fallback = session.consume_main_world_fallback_flag()
+        is_partial = bool(commit_info.get("partial"))
         payload_out: dict[str, Any] = {
             "target_id": session.tab_id,
             "requested_url": redact_url(clean_url),
             "new_tab": bool(new_tab),
             "committed": True,
+            "partial": is_partial,
+            "completion_status": str(commit_info.get("status") or "complete"),
+            "wait_until": str(wait_until or "auto"),
             "ready_state": str(commit_info.get("ready_state") or "complete"),
             "navigation_elapsed_seconds": commit_info["elapsed_seconds"],
             "page_tab_count": page_tab_count,
             "window_count": window_count,
             **page_info,
         }
+        if commit_info.get("rendered_evidence"):
+            payload_out["rendered_evidence"] = commit_info["rendered_evidence"]
         if dialogs_handled:
             payload_out["dialogs_handled"] = dialogs_handled
             payload_out["_dialogs_handled"] = dialogs_handled

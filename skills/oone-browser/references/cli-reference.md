@@ -75,7 +75,7 @@
 | `oone-browser stop [--force] [--include-external]` | `browser_stop` | 优雅关闭托管浏览器（杀进程前跨平台核验 PID 身份防误杀）或从外部浏览器干净断开 |
 | `oone-browser tabs` | `browser_tabs` | 列出全部已打开页面标签（自动脱敏 URL 与标题） |
 | `oone-browser tab <target_id>` | `browser_select_tab` | 绑定并激活指定标签页（不抢系统焦点，同步唤醒合成面） |
-| `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；严格核验页面提交状态，超时或落入错误页显式报 `ACTION_TIMEOUT` 绝不静默成功） |
+| `oone-browser navigate <url> [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8] [--wait-until auto\|complete\|interactive\|domcontentloaded\|snapshot-ready]` | `browser_navigate` | 在当前绑定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；支持分级完成判定与已渲染页 `partial` 可用降级，未提交超时或落入错误页显式报 `ACTION_TIMEOUT`） |
 
 ### 2. 页面感知、读取与诊断（4 个）
 

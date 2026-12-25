@@ -63,6 +63,7 @@ def _measure_subprocess_ms(argv: list[str], runs: int = 5) -> dict[str, float]:
 
 def _audit_anti_detection() -> dict[str, Any]:
     from oone_browser.core.human_input import bezier_mouse_path, jitter_point_in_box
+    from oone_browser.core.input_cadence import evaluate_input_distributions
     from oone_browser.core.transport import FORBIDDEN_CDP_METHODS, RawCdpSession
     from oone_browser.core.window_host import build_chrome_launch_args
 
@@ -71,6 +72,7 @@ def _audit_anti_detection() -> dict[str, Any]:
 
     args = build_chrome_launch_args("chrome", cdp_port=49152, profile_dir=Path("/tmp/p"))
     no_automation_flag = "--enable-automation" not in args
+    headed_by_default = ("--headless" not in args) and ("--headless=new" not in args)
 
     rng = random.Random(2026)
     pts = [jitter_point_in_box(200.0, 100.0, 120.0, 40.0, rng=rng) for _ in range(100)]
@@ -80,14 +82,21 @@ def _audit_anti_detection() -> dict[str, Any]:
 
     path_lengths = [len(bezier_mouse_path((10.0, 10.0), (500.0, 420.0), rng=rng)) for _ in range(30)]
     trajectory_entropy = len(set(path_lengths))
+    cadence = evaluate_input_distributions(seed=2026)
 
     return {
         "zero_runtime_enable": "Runtime.enable" in FORBIDDEN_CDP_METHODS and "Console.enable" in FORBIDDEN_CDP_METHODS,
         "main_world_fallback_off_by_default": no_default_fallback,
         "no_enable_automation_flag": no_automation_flag,
+        "managed_headed_by_default": headed_by_default,
         "click_non_center_ratio": round(non_center_ratio, 3),
         "click_distinct_points_100": distinct_points,
         "trajectory_step_variants_30": trajectory_entropy,
+        "bell_curve_pass_ratio": cadence["mouse_trajectory"]["bell_curve_pass_ratio"],
+        "typing_lognormal_content_ok": bool(
+            cadence["typing_cadence"]["right_skewed_lognormal"]
+            and cadence["typing_cadence"]["content_hierarchy_ok"]
+        ),
     }
 
 

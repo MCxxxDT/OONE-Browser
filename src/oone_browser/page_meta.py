@@ -21,6 +21,8 @@ _PAGE_META_JS = """
   is_top: window === window.top,
   dpr: window.devicePixelRatio || 1,
   ready_state: document.readyState || '',
+  body_text_len: (document.body && (document.body.textContent || '').trim().length) || 0,
+  interactive_count: document.querySelectorAll('a,button,input,textarea,select,[role=button]').length || 0,
   scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
   scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
   viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
@@ -141,6 +143,30 @@ async def read_raw_page_meta(
     return parsed
 
 
+VALID_WAIT_UNTIL_MODES: frozenset[str] = frozenset(
+    {"auto", "complete", "interactive", "domcontentloaded", "snapshot-ready"}
+)
+
+
+def _extract_rendered_evidence(meta: dict[str, Any]) -> dict[str, Any]:
+    body_text_len = max(0, int(meta.get("body_text_len") or 0))
+    interactive_count = max(0, int(meta.get("interactive_count") or 0))
+    title_present = bool(str(meta.get("title") or "").strip())
+    ready_state = str(meta.get("ready_state") or "").strip().lower()
+    has_rendered = (
+        ready_state in {"interactive", "complete"}
+        or body_text_len > 0
+        or interactive_count > 0
+        or title_present
+    )
+    return {
+        "has_rendered_content": has_rendered,
+        "body_text_len": body_text_len,
+        "interactive_count": interactive_count,
+        "title_present": title_present,
+    }
+
+
 def _nav_commit_result(
     *,
     committed: bool,
@@ -149,15 +175,65 @@ def _nav_commit_result(
     ready_state: str,
     current_url: str,
     elapsed_seconds: float,
+    partial: bool = False,
+    status: str | None = None,
+    rendered_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    resolved_status = status or (
+        "error_page"
+        if error_page
+        else "partial"
+        if partial
+        else "timed_out"
+        if timed_out
+        else (ready_state or "complete")
+    )
+    out: dict[str, Any] = {
         "committed": committed,
         "timed_out": timed_out,
         "error_page": error_page,
+        "partial": partial,
+        "status": resolved_status,
         "ready_state": ready_state,
         "current_url": current_url,
         "elapsed_seconds": elapsed_seconds,
     }
+    if rendered_evidence is not None:
+        out["rendered_evidence"] = rendered_evidence
+    return out
+
+
+def _is_nav_tier_satisfied(
+    wait_until: str,
+    *,
+    ready_state: str,
+    evidence: dict[str, Any],
+    since_commit: float,
+) -> bool:
+    if not ready_state or ready_state == "complete":
+        return True
+    if wait_until == "complete":
+        return False
+    if wait_until in {"domcontentloaded", "interactive"}:
+        return ready_state == "interactive" or (since_commit >= 1.5 and evidence["has_rendered_content"])
+    if wait_until == "snapshot-ready":
+        return (
+            ready_state == "interactive"
+            or evidence["body_text_len"] >= 40
+            or evidence["interactive_count"] >= 1
+        )
+    # Default "auto": interactive for >=2s, or DOM visibly rendered for >=1.5s.
+    if since_commit >= 2.0 and ready_state == "interactive":
+        return True
+    return since_commit >= 1.5 and (
+        evidence["body_text_len"] >= 40 or evidence["interactive_count"] >= 1
+    )
+
+
+def _resolve_tier_completion_status(mode: str, ready_state: str) -> str:
+    if ready_state == "loading":
+        return "snapshot_ready" if mode == "snapshot-ready" else "rendered"
+    return ready_state or "complete"
 
 
 async def wait_for_navigation_commit(
@@ -166,10 +242,14 @@ async def wait_for_navigation_commit(
     expected_url: str,
     previous_url: str = "",
     timeout: float = 8.0,
+    wait_until: str = "auto",
     clock: Clock | None = None,
 ) -> dict[str, Any]:
-    """Wait for a requested non-blank navigation to commit and report structured commit status."""
+    """Wait for a requested non-blank navigation to commit with tiered readiness & partial fallback."""
     clean_expected = str(expected_url or "").strip()
+    mode = str(wait_until or "auto").strip().lower()
+    if mode not in VALID_WAIT_UNTIL_MODES:
+        mode = "auto"
     if not clean_expected or clean_expected.lower() == "about:blank":
         return _nav_commit_result(
             committed=True, timed_out=False, error_page=False, ready_state="complete", current_url=clean_expected, elapsed_seconds=0.0
@@ -187,15 +267,16 @@ async def wait_for_navigation_commit(
     norm_prev = normalize_url_for_compare(previous_url)
     expect_url_change = bool(norm_prev) and norm_prev != normalize_url_for_compare(clean_expected)
     committed_elapsed: float | None = None
-    last_url = ""
-    last_ready_state = ""
+    last_url, last_ready_state, last_committed = "", "", False
+    last_evidence: dict[str, Any] = _extract_rendered_evidence({})
 
     while float(clk.monotonic()) < deadline and wall_elapsed < total_wait:
         meta = await read_raw_page_meta(session, timeout=min(2.0, total_wait))
         cur_url = str(meta.get("url") or "").strip()
         ready_state = str(meta.get("ready_state") or "").strip().lower()
         cur_norm = normalize_url_for_compare(cur_url)
-        last_url, last_ready_state = cur_url, ready_state
+        evidence = _extract_rendered_evidence(meta)
+        last_url, last_ready_state, last_evidence = cur_url, ready_state, evidence
         elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
 
         if cur_norm.startswith("chrome-error://"):
@@ -204,18 +285,21 @@ async def wait_for_navigation_commit(
             )
 
         committed = bool(cur_url) and cur_norm != "about:blank" and not (expect_url_change and cur_norm == norm_prev)
+        last_committed = committed
         if committed:
-            if not ready_state or ready_state == "complete":
-                session._isolated_world_ids.clear()
-                return _nav_commit_result(
-                    committed=True, timed_out=False, error_page=False, ready_state=ready_state or "complete", current_url=cur_url, elapsed_seconds=elapsed
-                )
             if committed_elapsed is None:
                 committed_elapsed = elapsed
-            elif (elapsed - committed_elapsed) >= 2.0 and ready_state == "interactive":
+            if _is_nav_tier_satisfied(mode, ready_state=ready_state, evidence=evidence, since_commit=elapsed - committed_elapsed):
                 session._isolated_world_ids.clear()
                 return _nav_commit_result(
-                    committed=True, timed_out=False, error_page=False, ready_state=ready_state, current_url=cur_url, elapsed_seconds=elapsed
+                    committed=True,
+                    timed_out=False,
+                    error_page=False,
+                    status=_resolve_tier_completion_status(mode, ready_state),
+                    ready_state=ready_state or "complete",
+                    current_url=cur_url,
+                    elapsed_seconds=elapsed,
+                    rendered_evidence=evidence,
                 )
 
         before_mono = float(clk.monotonic())
@@ -224,8 +308,13 @@ async def wait_for_navigation_commit(
             wall_elapsed += 0.2
 
     elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
+    if mode != "complete" and last_committed and last_evidence["has_rendered_content"]:
+        session._isolated_world_ids.clear()
+        return _nav_commit_result(
+            committed=True, timed_out=True, error_page=False, partial=True, status="partial", ready_state=last_ready_state or "loading", current_url=last_url, elapsed_seconds=elapsed, rendered_evidence=last_evidence
+        )
     return _nav_commit_result(
-        committed=False, timed_out=True, error_page=False, ready_state=last_ready_state, current_url=last_url, elapsed_seconds=elapsed
+        committed=False, timed_out=True, error_page=False, ready_state=last_ready_state, current_url=last_url, elapsed_seconds=elapsed, rendered_evidence=last_evidence
     )
 
 

@@ -254,9 +254,15 @@ def bounds_contains_center(container: ElementBounds, inner: ElementBounds) -> bo
 def _is_in_viewport(bounds: ElementBounds, vp_w: float, vp_h: float) -> bool:
     if vp_w <= 0 or vp_h <= 0:
         return True
-    if bounds.x + bounds.width <= 0 or bounds.y + bounds.height <= 0:
+    vis_w = min(bounds.x + bounds.width, vp_w) - max(bounds.x, 0.0)
+    vis_h = min(bounds.y + bounds.height, vp_h) - max(bounds.y, 0.0)
+    if vis_w <= 0 or vis_h <= 0:
         return False
-    return bounds.x < vp_w and bounds.y < vp_h
+    if bounds.width > 0 and bounds.width <= vp_w and (vis_w / bounds.width) < 0.30:
+        return False
+    if bounds.height > 0 and bounds.height <= vp_h and (vis_h / bounds.height) < 0.30:
+        return False
+    return True
 
 
 def _parse_dom_box(item: dict[str, Any], *, min_w: float, min_h: float) -> ElementBounds | None:
@@ -289,7 +295,7 @@ def _is_duplicate_of_existing(
         )
         ov = bounds_overlap_ratio(ex.bounds, cand_bounds)
         if dist_center <= 16.0 or ov >= 0.65:
-            ex_txt = (ex.name or "").lower()
+            ex_txt = f"{ex.name or ''} {ex.description or ''}".strip().lower()
             if not low_txt or not ex_txt or low_txt == ex_txt or low_txt in ex_txt or ex_txt in low_txt:
                 return True
     return False

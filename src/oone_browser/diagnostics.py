@@ -22,7 +22,7 @@ _PAGE_DIAGNOSTICS_JS = r"""
     ? performance.getEntriesByType('navigation').slice(0, 2).map((e) => ({
         name: String(e.name || ''),
         type: String(e.type || ''),
-        status: Number(e.responseStatus || 0),
+        status: Number(e.responseStatus || 0) > 0 ? Number(e.responseStatus) : null,
         duration_ms: Math.round(Number(e.duration || 0)),
         dom_interactive_ms: Math.round(Number(e.domInteractive || 0))
       }))
@@ -31,7 +31,7 @@ _PAGE_DIAGNOSTICS_JS = r"""
     ? performance.getEntriesByType('resource').slice(-80).map((e) => ({
         url: String(e.name || ''),
         initiator: String(e.initiatorType || ''),
-        status: Number(e.responseStatus || 0),
+        status: Number(e.responseStatus || 0) > 0 ? Number(e.responseStatus) : null,
         transfer_bytes: Number(e.transferSize || 0),
         duration_ms: Math.round(Number(e.duration || 0))
       }))
@@ -95,6 +95,11 @@ def _parse_network_event(ev: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _normalize_perf_status(raw: Any) -> tuple[int | None, bool]:
+    st = int(raw or 0)
+    return (st, True) if st > 0 else (None, False)
+
+
 async def _collect_isolated_diagnostics(
     session: RawCdpSession,
     *,
@@ -112,29 +117,33 @@ async def _collect_isolated_diagnostics(
         diag = json.loads(raw)
         if not isinstance(diag, dict) or diag.get("kind") != "oone_page_diagnostics":
             return navigation_timing, perf_resources, visible_alerts
-        navigation_timing = [
-            {
-                "url": redact_url(str(item.get("name") or "")),
-                "type": str(item.get("type") or ""),
-                "status": int(item.get("status") or 0),
-                "duration_ms": int(item.get("duration_ms") or 0),
-                "dom_interactive_ms": int(item.get("dom_interactive_ms") or 0),
-            }
-            for item in (diag.get("navigation") or ())
-            if isinstance(item, dict)
-        ]
+        for item in diag.get("navigation") or ():
+            if not isinstance(item, dict):
+                continue
+            nav_status, nav_known = _normalize_perf_status(item.get("status"))
+            navigation_timing.append(
+                {
+                    "url": redact_url(str(item.get("name") or "")),
+                    "type": str(item.get("type") or ""),
+                    "status": nav_status,
+                    "status_known": nav_known,
+                    "duration_ms": int(item.get("duration_ms") or 0),
+                    "dom_interactive_ms": int(item.get("dom_interactive_ms") or 0),
+                }
+            )
         for item in diag.get("resources") or ():
             if not isinstance(item, dict):
                 continue
             u = redact_url(str(item.get("url") or ""))
-            st = int(item.get("status") or 0)
-            if (filter_sub and filter_sub not in u.lower()) or (min_status > 0 and st < min_status):
+            res_status, res_known = _normalize_perf_status(item.get("status"))
+            if (filter_sub and filter_sub not in u.lower()) or (min_status > 0 and (res_status or 0) < min_status):
                 continue
             perf_resources.append(
                 {
                     "url": u,
                     "initiator": str(item.get("initiator") or ""),
-                    "status": st,
+                    "status": res_status,
+                    "status_known": res_known,
                     "transfer_bytes": int(item.get("transfer_bytes") or 0),
                     "duration_ms": int(item.get("duration_ms") or 0),
                 }
