@@ -108,3 +108,22 @@ def test_overlay_commits_surfaces_before_showing_and_skips_redundant_set_window_
     app._position_pill_for_frame(chrome_hwnd=100, update_glow=False, geom_changed=False, udp_dirty=False)
     assert u.set_window_pos_count == 1
     assert ("redraw_pill", 300) in u.calls
+
+
+def test_z_order_alignment_ignores_hidden_system_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, u = _make_app(tmp_path, monkeypatch)
+    # Initial dock: pill(300) -> glow(200) -> chrome(100)
+    app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=True, udp_dirty=False)
+    # Simulate an invisible IME/GDI+ helper HWND(777) between glow(200) and pill(300).
+    u.visible[777] = False
+    u.prev_map[200] = 777
+    u.prev_map[777] = 300
+    assert app._z_order_is_aligned(100) is True
+
+    # A *visible* unrelated HWND(888) between glow and pill must still trigger re-docking.
+    u.visible[888] = True
+    u.prev_map[200] = 888
+    u.prev_map[888] = 300
+    assert app._z_order_is_aligned(100) is False

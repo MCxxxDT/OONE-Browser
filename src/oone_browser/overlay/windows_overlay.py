@@ -217,20 +217,20 @@ class WindowsOverlayApp:
 
     def _find_insert_after_above_chrome(self, chrome_hwnd: int) -> int:
         prev = int(self._api.user32.GetWindow(chrome_hwnd, _GW_HWNDPREV) or 0)
-        hops = 0
-        while prev and prev in (self._glow_hwnd, self._pill_hwnd) and hops < 8:
+        for _ in range(8):
+            if not prev or prev not in (self._glow_hwnd, self._pill_hwnd): return prev
             prev = int(self._api.user32.GetWindow(prev, _GW_HWNDPREV) or 0)
-            hops += 1
         return prev  # 0 == HWND_TOP
 
     def _z_order_is_aligned(self, chrome_hwnd: int) -> bool:
         u = self._api.user32
-        return (
-            int(u.GetWindow(chrome_hwnd, _GW_HWNDPREV) or 0) == self._glow_hwnd
-            and int(u.GetWindow(self._glow_hwnd, _GW_HWNDPREV) or 0) == self._pill_hwnd
-            and bool(u.IsWindowVisible(self._glow_hwnd))
-            and bool(u.IsWindowVisible(self._pill_hwnd))
-        )
+        def _next_vis(h: int) -> int:
+            c = int(u.GetWindow(h, _GW_HWNDPREV) or 0)
+            for _ in range(16):
+                if not c or u.IsWindowVisible(c): return c
+                c = int(u.GetWindow(c, _GW_HWNDPREV) or 0)
+            return 0
+        return bool(u.IsWindowVisible(self._glow_hwnd) and u.IsWindowVisible(self._pill_hwnd)) and _next_vis(chrome_hwnd) == self._glow_hwnd and _next_vis(self._glow_hwnd) == self._pill_hwnd
 
     def _draw_glow_surface(self, gfx: ctypes.c_void_p, w: int, h: int) -> None:
         draw_glow_surface(
