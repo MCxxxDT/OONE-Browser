@@ -1,0 +1,37 @@
+name: Real Chromium Headless E2E Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 03:00 UTC smoke test against real Chrome headless
+    - cron: "0 3 * * 1"
+
+concurrency:
+  group: e2e-chromium-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: Real Chromium E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev and MCP dependencies
+        run: uv sync --extra mcp --group dev
+
+      - name: Verify Chrome binary availability
+        run: google-chrome --version
+
+      - name: Run real Chromium headless E2E suite
+        env:
+          OONE_RUN_E2E: "1"
+        run: uv run --extra mcp pytest -q -s tests/e2e/

@@ -78,6 +78,40 @@ _ALLOWED_COOKIE_KEYS: frozenset[str] = frozenset(
 )
 
 
+async def _read_web_storage(
+    session: RawCdpSession,
+    *,
+    timeout: float,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    origin = ""
+    local_storage: dict[str, str] = {}
+    session_storage: dict[str, str] = {}
+    with suppress(Exception):
+        raw = await session.evaluate_isolated(_READ_STORAGE_JS, await_promise=False, timeout=timeout)
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            return origin, local_storage, session_storage
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("kind") == "oone_storage_dump":
+            origin = str(parsed.get("origin") or "")
+            if isinstance(parsed.get("local_storage"), dict):
+                local_storage = {str(k): str(v) for k, v in parsed["local_storage"].items()}
+            if isinstance(parsed.get("session_storage"), dict):
+                session_storage = {str(k): str(v) for k, v in parsed["session_storage"].items()}
+    return origin, local_storage, session_storage
+
+
+def _write_0600_json(target_file: Path, bundle: dict[str, Any]) -> None:
+    tmp = target_file.with_suffix(target_file.suffix + ".tmp")
+    tmp.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(tmp, 0o600)
+    tmp.replace(target_file)
+    if os.name != "nt":
+        with suppress(OSError):
+            os.chmod(target_file, 0o600)
+
+
 async def export_session_state(
     session: RawCdpSession,
     *,
@@ -101,51 +135,29 @@ async def export_session_state(
     clk = clock or DEFAULT_CLOCK
     cookies: list[dict[str, Any]] = []
     if include_cookies:
-        cdp_params: dict[str, Any] = {}
-        if urls:
-            cdp_params["urls"] = [str(u) for u in urls if str(u).strip()]
-        res = await session.send(
-            "Network.getCookies",
-            cdp_params,
-            session_id=session.sid,
-            timeout=timeout,
-        )
+        cdp_params: dict[str, Any] = {"urls": [str(u) for u in urls if str(u).strip()]} if urls else {}
+        res = await session.send("Network.getCookies", cdp_params, session_id=session.sid, timeout=timeout)
         raw_cookies = res.get("cookies")
         if isinstance(raw_cookies, list):
             cookies = [dict(c) for c in raw_cookies if isinstance(c, dict)]
 
-    origin = ""
-    local_storage: dict[str, str] = {}
-    session_storage: dict[str, str] = {}
-    if include_storage:
-        with suppress(Exception):
-            raw = await session.evaluate_isolated(_READ_STORAGE_JS, await_promise=False, timeout=min(3.0, timeout))
-            if isinstance(raw, str) and raw.startswith("{"):
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict) and parsed.get("kind") == "oone_storage_dump":
-                    origin = str(parsed.get("origin") or "")
-                    if isinstance(parsed.get("local_storage"), dict):
-                        local_storage = {str(k): str(v) for k, v in parsed["local_storage"].items()}
-                    if isinstance(parsed.get("session_storage"), dict):
-                        session_storage = {str(k): str(v) for k, v in parsed["session_storage"].items()}
+    origin, local_storage, session_storage = (
+        await _read_web_storage(session, timeout=min(3.0, timeout))
+        if include_storage
+        else ("", {}, {})
+    )
 
-    bundle = {
-        "schema_version": 1,
-        "exported_at_utc": ensure_utc(clk.now()).isoformat(),
-        "origin": redact_url(origin) if origin else "",
-        "cookies": cookies,
-        "local_storage": local_storage,
-        "session_storage": session_storage,
-    }
-    tmp = target_file.with_suffix(target_file.suffix + ".tmp")
-    tmp.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(tmp, 0o600)
-    tmp.replace(target_file)
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(target_file, 0o600)
+    _write_0600_json(
+        target_file,
+        {
+            "schema_version": 1,
+            "exported_at_utc": ensure_utc(clk.now()).isoformat(),
+            "origin": redact_url(origin) if origin else "",
+            "cookies": cookies,
+            "local_storage": local_storage,
+            "session_storage": session_storage,
+        },
+    )
 
     domains = sorted({str(c.get("domain") or "") for c in cookies if c.get("domain")})
     return {
@@ -160,6 +172,47 @@ async def export_session_state(
         "session_storage_keys": sorted(session_storage.keys())[:50],
         "secrets_redacted_from_stdout": True,
     }
+
+
+def _sanitize_import_cookies(raw_cookies: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_cookies, list):
+        return []
+    clean_cookies: list[dict[str, Any]] = []
+    for item in raw_cookies:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        filtered = {k: v for k, v in item.items() if k in _ALLOWED_COOKIE_KEYS and v is not None}
+        if "expires" in filtered:
+            try:
+                if float(filtered["expires"]) <= 0:
+                    filtered.pop("expires", None)
+            except (TypeError, ValueError):
+                filtered.pop("expires", None)
+        clean_cookies.append(filtered)
+    return clean_cookies
+
+
+async def _write_web_storage(
+    session: RawCdpSession,
+    parsed: dict[str, Any],
+    *,
+    timeout: float,
+) -> tuple[int, int]:
+    loc_map = parsed.get("local_storage") if isinstance(parsed.get("local_storage"), dict) else {}
+    ses_map = parsed.get("session_storage") if isinstance(parsed.get("session_storage"), dict) else {}
+    if not (loc_map or ses_map):
+        return 0, 0
+    expr = _WRITE_STORAGE_JS_TEMPLATE.replace(
+        "__PAYLOAD__",
+        json.dumps({"local_storage": loc_map, "session_storage": ses_map}, ensure_ascii=False),
+    )
+    raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
+    if isinstance(raw, str) and raw.startswith("{"):
+        with suppress(Exception):
+            wres = json.loads(raw)
+            if isinstance(wres, dict) and wres.get("kind") == "oone_storage_write":
+                return int(wres.get("local_storage_imported") or 0), int(wres.get("session_storage_imported") or 0)
+    return 0, 0
 
 
 async def import_session_state(
@@ -186,46 +239,17 @@ async def import_session_state(
         raise InvalidArgsError("State JSON file must decode to a JSON object.")
 
     cookies_imported = 0
-    if include_cookies and isinstance(parsed.get("cookies"), list):
-        clean_cookies: list[dict[str, Any]] = []
-        for item in parsed["cookies"]:
-            if not isinstance(item, dict) or not item.get("name"):
-                continue
-            filtered = {k: v for k, v in item.items() if k in _ALLOWED_COOKIE_KEYS and v is not None}
-            # Chromium Network.setCookies rejects negative/zero session expires if passed directly.
-            if "expires" in filtered:
-                try:
-                    if float(filtered["expires"]) <= 0:
-                        filtered.pop("expires", None)
-                except (TypeError, ValueError):
-                    filtered.pop("expires", None)
-            clean_cookies.append(filtered)
+    if include_cookies:
+        clean_cookies = _sanitize_import_cookies(parsed.get("cookies"))
         if clean_cookies:
-            await session.send(
-                "Network.setCookies",
-                {"cookies": clean_cookies},
-                session_id=session.sid,
-                timeout=timeout,
-            )
+            await session.send("Network.setCookies", {"cookies": clean_cookies}, session_id=session.sid, timeout=timeout)
             cookies_imported = len(clean_cookies)
 
-    local_imported = 0
-    session_imported = 0
-    if include_storage:
-        loc_map = parsed.get("local_storage") if isinstance(parsed.get("local_storage"), dict) else {}
-        ses_map = parsed.get("session_storage") if isinstance(parsed.get("session_storage"), dict) else {}
-        if loc_map or ses_map:
-            expr = _WRITE_STORAGE_JS_TEMPLATE.replace(
-                "__PAYLOAD__",
-                json.dumps({"local_storage": loc_map, "session_storage": ses_map}, ensure_ascii=False),
-            )
-            raw = await session.evaluate_isolated(expr, await_promise=False, timeout=min(4.0, timeout))
-            if isinstance(raw, str) and raw.startswith("{"):
-                with suppress(Exception):
-                    wres = json.loads(raw)
-                    if isinstance(wres, dict) and wres.get("kind") == "oone_storage_write":
-                        local_imported = int(wres.get("local_storage_imported") or 0)
-                        session_imported = int(wres.get("session_storage_imported") or 0)
+    local_imported, session_imported = (
+        await _write_web_storage(session, parsed, timeout=min(4.0, timeout))
+        if include_storage
+        else (0, 0)
+    )
 
     return {
         "imported": True,

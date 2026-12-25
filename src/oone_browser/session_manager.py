@@ -6,11 +6,9 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import time
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -30,7 +28,6 @@ from .core.window_host import (
     parse_cdp_port,
 )
 from .errors import (
-    ActionTimeoutError,
     BrowserConnectionError,
     ErrorCode,
     InvalidArgsError,
@@ -41,269 +38,31 @@ from .models import (
     OwnershipMode,
     ProfileState,
     TabInfo,
-    ViewportMetrics,
     WindowVisibilityState,
+)
+from .page_meta import (
+    build_url_fingerprint,
+    is_blank_url as _is_blank_url,
+    read_page_fence,
+    read_sanitized_page_info,
+    read_viewport_metrics,
 )
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo
 from .state_store import ProfileStateStore
 
+__all__ = [
+    "DEFAULT_MANAGED_PORT",
+    "DEFAULT_USER_PROBE_PORTS",
+    "SessionManager",
+    "build_url_fingerprint",
+    "read_page_fence",
+    "read_sanitized_page_info",
+    "read_viewport_metrics",
+]
+
 DEFAULT_USER_PROBE_PORTS: tuple[int, ...] = (9222,)
 DEFAULT_MANAGED_PORT: int = 9335
-
-_PAGE_META_JS = """
-(() => JSON.stringify({
-  url: location.href || '',
-  title: document.title || '',
-  dpr: window.devicePixelRatio || 1,
-  ready_state: document.readyState || '',
-  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
-  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
-  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
-  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
-}))()
-"""
-
-_PAGE_FENCE_JS = """
-(() => JSON.stringify({
-  url: location.href || '',
-  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
-  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
-  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
-  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
-}))()
-"""
-
-_DPR_JS = "(() => JSON.stringify({dpr: Number(window.devicePixelRatio || 1)}))()"
-
-
-def build_url_fingerprint(url: str) -> str:
-    """Return a sanitized origin + path + fragment fingerprint for stale-snapshot detection."""
-    clean = redact_url(str(url or "").strip())
-    if not clean:
-        return ""
-    try:
-        sp = urlsplit(clean)
-        path = (sp.path or "/").rstrip("/") or "/"
-        frag = f"#{sp.fragment}" if sp.fragment else ""
-        if sp.scheme and sp.netloc:
-            return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{frag}"
-    except ValueError:
-        pass
-    return clean.rstrip("/").lower()
-
-
-async def read_page_fence(
-    session: RawCdpSession,
-    *,
-    timeout: float = 1.5,
-) -> dict[str, Any]:
-    """Read a lightweight live page-state fence (URL fingerprint, viewport, scroll) without Runtime.enable."""
-    if not session.is_connected or not session.sid:
-        return {}
-    with suppress(Exception):
-        raw = await session.evaluate_isolated(_PAGE_FENCE_JS, await_promise=False, timeout=timeout)
-        if isinstance(raw, str) and raw.startswith("{"):
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                raw_url = str(parsed.get("url") or "")
-                return {
-                    "target_id": str(session.tab_id or ""),
-                    "url": redact_url(raw_url),
-                    "url_fingerprint": build_url_fingerprint(raw_url),
-                    "scroll_x": float(parsed.get("scroll_x") or 0.0),
-                    "scroll_y": float(parsed.get("scroll_y") or 0.0),
-                    "viewport_w": float(parsed.get("viewport_w") or 0.0),
-                    "viewport_h": float(parsed.get("viewport_h") or 0.0),
-                }
-    return {}
-
-
-def _normalize_url_for_compare(url: str) -> str:
-    return str(url or "").strip().rstrip("/").lower()
-
-
-def _is_blank_url(url: str) -> bool:
-    norm = _normalize_url_for_compare(url)
-    return norm in {"", "about:blank", "chrome://newtab", "edge://newtab"}
-
-
-async def _read_raw_page_meta(
-    session: RawCdpSession,
-    *,
-    timeout: float = 3.0,
-) -> dict[str, Any]:
-    if not session.is_connected or not session.sid:
-        return {}
-    parsed: dict[str, Any] = {}
-    with suppress(Exception):
-        raw = await session.evaluate_isolated(_PAGE_META_JS, await_promise=False, timeout=timeout)
-        candidate = json.loads(raw) if isinstance(raw, str) else {}
-        if isinstance(candidate, dict):
-            parsed = candidate
-    if not parsed.get("url"):
-        with suppress(Exception):
-            tinfo = await session.get_target_info(timeout=min(2.0, timeout))
-            if tinfo:
-                parsed.setdefault("url", str(tinfo.get("url") or ""))
-                parsed.setdefault("title", str(tinfo.get("title") or ""))
-    return parsed
-
-
-async def _wait_for_navigation_commit(
-    session: RawCdpSession,
-    *,
-    expected_url: str,
-    previous_url: str = "",
-    timeout: float = 8.0,
-    clock: Clock | None = None,
-) -> dict[str, Any]:
-    """Wait for a requested non-blank navigation to commit and report structured commit status."""
-    clean_expected = str(expected_url or "").strip()
-    if not clean_expected or clean_expected.lower() == "about:blank":
-        return {"committed": True, "timed_out": False, "error_page": False, "ready_state": "complete", "current_url": clean_expected, "elapsed_seconds": 0.0}
-    if not session.is_connected or not session.sid:
-        return {"committed": False, "timed_out": True, "error_page": False, "ready_state": "", "current_url": "", "elapsed_seconds": 0.0}
-
-    clk = clock or DEFAULT_CLOCK
-    start_mono = float(clk.monotonic())
-    total_wait = max(0.2, float(timeout))
-    deadline = start_mono + total_wait
-    wall_elapsed = 0.0
-    norm_prev = _normalize_url_for_compare(previous_url)
-    expect_url_change = bool(norm_prev) and norm_prev != _normalize_url_for_compare(clean_expected)
-    committed_wall: float | None = None
-    last_url = ""
-    last_ready_state = ""
-
-    while float(clk.monotonic()) < deadline and wall_elapsed < total_wait:
-        meta = await _read_raw_page_meta(session, timeout=min(2.0, total_wait))
-        cur_url = str(meta.get("url") or "").strip()
-        ready_state = str(meta.get("ready_state") or "").strip().lower()
-        cur_norm = _normalize_url_for_compare(cur_url)
-        last_url = cur_url
-        last_ready_state = ready_state
-        elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
-
-        if cur_norm.startswith("chrome-error://"):
-            return {
-                "committed": False,
-                "timed_out": False,
-                "error_page": True,
-                "ready_state": ready_state,
-                "current_url": cur_url,
-                "elapsed_seconds": elapsed,
-            }
-
-        committed = bool(cur_url) and cur_norm != "about:blank"
-        if committed and expect_url_change and cur_norm == norm_prev:
-            committed = False
-
-        if committed:
-            if not ready_state or ready_state == "complete":
-                return {
-                    "committed": True,
-                    "timed_out": False,
-                    "error_page": False,
-                    "ready_state": ready_state or "complete",
-                    "current_url": cur_url,
-                    "elapsed_seconds": elapsed,
-                }
-            if committed_wall is None:
-                committed_wall = wall_elapsed
-            elif (wall_elapsed - committed_wall) >= 2.0 and ready_state == "interactive":
-                return {
-                    "committed": True,
-                    "timed_out": False,
-                    "error_page": False,
-                    "ready_state": ready_state,
-                    "current_url": cur_url,
-                    "elapsed_seconds": elapsed,
-                }
-
-        before_mono = float(clk.monotonic())
-        await asyncio.sleep(0.2)
-        if float(clk.monotonic()) <= before_mono:
-            wall_elapsed += 0.2
-
-    elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
-    return {
-        "committed": False,
-        "timed_out": True,
-        "error_page": False,
-        "ready_state": last_ready_state,
-        "current_url": last_url,
-        "elapsed_seconds": elapsed,
-    }
-
-
-async def read_viewport_metrics(
-    session: RawCdpSession,
-    *,
-    timeout: float = 4.0,
-    include_dpr: bool = True,
-) -> ViewportMetrics:
-    """Read CSS layout viewport, real devicePixelRatio, and full content dimensions."""
-    if not session.is_connected or not session.sid:
-        return ViewportMetrics()
-    try:
-        res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
-    except (OoneBrowserError, OSError, TimeoutError):
-        return ViewportMetrics()
-
-    layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
-    content = res.get("cssContentSize") or res.get("contentSize") or {}
-    visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
-    dpr = float(visual.get("scale") or 1.0)
-    if include_dpr:
-        with suppress(Exception):
-            raw_dpr = await session.evaluate_isolated(
-                _DPR_JS,
-                await_promise=False,
-                timeout=min(2.0, timeout),
-            )
-            if isinstance(raw_dpr, (int, float)) and float(raw_dpr) > 0:
-                dpr = float(raw_dpr)
-            elif isinstance(raw_dpr, str):
-                parsed = json.loads(raw_dpr)
-                if isinstance(parsed, dict) and float(parsed.get("dpr") or 0) > 0:
-                    dpr = float(parsed["dpr"])
-    return ViewportMetrics(
-        width=float(layout.get("clientWidth") or 0.0),
-        height=float(layout.get("clientHeight") or 0.0),
-        device_scale_factor=dpr if dpr > 0 else 1.0,
-        content_width=float(content.get("width") or layout.get("clientWidth") or 0.0),
-        content_height=float(content.get("height") or layout.get("clientHeight") or 0.0),
-    )
-
-
-async def read_sanitized_page_info(
-    session: RawCdpSession,
-    *,
-    timeout: float = 3.0,
-) -> dict[str, Any]:
-    """Read sanitized URL, title, viewport, and scroll position without enabling Runtime."""
-    parsed, viewport = await asyncio.gather(
-        _read_raw_page_meta(session, timeout=timeout),
-        read_viewport_metrics(session, timeout=timeout, include_dpr=False),
-    )
-    url = str(parsed.get("url") or "")
-    title = str(parsed.get("title") or "")
-    dpr = float(parsed.get("dpr") or 1.0)
-    if dpr > 0:
-        viewport.device_scale_factor = dpr
-    if viewport.width <= 0 and float(parsed.get("viewport_w") or 0) > 0:
-        viewport.width = float(parsed["viewport_w"])
-    if viewport.height <= 0 and float(parsed.get("viewport_h") or 0) > 0:
-        viewport.height = float(parsed["viewport_h"])
-    return {
-        "url": redact_url(url),
-        "url_fingerprint": build_url_fingerprint(url),
-        "title": redact_text(title),
-        "viewport": viewport.model_dump(),
-        "scroll_x": float(parsed.get("scroll_x") or 0.0),
-        "scroll_y": float(parsed.get("scroll_y") or 0.0),
-    }
 
 
 def _normalize_cdp_http(cdp_http: str | None, port: int | None) -> tuple[str | None, int | None]:
@@ -517,260 +276,22 @@ class SessionManager:
         allow_url_new_tab: bool = False,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Scheme A start: reuse profile instance -> profile single-instance guard -> probe -> launch managed."""
-        if attach_only and managed_only:
-            raise InvalidArgsError("Cannot specify both --attach and --managed.")
+        from .session_start import execute_session_start
 
-        store = self.make_store(profile)
-        state = store.load_state()
         explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
-        profile_dir = self._paths.chrome_profile_dir(profile)
-
-        resolved_http: str | None = None
-        resolved_port: int = 0
-        ownership: OwnershipMode = "none"
-        owned_pids: list[int] = []
-        launched_new = False
-        reused_existing = False
-        browser_name: str | None = None
-
-        if explicit_http is not None and explicit_port is not None:
-            if await self._is_cdp_reachable(explicit_http, retries=2):
-                if managed_only and not (
-                    state.ownership == "managed" and state.cdp_port == explicit_port
-                ):
-                    # Also allow if this port belongs to a live Chrome holding our own profile_dir.
-                    live_procs = await self._find_profile_processes(profile_dir)
-                    owns_port = any(p.cdp_port == explicit_port for p in live_procs)
-                    if not owns_port:
-                        raise BrowserConnectionError(
-                            f"Port {explicit_port} is already served by an external browser; omit --managed to attach.",
-                            code=ErrorCode.PORT_CONFLICT,
-                            details={"cdp_port": explicit_port},
-                        )
-                    ownership = "managed"
-                    owned_pids = sorted({p.pid for p in live_procs})
-                elif state.ownership == "managed" and state.cdp_port == explicit_port:
-                    ownership = "managed"
-                    owned_pids = list(state.owned_pids)
-                else:
-                    ownership = "external"
-                    owned_pids = []
-                resolved_http = explicit_http
-                resolved_port = explicit_port
-                reused_existing = True
-            else:
-                if attach_only:
-                    raise BrowserConnectionError(
-                        f"No reachable CDP browser found at {explicit_http}.",
-                        code=ErrorCode.BROWSER_NOT_RUNNING,
-                        details={"cdp_http": explicit_http, "cdp_port": explicit_port},
-                    )
-                resolved_http = explicit_http
-                resolved_port = explicit_port
-        else:
-            # 1) Reuse this profile's previously recorded active instance if still alive (with brief retry).
-            if state.cdp_http and state.cdp_port > 0:
-                allow_saved = not (managed_only and state.ownership == "external")
-                if allow_saved and await self._is_cdp_reachable(state.cdp_http, retries=2):
-                    resolved_http = state.cdp_http
-                    resolved_port = state.cdp_port
-                    ownership = state.ownership if state.ownership != "none" else "external"
-                    owned_pids = list(state.owned_pids) if ownership == "managed" else []
-                    reused_existing = True
-
-            # 2) Scheme A: probe common local user debug ports (e.g. 9222) unless --managed is forced.
-            if resolved_http is None and not managed_only:
-                for probe_port in self._probe_ports:
-                    candidate_http = f"http://127.0.0.1:{probe_port}"
-                    if await self._is_cdp_reachable(candidate_http, retries=1):
-                        resolved_http = candidate_http
-                        resolved_port = probe_port
-                        ownership = "external"
-                        owned_pids = []
-                        reused_existing = True
-                        break
-
-            if resolved_http is None and attach_only:
-                raise BrowserConnectionError(
-                    "No running browser with local CDP debugging was found. Enable local debugging "
-                    "in Chrome (e.g. chrome://inspect/#remote-debugging or --remote-debugging-port=9222) "
-                    "or run `oone-browser start` without --attach to launch a managed browser.",
-                    code=ErrorCode.BROWSER_NOT_RUNNING,
-                    details={"probed_ports": list(self._probe_ports)},
-                )
-
-            # 3) Profile-level single-instance check BEFORE allocating any port or launching Chrome.
-            if resolved_http is None:
-                live_procs = await self._find_profile_processes(profile_dir)
-                if live_procs:
-                    for proc_info in live_procs:
-                        if proc_info.cdp_port and await self._is_cdp_reachable(
-                            f"http://127.0.0.1:{proc_info.cdp_port}",
-                            retries=2,
-                        ):
-                            resolved_port = proc_info.cdp_port
-                            resolved_http = f"http://127.0.0.1:{resolved_port}"
-                            ownership = "managed"
-                            owned_pids = sorted({p.pid for p in live_procs})
-                            reused_existing = True
-                            break
-                    if not reused_existing:
-                        raise BrowserConnectionError(
-                            f"Profile '{profile}' chrome-profile is already locked by running browser PID(s) "
-                            f"{[p.pid for p in live_procs]} without a reachable CDP port. "
-                            "Close that window or run `oone-browser stop --force` before relaunching.",
-                            code=ErrorCode.PORT_CONFLICT,
-                            details={
-                                "profile": profile,
-                                "existing_pids": [p.pid for p in live_procs],
-                                "existing_ports": [p.cdp_port for p in live_procs if p.cdp_port],
-                            },
-                        )
-
-            # 4) Fallback: allocate free local port and launch a normal-window managed browser.
-            if resolved_http is None:
-                resolved_port = await self._pick_managed_port(state)
-                resolved_http = f"http://127.0.0.1:{resolved_port}"
-
-        # Final single-instance safeguard for explicit --port when launching a managed browser:
-        # never spawn a 2nd Chrome process against an already-locked `--user-data-dir` (prevents ProcessSingleton extra tab/window!).
-        if not reused_existing:
-            live_procs = await self._find_profile_processes(profile_dir)
-            if live_procs:
-                existing_ports = [p.cdp_port for p in live_procs if p.cdp_port]
-                raise BrowserConnectionError(
-                    f"Managed profile '{profile}' is already running (PIDs {[p.pid for p in live_procs]}, "
-                    f"port(s) {existing_ports or ['unknown']}). Refusing to spawn a duplicate browser window "
-                    f"on port {resolved_port}; omit --port to reuse the active instance or run `oone-browser stop` first.",
-                    code=ErrorCode.PORT_CONFLICT,
-                    details={
-                        "profile": profile,
-                        "existing_pids": [p.pid for p in live_procs],
-                        "existing_ports": existing_ports,
-                        "requested_port": resolved_port,
-                    },
-                )
-
-        host = self.make_window_host(
+        return await execute_session_start(
+            self,
             profile=profile,
-            cdp_http=resolved_http,
-            chrome_exe=browser_exe,
-            owned_pids=owned_pids,
-            launched_by_host=(ownership == "managed"),
+            explicit_http=explicit_http,
+            explicit_port=explicit_port,
+            url=url,
+            attach_only=attach_only,
+            managed_only=managed_only,
+            browser_exe=browser_exe,
+            wait_timeout=wait_timeout,
+            new_tab=new_tab,
+            allow_url_new_tab=allow_url_new_tab,
         )
-
-        if not reused_existing:
-            res = await host.ensure_running_detailed(
-                start_url=url or "about:blank",
-                allow_launch=True,
-                wait_timeout=wait_timeout,
-            )
-            if res.status == "browser_missing":
-                raise BrowserConnectionError(
-                    "No Chromium-family browser (Chrome, Edge, Brave, Chromium) was found.",
-                    code=ErrorCode.BROWSER_MISSING,
-                    details=res.model_dump(),
-                    recoverable=False,
-                )
-            if res.status == "port_conflict":
-                raise BrowserConnectionError(
-                    f"Port {res.cdp_port} is already occupied by a non-CDP process.",
-                    code=ErrorCode.PORT_CONFLICT,
-                    details=res.model_dump(),
-                )
-            if res.status != "ready":
-                raise BrowserConnectionError(
-                    f"Browser failed to become ready on {res.cdp_http} ({res.reason_code}).",
-                    code=ErrorCode.LAUNCH_TIMEOUT,
-                    details=res.model_dump(),
-                )
-            ownership = "managed"
-            owned_pids = sorted(host.owned_pids)
-            launched_new = res.reason_code == "launched"
-            browser_name = res.browser_name
-
-        # Attach to an appropriate tab and record sanitized page metadata.
-        async with self.make_session(resolved_http) as session:
-            target_id: str | None = None
-            navigated = False
-            previous_url = ""
-            if new_tab:
-                if url and not _is_blank_url(url):
-                    pages_before = await session.get_page_targets()
-                    self._assert_url_new_tab_allowed(
-                        pages_before,
-                        allow_url_new_tab=allow_url_new_tab,
-                        command="start",
-                    )
-                target_id = await session.open_tab(url or "about:blank", background=True)
-                navigated = bool(url)
-            elif ownership == "external" and url and not state.active_target_id:
-                # Preserve user's active tabs when first attaching to an external browser with --url.
-                target_id = await session.open_tab(url, background=True)
-                navigated = True
-            else:
-                preferred = state.active_target_id if state.cdp_port == resolved_port else None
-                await session.ensure_single_tab(
-                    preferred_target_id=preferred,
-                    fallback_url=url or "about:blank",
-                    background=True,
-                )
-                target_id = session.tab_id
-                if url:
-                    if launched_new:
-                        navigated = True
-                    else:
-                        previous_url = str((await _read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-                        lease = store.acquire_suppression_lease(reason="start_navigate", ttl_seconds=30.0)
-                        try:
-                            await session.navigate(url)
-                            navigated = True
-                        finally:
-                            store.release_suppression_lease(lease, trailing_seconds=1.5)
-
-            nav_commit: dict[str, Any] | None = None
-            if navigated and url and url.strip().lower() != "about:blank":
-                nav_commit = await _wait_for_navigation_commit(
-                    session,
-                    expected_url=url,
-                    previous_url=previous_url,
-                    timeout=min(max(1.0, float(wait_timeout)), 10.0),
-                    clock=self._clock,
-                )
-
-            page_info = await read_sanitized_page_info(session)
-            visibility = await host.async_get_window_visibility_state(session=session)
-            page_tab_count, window_count = await self.collect_runtime_counts(session, host)
-
-        store.update_session(
-            cdp_http=resolved_http,
-            cdp_port=resolved_port,
-            ownership=ownership,
-            active_target_id=target_id,
-            owned_pids=owned_pids,
-        )
-
-        data: dict[str, Any] = {
-            "cdp_http": resolved_http,
-            "cdp_port": resolved_port,
-            "ownership": ownership,
-            "launched_new": launched_new,
-            "reused_existing": reused_existing,
-            "browser_name": browser_name,
-            "target_id": target_id,
-            "navigated": navigated,
-            "visibility": visibility,
-            "page_tab_count": page_tab_count,
-            "window_count": window_count,
-            **page_info,
-        }
-        if nav_commit is not None:
-            data["navigation_committed"] = bool(nav_commit["committed"])
-            if nav_commit["timed_out"]:
-                data["navigation_timed_out"] = True
-            if nav_commit["error_page"]:
-                data["navigation_error_page"] = True
-        return data, visibility, ownership
 
     async def resolve_active_endpoint(
         self,
@@ -863,9 +384,91 @@ class SessionManager:
         if not session.is_connected or not session.sid:
             return False
         reader = getattr(session, "_reader_task", None)
-        if reader is not None and reader.done():
-            return False
-        return True
+        return not (reader is not None and reader.done())
+
+    async def _try_acquire_warm_session(
+        self,
+        *,
+        profile: str,
+        cdp_http: str | None,
+        port: int | None,
+    ) -> tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode] | None:
+        store = self.make_store(profile)
+        state = store.load_state()
+        explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
+        desired_http = explicit_http or state.cdp_http
+        desired_port = explicit_port or state.cdp_port
+
+        entry = self._warm_sessions.get(profile)
+        if not (
+            entry is not None
+            and desired_http
+            and entry.cdp_http == desired_http
+            and entry.cdp_port == desired_port
+            and self._is_warm_session_healthy(entry.session)
+        ):
+            if entry is not None:
+                await self.invalidate_warm_session(profile)
+            return None
+
+        warm_session = entry.session
+        preferred = state.active_target_id if state.cdp_port == desired_port else None
+        if preferred and warm_session.tab_id != preferred:
+            try:
+                await warm_session.attach_target_id(preferred)
+            except (OoneBrowserError, OSError, TimeoutError):
+                await self.invalidate_warm_session(profile)
+                return None
+
+        ownership: OwnershipMode = (
+            state.ownership
+            if state.cdp_port == desired_port and state.ownership != "none"
+            else "external"
+        )
+        host = self.make_window_host(
+            profile=profile,
+            cdp_http=desired_http,
+            owned_pids=state.owned_pids if ownership == "managed" else (),
+            launched_by_host=(ownership == "managed"),
+        )
+        if warm_session.cursor_pos is None and state.cursor_x is not None and state.cursor_y is not None:
+            warm_session.cursor_pos = (float(state.cursor_x), float(state.cursor_y))
+        return store, state, host, warm_session, ownership
+
+    @asynccontextmanager
+    async def _lease_warm_session(
+        self,
+        profile: str,
+        bundle: tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode],
+        dialog_policy: DialogPolicy | None,
+    ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
+        session = bundle[3]
+        session.set_dialog_policy(dialog_policy or "dismiss")
+        page_retained = False
+        with suppress(Exception):
+            await session.retain_page_domain()
+            page_retained = True
+        try:
+            yield bundle
+        except Exception as exc:
+            if (
+                isinstance(exc, BrowserConnectionError)
+                or is_stale_target_session_error(exc)
+                or not self._is_warm_session_healthy(session)
+            ):
+                await self.invalidate_warm_session(profile)
+            raise
+        else:
+            if self._is_warm_session_healthy(session):
+                entry_cur = self._warm_sessions.get(profile)
+                if entry_cur is not None and entry_cur.session is session:
+                    entry_cur.last_used_mono = time.monotonic()
+            else:
+                await self.invalidate_warm_session(profile)
+        finally:
+            if page_retained and session.is_connected and session.sid:
+                with suppress(Exception):
+                    await session.release_page_domain()
 
     @asynccontextmanager
     async def attached_session(
@@ -878,11 +481,7 @@ class SessionManager:
     ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
         """Acquire a warm reusable CDP session (when enabled) with automatic self-healing on disconnect."""
         if not self._keep_warm_sessions:
-            opened = await self.open_attached_session(
-                profile=profile,
-                cdp_http=cdp_http,
-                port=port,
-            )
+            opened = await self.open_attached_session(profile=profile, cdp_http=cdp_http, port=port)
             session = opened[3]
             session.set_dialog_policy(dialog_policy or "dismiss")
             page_retained = False
@@ -898,112 +497,17 @@ class SessionManager:
                 await session.close()
             return
 
-        store = self.make_store(profile)
-        state = store.load_state()
-        explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
-        desired_http = explicit_http or state.cdp_http
-        desired_port = explicit_port or state.cdp_port
-
-        entry = self._warm_sessions.get(profile)
-        warm_session: RawCdpSession | None = None
-        if (
-            entry is not None
-            and desired_http
-            and entry.cdp_http == desired_http
-            and entry.cdp_port == desired_port
-            and self._is_warm_session_healthy(entry.session)
-        ):
-            warm_session = entry.session
-            preferred = state.active_target_id if state.cdp_port == desired_port else None
-            if preferred and warm_session.tab_id != preferred:
-                try:
-                    await warm_session.attach_target_id(preferred)
-                except Exception:
-                    await self.invalidate_warm_session(profile)
-                    warm_session = None
-
-        if warm_session is not None:
-            ownership: OwnershipMode = (
-                state.ownership
-                if state.cdp_port == desired_port and state.ownership != "none"
-                else "external"
+        bundle = await self._try_acquire_warm_session(profile=profile, cdp_http=cdp_http, port=port)
+        if bundle is None:
+            bundle = await self.open_attached_session(profile=profile, cdp_http=cdp_http, port=port)
+            self._warm_sessions[profile] = _WarmSessionEntry(
+                cdp_http=bundle[3].cdp_http,
+                cdp_port=bundle[2].cdp_port,
+                session=bundle[3],
+                last_used_mono=time.monotonic(),
             )
-            host = self.make_window_host(
-                profile=profile,
-                cdp_http=desired_http,
-                owned_pids=state.owned_pids if ownership == "managed" else (),
-                launched_by_host=(ownership == "managed"),
-            )
-            if warm_session.cursor_pos is None and state.cursor_x is not None and state.cursor_y is not None:
-                warm_session.cursor_pos = (float(state.cursor_x), float(state.cursor_y))
-            warm_session.set_dialog_policy(dialog_policy or "dismiss")
-            page_retained = False
-            with suppress(Exception):
-                await warm_session.retain_page_domain()
-                page_retained = True
-            try:
-                yield (store, state, host, warm_session, ownership)
-            except Exception as exc:
-                if (
-                    isinstance(exc, BrowserConnectionError)
-                    or is_stale_target_session_error(exc)
-                    or not self._is_warm_session_healthy(warm_session)
-                ):
-                    await self.invalidate_warm_session(profile)
-                raise
-            else:
-                if self._is_warm_session_healthy(warm_session):
-                    entry_cur = self._warm_sessions.get(profile)
-                    if entry_cur is not None and entry_cur.session is warm_session:
-                        entry_cur.last_used_mono = time.monotonic()
-                else:
-                    await self.invalidate_warm_session(profile)
-            finally:
-                if page_retained and warm_session.is_connected and warm_session.sid:
-                    with suppress(Exception):
-                        await warm_session.release_page_domain()
-            return
-
-        if entry is not None:
-            await self.invalidate_warm_session(profile)
-
-        store, state, host, fresh_session, ownership = await self.open_attached_session(
-            profile=profile,
-            cdp_http=cdp_http,
-            port=port,
-        )
-        self._warm_sessions[profile] = _WarmSessionEntry(
-            cdp_http=fresh_session.cdp_http,
-            cdp_port=host.cdp_port,
-            session=fresh_session,
-            last_used_mono=time.monotonic(),
-        )
-        fresh_session.set_dialog_policy(dialog_policy or "dismiss")
-        page_retained = False
-        with suppress(Exception):
-            await fresh_session.retain_page_domain()
-            page_retained = True
-        try:
-            yield (store, state, host, fresh_session, ownership)
-        except Exception as exc:
-            if (
-                isinstance(exc, BrowserConnectionError)
-                or is_stale_target_session_error(exc)
-                or not self._is_warm_session_healthy(fresh_session)
-            ):
-                await self.invalidate_warm_session(profile)
-            raise
-        else:
-            if self._is_warm_session_healthy(fresh_session):
-                entry_cur = self._warm_sessions.get(profile)
-                if entry_cur is not None and entry_cur.session is fresh_session:
-                    entry_cur.last_used_mono = time.monotonic()
-            else:
-                await self.invalidate_warm_session(profile)
-        finally:
-            if page_retained and fresh_session.is_connected and fresh_session.sid:
-                with suppress(Exception):
-                    await fresh_session.release_page_domain()
+        async with self._lease_warm_session(profile, bundle, dialog_policy) as leased:
+            yield leased
 
     async def status(
         self,
@@ -1013,90 +517,14 @@ class SessionManager:
         port: int | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Pure read-only status probe: never launches browsers, opens tabs, or mutates state."""
-        store = self.make_store(profile)
-        state = store.load_state()
-        explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
-        target_http = explicit_http or state.cdp_http
-        target_port = explicit_port or state.cdp_port
-        suppressed, supp_rem = store.is_suppressed_now()
+        from .session_start import execute_session_status
 
-        if not target_http or target_port <= 0 or not await self._is_cdp_reachable(target_http):
-            return (
-                {
-                    "running": False,
-                    "cdp_http": target_http,
-                    "cdp_port": target_port,
-                    "ownership": state.ownership,
-                    "visibility": "unknown",
-                    "target_id": state.active_target_id,
-                    "url": "",
-                    "title": "",
-                    "viewport": ViewportMetrics().model_dump(),
-                    "page_tab_count": 0,
-                    "window_count": 0,
-                    "suppressed": suppressed,
-                    "suppression_remaining_seconds": supp_rem,
-                    "control_status": state.control_status,
-                    "control_reason": state.control_reason,
-                    "pacing": state.pacing.model_dump(),
-                },
-                "unknown",
-                state.ownership,
-            )
-
-        ownership: OwnershipMode = (
-            state.ownership
-            if state.cdp_port == target_port and state.ownership != "none"
-            else "external"
-        )
-        host = self.make_window_host(
+        return await execute_session_status(
+            self,
             profile=profile,
-            cdp_http=target_http,
-            owned_pids=state.owned_pids if ownership == "managed" else (),
-            launched_by_host=(ownership == "managed"),
+            cdp_http=cdp_http,
+            port=port,
         )
-        async with self.make_session(target_http) as session:
-            pages = await session.get_page_targets()
-            page_tab_count = len(pages)
-            preferred = state.active_target_id if state.cdp_port == target_port else None
-            chosen_id: str | None = None
-            if preferred and any(str(t.get("targetId") or "") == preferred for t in pages):
-                chosen_id = preferred
-            else:
-                for t in pages:
-                    u = str(t.get("url") or "")
-                    if not u.startswith(("devtools://", "chrome-extension://")) and t.get("targetId"):
-                        chosen_id = str(t["targetId"])
-                        break
-
-            if chosen_id is not None:
-                with suppress(Exception):
-                    await session.attach_target_id(chosen_id)
-                page_info = await read_sanitized_page_info(session)
-            else:
-                page_info = {"url": "", "title": "", "viewport": ViewportMetrics().model_dump()}
-
-            visibility = await host.async_get_window_visibility_state(session=session)
-            window_count = await host.async_count_visible_windows(session=session)
-            target_id = session.tab_id or chosen_id
-
-        data: dict[str, Any] = {
-            "running": True,
-            "cdp_http": target_http,
-            "cdp_port": target_port,
-            "ownership": ownership,
-            "visibility": visibility,
-            "target_id": target_id,
-            **page_info,
-            "page_tab_count": page_tab_count,
-            "window_count": window_count,
-            "suppressed": suppressed,
-            "suppression_remaining_seconds": supp_rem,
-            "control_status": state.control_status,
-            "control_reason": state.control_reason,
-            "pacing": state.pacing.model_dump(),
-        }
-        return data, visibility, ownership
 
     async def show(
         self,
@@ -1303,96 +731,18 @@ class SessionManager:
         dialog_policy: DialogPolicy | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Navigate bound tab (or a guarded new tab) and verify commit instead of silently succeeding on timeout."""
-        clean_url = str(url or "").strip()
-        if not clean_url:
-            raise InvalidArgsError("Navigation URL must be non-empty.")
+        from .session_start import execute_session_navigate
 
-        store, _state, host, session, ownership = await self.open_attached_session(
+        return await execute_session_navigate(
+            self,
+            url=url,
             profile=profile,
             cdp_http=cdp_http,
             port=port,
+            new_tab=new_tab,
+            allow_url_new_tab=allow_url_new_tab,
+            wait_seconds=wait_seconds,
+            wait_timeout=wait_timeout,
+            quiet_tail_seconds=quiet_tail_seconds,
+            dialog_policy=dialog_policy,
         )
-        session.set_dialog_policy(dialog_policy or "dismiss")
-        with suppress(Exception):
-            await session.retain_page_domain()
-        lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
-        try:
-            previous_url = ""
-            if new_tab:
-                pages_before = await session.get_page_targets()
-                self._assert_url_new_tab_allowed(
-                    pages_before,
-                    allow_url_new_tab=allow_url_new_tab,
-                    command="navigate",
-                )
-                new_tid = await session.open_tab(clean_url, background=True)
-                store.update_session(active_target_id=new_tid)
-            else:
-                previous_url = str((await _read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-                await session.navigate(clean_url)
-            store.clear_snapshot()
-            commit_info = await _wait_for_navigation_commit(
-                session,
-                expected_url=clean_url,
-                previous_url=previous_url,
-                timeout=max(0.2, float(wait_timeout)),
-                clock=self._clock,
-            )
-            if commit_info["error_page"]:
-                cur_redacted = redact_url(str(commit_info.get("current_url") or ""))
-                raise ActionTimeoutError(
-                    f"Navigation to {redact_url(clean_url)} landed on a browser error page ({cur_redacted}).",
-                    code=ErrorCode.ACTION_TIMEOUT,
-                    details={
-                        "requested_url": redact_url(clean_url),
-                        "current_url": cur_redacted,
-                        "committed": False,
-                        "timed_out": False,
-                        "error_page": True,
-                        "elapsed_seconds": commit_info["elapsed_seconds"],
-                    },
-                )
-            if commit_info["timed_out"]:
-                cur_redacted = redact_url(str(commit_info.get("current_url") or ""))
-                raise ActionTimeoutError(
-                    f"Navigation to {redact_url(clean_url)} timed out after {float(wait_timeout):.1f}s without committing "
-                    f"(current: {cur_redacted or 'unknown'}, ready_state={commit_info['ready_state'] or 'unknown'}).",
-                    code=ErrorCode.ACTION_TIMEOUT,
-                    details={
-                        "requested_url": redact_url(clean_url),
-                        "current_url": cur_redacted,
-                        "ready_state": str(commit_info.get("ready_state") or ""),
-                        "committed": False,
-                        "timed_out": True,
-                        "error_page": False,
-                        "elapsed_seconds": commit_info["elapsed_seconds"],
-                    },
-                )
-            if wait_seconds > 0:
-                await asyncio.sleep(float(wait_seconds))
-            page_info = await read_sanitized_page_info(session)
-            visibility = await host.async_get_window_visibility_state(session=session)
-            page_tab_count, window_count = await self.collect_runtime_counts(session, host)
-            dialogs_handled = session.consume_handled_dialogs()
-            mw_fallback = session.consume_main_world_fallback_flag()
-            payload_out: dict[str, Any] = {
-                "target_id": session.tab_id,
-                "requested_url": redact_url(clean_url),
-                "new_tab": bool(new_tab),
-                "committed": True,
-                "ready_state": str(commit_info.get("ready_state") or "complete"),
-                "navigation_elapsed_seconds": commit_info["elapsed_seconds"],
-                "page_tab_count": page_tab_count,
-                "window_count": window_count,
-                **page_info,
-            }
-            if dialogs_handled:
-                payload_out["dialogs_handled"] = dialogs_handled
-                payload_out["_dialogs_handled"] = dialogs_handled
-            if mw_fallback:
-                payload_out["main_world_fallback"] = True
-                payload_out["_main_world_fallback"] = True
-            return (payload_out, visibility, ownership)
-        finally:
-            store.release_suppression_lease(lease, trailing_seconds=quiet_tail_seconds)
-            await session.close()

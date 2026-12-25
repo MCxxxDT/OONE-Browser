@@ -226,6 +226,7 @@ _SCROLL_STATE_JS_TEMPLATE = r"""
   return JSON.stringify({
     kind: 'oone_scroll_state',
     probed: true,
+    is_top: window === window.top,
     window_scroll_x: winX,
     window_scroll_y: winY,
     window_max_scroll_y: winMaxY,
@@ -311,10 +312,15 @@ async def probe_scroll_state(
     ).replace(
         "__Y__", "null" if y is None else str(round(float(y), 1))
     )
-    with suppress(Exception):
-        raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
-        if isinstance(raw, str) and raw.startswith("{"):
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and parsed.get("kind") == "oone_scroll_state" and parsed.get("probed"):
-                return parsed
+    for attempt in range(2):
+        with suppress(Exception):
+            raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
+            if isinstance(raw, str) and raw.startswith("{"):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("kind") == "oone_scroll_state" and parsed.get("probed"):
+                    if parsed.get("is_top") is False and attempt == 0:
+                        session._isolated_world_ids.clear()
+                        continue
+                    return parsed
+        break
     return {"probed": False}

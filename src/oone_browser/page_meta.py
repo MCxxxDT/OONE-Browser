@@ -1,0 +1,294 @@
+"""Read-only zero-Runtime.enable page metadata, viewport metrics, and navigation commit probes."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import json
+from typing import Any
+from urllib.parse import urlsplit
+
+from .core.clock import Clock, DEFAULT_CLOCK
+from .core.redaction import redact_text, redact_url
+from .core.transport import RawCdpSession
+from .errors import OoneBrowserError
+from .models import ViewportMetrics
+
+_PAGE_META_JS = """
+(() => JSON.stringify({
+  url: location.href || '',
+  title: document.title || '',
+  is_top: window === window.top,
+  dpr: window.devicePixelRatio || 1,
+  ready_state: document.readyState || '',
+  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
+  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
+  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
+}))()
+"""
+
+_PAGE_FENCE_JS = """
+(() => JSON.stringify({
+  url: location.href || '',
+  is_top: window === window.top,
+  scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
+  scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+  viewport_w: Math.round(window.innerWidth || document.documentElement.clientWidth || 0),
+  viewport_h: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
+}))()
+"""
+
+_DPR_JS = "(() => JSON.stringify({dpr: Number(window.devicePixelRatio || 1)}))()"
+
+
+def build_url_fingerprint(url: str) -> str:
+    """Return a sanitized origin + path + fragment fingerprint for stale-snapshot detection."""
+    clean = redact_url(str(url or "").strip())
+    if not clean:
+        return ""
+    try:
+        sp = urlsplit(clean)
+        path = (sp.path or "/").rstrip("/") or "/"
+        frag = f"#{sp.fragment}" if sp.fragment else ""
+        if sp.scheme and sp.netloc:
+            return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{frag}"
+    except ValueError:
+        pass
+    return clean.rstrip("/").lower()
+
+
+async def read_page_fence(
+    session: RawCdpSession,
+    *,
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Read a lightweight live page-state fence (URL fingerprint, viewport, scroll) without Runtime.enable."""
+    if not session.is_connected or not session.sid:
+        return {}
+    for attempt in range(2):
+        with suppress(Exception):
+            raw = await session.evaluate_isolated(_PAGE_FENCE_JS, await_promise=False, timeout=timeout)
+            if isinstance(raw, str) and raw.startswith("{"):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    if parsed.get("is_top") is False and attempt == 0:
+                        session._isolated_world_ids.clear()
+                        continue
+                    raw_url = str(parsed.get("url") or "")
+                    return {
+                        "target_id": str(session.tab_id or ""),
+                        "url": redact_url(raw_url),
+                        "url_fingerprint": build_url_fingerprint(raw_url),
+                        "scroll_x": float(parsed.get("scroll_x") or 0.0),
+                        "scroll_y": float(parsed.get("scroll_y") or 0.0),
+                        "viewport_w": float(parsed.get("viewport_w") or 0.0),
+                        "viewport_h": float(parsed.get("viewport_h") or 0.0),
+                    }
+        break
+    return {}
+
+
+def normalize_url_for_compare(url: str) -> str:
+    return str(url or "").strip().rstrip("/").lower()
+
+
+def is_blank_url(url: str) -> bool:
+    norm = normalize_url_for_compare(url)
+    return norm in {"", "about:blank", "chrome://newtab", "edge://newtab"}
+
+
+async def _eval_top_meta_once(session: RawCdpSession, timeout: float) -> dict[str, Any]:
+    for attempt in range(2):
+        with suppress(Exception):
+            raw = await session.evaluate_isolated(_PAGE_META_JS, await_promise=False, timeout=timeout)
+            candidate = json.loads(raw) if isinstance(raw, str) and raw.startswith("{") else {}
+            if isinstance(candidate, dict) and candidate:
+                if candidate.get("is_top") is False and attempt == 0:
+                    session._isolated_world_ids.clear()
+                    continue
+                return candidate
+        break
+    return {}
+
+
+async def read_raw_page_meta(
+    session: RawCdpSession,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    if not session.is_connected or not session.sid:
+        return {}
+    parsed = await _eval_top_meta_once(session, timeout)
+    tinfo: dict[str, Any] = {}
+    if not parsed.get("url") or is_blank_url(str(parsed.get("url") or "")):
+        with suppress(Exception):
+            tinfo = await session.get_target_info(timeout=min(2.0, timeout))
+    # Guard against stale isolated-world context IDs reused by child iframes after site-isolation swaps.
+    target_url = str(tinfo.get("url") or "").strip()
+    if target_url and not is_blank_url(target_url) and is_blank_url(str(parsed.get("url") or "")):
+        session._isolated_world_ids.clear()
+        retried = await _eval_top_meta_once(session, timeout)
+        if retried.get("url") and not is_blank_url(str(retried.get("url") or "")):
+            parsed = retried
+    if not parsed.get("url"):
+        if not tinfo:
+            with suppress(Exception):
+                tinfo = await session.get_target_info(timeout=min(2.0, timeout))
+        if tinfo:
+            parsed.setdefault("url", str(tinfo.get("url") or ""))
+            parsed.setdefault("title", str(tinfo.get("title") or ""))
+    return parsed
+
+
+def _nav_commit_result(
+    *,
+    committed: bool,
+    timed_out: bool,
+    error_page: bool,
+    ready_state: str,
+    current_url: str,
+    elapsed_seconds: float,
+) -> dict[str, Any]:
+    return {
+        "committed": committed,
+        "timed_out": timed_out,
+        "error_page": error_page,
+        "ready_state": ready_state,
+        "current_url": current_url,
+        "elapsed_seconds": elapsed_seconds,
+    }
+
+
+async def wait_for_navigation_commit(
+    session: RawCdpSession,
+    *,
+    expected_url: str,
+    previous_url: str = "",
+    timeout: float = 8.0,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Wait for a requested non-blank navigation to commit and report structured commit status."""
+    clean_expected = str(expected_url or "").strip()
+    if not clean_expected or clean_expected.lower() == "about:blank":
+        return _nav_commit_result(
+            committed=True, timed_out=False, error_page=False, ready_state="complete", current_url=clean_expected, elapsed_seconds=0.0
+        )
+    if not session.is_connected or not session.sid:
+        return _nav_commit_result(
+            committed=False, timed_out=True, error_page=False, ready_state="", current_url="", elapsed_seconds=0.0
+        )
+
+    clk = clock or DEFAULT_CLOCK
+    start_mono = float(clk.monotonic())
+    total_wait = max(0.2, float(timeout))
+    deadline = start_mono + total_wait
+    wall_elapsed = 0.0
+    norm_prev = normalize_url_for_compare(previous_url)
+    expect_url_change = bool(norm_prev) and norm_prev != normalize_url_for_compare(clean_expected)
+    committed_elapsed: float | None = None
+    last_url = ""
+    last_ready_state = ""
+
+    while float(clk.monotonic()) < deadline and wall_elapsed < total_wait:
+        meta = await read_raw_page_meta(session, timeout=min(2.0, total_wait))
+        cur_url = str(meta.get("url") or "").strip()
+        ready_state = str(meta.get("ready_state") or "").strip().lower()
+        cur_norm = normalize_url_for_compare(cur_url)
+        last_url, last_ready_state = cur_url, ready_state
+        elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
+
+        if cur_norm.startswith("chrome-error://"):
+            return _nav_commit_result(
+                committed=False, timed_out=False, error_page=True, ready_state=ready_state, current_url=cur_url, elapsed_seconds=elapsed
+            )
+
+        committed = bool(cur_url) and cur_norm != "about:blank" and not (expect_url_change and cur_norm == norm_prev)
+        if committed:
+            if not ready_state or ready_state == "complete":
+                session._isolated_world_ids.clear()
+                return _nav_commit_result(
+                    committed=True, timed_out=False, error_page=False, ready_state=ready_state or "complete", current_url=cur_url, elapsed_seconds=elapsed
+                )
+            if committed_elapsed is None:
+                committed_elapsed = elapsed
+            elif (elapsed - committed_elapsed) >= 2.0 and ready_state == "interactive":
+                session._isolated_world_ids.clear()
+                return _nav_commit_result(
+                    committed=True, timed_out=False, error_page=False, ready_state=ready_state, current_url=cur_url, elapsed_seconds=elapsed
+                )
+
+        before_mono = float(clk.monotonic())
+        await asyncio.sleep(0.2)
+        if float(clk.monotonic()) <= before_mono:
+            wall_elapsed += 0.2
+
+    elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
+    return _nav_commit_result(
+        committed=False, timed_out=True, error_page=False, ready_state=last_ready_state, current_url=last_url, elapsed_seconds=elapsed
+    )
+
+
+async def read_viewport_metrics(
+    session: RawCdpSession,
+    *,
+    timeout: float = 4.0,
+    include_dpr: bool = True,
+) -> ViewportMetrics:
+    """Read CSS layout viewport, real devicePixelRatio, and full content dimensions."""
+    if not session.is_connected or not session.sid:
+        return ViewportMetrics()
+    try:
+        res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
+    except (OoneBrowserError, OSError, TimeoutError):
+        return ViewportMetrics()
+
+    layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
+    content = res.get("cssContentSize") or res.get("contentSize") or {}
+    visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
+    dpr = float(visual.get("scale") or 1.0)
+    if include_dpr:
+        with suppress(Exception):
+            raw_dpr = await session.evaluate_isolated(_DPR_JS, await_promise=False, timeout=min(2.0, timeout))
+            if isinstance(raw_dpr, (int, float)) and float(raw_dpr) > 0:
+                dpr = float(raw_dpr)
+            elif isinstance(raw_dpr, str):
+                parsed = json.loads(raw_dpr)
+                if isinstance(parsed, dict) and float(parsed.get("dpr") or 0) > 0:
+                    dpr = float(parsed["dpr"])
+    return ViewportMetrics(
+        width=float(layout.get("clientWidth") or 0.0),
+        height=float(layout.get("clientHeight") or 0.0),
+        device_scale_factor=dpr if dpr > 0 else 1.0,
+        content_width=float(content.get("width") or layout.get("clientWidth") or 0.0),
+        content_height=float(content.get("height") or layout.get("clientHeight") or 0.0),
+    )
+
+
+async def read_sanitized_page_info(
+    session: RawCdpSession,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Read sanitized URL, title, viewport, and scroll position without enabling Runtime."""
+    parsed, viewport = await asyncio.gather(
+        read_raw_page_meta(session, timeout=timeout),
+        read_viewport_metrics(session, timeout=timeout, include_dpr=False),
+    )
+    url = str(parsed.get("url") or "")
+    title = str(parsed.get("title") or "")
+    dpr = float(parsed.get("dpr") or 1.0)
+    if dpr > 0:
+        viewport.device_scale_factor = dpr
+    if viewport.width <= 0 and float(parsed.get("viewport_w") or 0) > 0:
+        viewport.width = float(parsed["viewport_w"])
+    if viewport.height <= 0 and float(parsed.get("viewport_h") or 0) > 0:
+        viewport.height = float(parsed["viewport_h"])
+    return {
+        "url": redact_url(url),
+        "url_fingerprint": build_url_fingerprint(url),
+        "title": redact_text(title),
+        "viewport": viewport.model_dump(),
+        "scroll_x": float(parsed.get("scroll_x") or 0.0),
+        "scroll_y": float(parsed.get("scroll_y") or 0.0),
+    }

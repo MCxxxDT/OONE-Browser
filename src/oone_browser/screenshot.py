@@ -154,6 +154,74 @@ async def _read_scroll_offsets(session: RawCdpSession, *, timeout: float = 2.0) 
     return (max(0.0, sx), max(0.0, sy))
 
 
+def _build_capture_params(
+    *,
+    image_format: ImageFormat,
+    quality: int | None,
+    parsed_clip: dict[str, float] | None,
+    scroll_x: float,
+    scroll_y: float,
+    full_page: bool,
+    viewport: Any,
+    scale: float,
+    max_full_page_height: float,
+) -> tuple[dict[str, Any], dict[str, float] | None]:
+    params: dict[str, Any] = {"format": image_format, "fromSurface": True}
+    if image_format == "jpeg":
+        params["quality"] = int(quality if quality is not None else 85)
+
+    effective_clip: dict[str, float] | None = None
+    if parsed_clip is not None:
+        effective_clip = {
+            "x": round(parsed_clip["x"] + scroll_x, 2),
+            "y": round(parsed_clip["y"] + scroll_y, 2),
+            "width": parsed_clip["width"],
+            "height": parsed_clip["height"],
+            "scale": float(scale),
+        }
+        params["clip"] = effective_clip
+    elif full_page:
+        content_w = max(1.0, viewport.content_width or viewport.width or 1280.0)
+        content_h = min(float(max_full_page_height), max(1.0, viewport.content_height or viewport.height or 860.0))
+        effective_clip = {"x": 0.0, "y": 0.0, "width": content_w, "height": content_h, "scale": float(scale)}
+        params["clip"] = effective_clip
+        params["captureBeyondViewport"] = True
+    return params, effective_clip
+
+
+async def _send_capture_with_retry(
+    session: RawCdpSession,
+    params: dict[str, Any],
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    probe_timeout = min(4.0, float(timeout)) if float(timeout) > 5.0 else float(timeout)
+    try:
+        try:
+            return await session.send("Page.captureScreenshot", params, session_id=session.sid, timeout=probe_timeout)
+        except ActionTimeoutError:
+            if float(timeout) <= probe_timeout:
+                raise
+            with suppress(Exception):
+                await session.activate_tab()
+            await asyncio.sleep(0.15)
+            retry_timeout = max(2.0, min(4.0, float(timeout) - probe_timeout))
+            return await session.send("Page.captureScreenshot", params, session_id=session.sid, timeout=retry_timeout)
+    except ActionTimeoutError as exc:
+        raise ActionTimeoutError(
+            "Page.captureScreenshot timed out (browser window may be minimized or occluded; "
+            "run `oone-browser show` to wake the compositor or use `oone-browser read` for text).",
+            details={**exc.details, "hint": "window_occluded_or_inactive"},
+        ) from exc
+    except OoneBrowserError as exc:
+        raise OoneBrowserError(
+            ErrorCode.SCREENSHOT_FAILED,
+            f"Page.captureScreenshot failed: {exc.message}",
+            details=exc.details,
+            recoverable=True,
+        ) from exc
+
+
 async def capture_screenshot(
     session: RawCdpSession,
     screenshots_dir: Path,
@@ -185,96 +253,34 @@ async def capture_screenshot(
 
     clk = clock or DEFAULT_CLOCK
     viewport = await read_viewport_metrics(session)
-    scroll_x, scroll_y = (0.0, 0.0)
-    if parsed_clip is not None and not document_coords:
-        scroll_x, scroll_y = await _read_scroll_offsets(session, timeout=min(2.0, timeout))
-
-    params: dict[str, Any] = {
-        "format": image_format,
-        "fromSurface": True,
-    }
-    if image_format == "jpeg":
-        params["quality"] = int(quality if quality is not None else 85)
-
-    effective_clip: dict[str, float] | None = None
-    if parsed_clip is not None:
-        # Align viewport CSS clip coords with CDP's document-origin clip coordinates on scrolled pages.
-        effective_clip = {
-            "x": round(parsed_clip["x"] + scroll_x, 2),
-            "y": round(parsed_clip["y"] + scroll_y, 2),
-            "width": parsed_clip["width"],
-            "height": parsed_clip["height"],
-            "scale": float(scale),
-        }
-        params["clip"] = effective_clip
-    elif full_page:
-        content_w = max(1.0, viewport.content_width or viewport.width or 1280.0)
-        content_h = min(
-            float(max_full_page_height),
-            max(1.0, viewport.content_height or viewport.height or 860.0),
-        )
-        effective_clip = {
-            "x": 0.0,
-            "y": 0.0,
-            "width": content_w,
-            "height": content_h,
-            "scale": float(scale),
-        }
-        params["clip"] = effective_clip
-        params["captureBeyondViewport"] = True
-
-    # Two-stage compositor recovery: if an inactive/occluded tab stalls initial capture,
-    # activate the tab target once and retry before failing fast with an actionable hint.
-    probe_timeout = min(4.0, float(timeout)) if float(timeout) > 5.0 else float(timeout)
-    try:
-        try:
-            reply = await session.send(
-                "Page.captureScreenshot",
-                params,
-                session_id=session.sid,
-                timeout=probe_timeout,
-            )
-        except ActionTimeoutError:
-            if float(timeout) <= probe_timeout:
-                raise
-            with suppress(Exception):
-                await session.activate_tab()
-            await asyncio.sleep(0.15)
-            retry_timeout = max(2.0, min(4.0, float(timeout) - probe_timeout))
-            reply = await session.send(
-                "Page.captureScreenshot",
-                params,
-                session_id=session.sid,
-                timeout=retry_timeout,
-            )
-    except ActionTimeoutError as exc:
-        raise ActionTimeoutError(
-            "Page.captureScreenshot timed out (browser window may be minimized or occluded; "
-            "run `oone-browser show` to wake the compositor or use `oone-browser read` for text).",
-            details={**exc.details, "hint": "window_occluded_or_inactive"},
-        ) from exc
-    except OoneBrowserError as exc:
-        raise OoneBrowserError(
-            ErrorCode.SCREENSHOT_FAILED,
-            f"Page.captureScreenshot failed: {exc.message}",
-            details=exc.details,
-            recoverable=True,
-        ) from exc
+    scroll_x, scroll_y = (
+        await _read_scroll_offsets(session, timeout=min(2.0, timeout))
+        if (parsed_clip is not None and not document_coords)
+        else (0.0, 0.0)
+    )
+    params, effective_clip = _build_capture_params(
+        image_format=image_format,
+        quality=quality,
+        parsed_clip=parsed_clip,
+        scroll_x=scroll_x,
+        scroll_y=scroll_y,
+        full_page=full_page,
+        viewport=viewport,
+        scale=scale,
+        max_full_page_height=max_full_page_height,
+    )
+    reply = await _send_capture_with_retry(session, params, timeout=timeout)
 
     b64_data = reply.get("data")
     if not isinstance(b64_data, str) or not b64_data:
         raise OoneBrowserError(
-            ErrorCode.SCREENSHOT_FAILED,
-            "Page.captureScreenshot returned empty image data.",
-            recoverable=True,
+            ErrorCode.SCREENSHOT_FAILED, "Page.captureScreenshot returned empty image data.", recoverable=True
         )
     try:
         raw_bytes = base64.b64decode(b64_data)
     except (ValueError, TypeError) as exc:
         raise OoneBrowserError(
-            ErrorCode.SCREENSHOT_FAILED,
-            f"Failed to decode screenshot base64 payload: {exc}",
-            recoverable=True,
+            ErrorCode.SCREENSHOT_FAILED, f"Failed to decode screenshot base64 payload: {exc}", recoverable=True
         ) from exc
 
     now_utc = ensure_utc(clk.now())
@@ -283,17 +289,11 @@ async def capture_screenshot(
         dest = Path(out_path).expanduser().resolve()
         prune_dir = None
     else:
-        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
-        dest = (Path(screenshots_dir).resolve() / f"shot_{stamp}_{uuid4().hex[:8]}.{ext}")
+        dest = Path(screenshots_dir).resolve() / f"shot_{now_utc.strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}.{ext}"
         prune_dir = Path(screenshots_dir).resolve()
 
     await asyncio.to_thread(
-        _write_bytes_sync,
-        dest,
-        raw_bytes,
-        prune_dir=prune_dir,
-        max_files=retention_max_files,
-        max_total_bytes=retention_max_bytes,
+        _write_bytes_sync, dest, raw_bytes, prune_dir=prune_dir, max_files=retention_max_files, max_total_bytes=retention_max_bytes
     )
 
     img_w, img_h = inspect_image_dimensions(raw_bytes, image_format)

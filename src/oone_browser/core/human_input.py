@@ -475,6 +475,59 @@ class HumanInput:
         await self._pause(gauss_delay(0.03, 0.08, rng=self._rng))
         await self.press_key("Backspace", focus=False)
 
+    async def _type_ascii_run(
+        self,
+        run: str,
+        *,
+        rng: Any,
+        chars_since_breath: int,
+        next_breath_at: int,
+    ) -> tuple[int, int, int]:
+        punct_pause_chars = frozenset(",.?!;:，。？！；：")
+        segs = 0
+        for ch in run:
+            await self._check_control()
+            await self.press_key(ch, focus=False)
+            if ch in punct_pause_chars:
+                await self._pause(gauss_delay(0.06, 0.17, rng=self._rng))
+            elif ch == " ":
+                await self._pause(gauss_delay(0.028, 0.075, rng=self._rng))
+            else:
+                await self._pause(gauss_delay(0.018, 0.058, rng=self._rng))
+            segs += 1
+            chars_since_breath += 1
+            if chars_since_breath >= next_breath_at:
+                await self._pause(gauss_delay(0.22, 0.55, rng=self._rng))
+                chars_since_breath = 0
+                next_breath_at = rng.randint(75, 115)
+        return segs, chars_since_breath, next_breath_at
+
+    async def _type_ime_run(
+        self,
+        run: str,
+        *,
+        rng: Any,
+        chars_since_breath: int,
+        next_breath_at: int,
+    ) -> tuple[int, int, int]:
+        segs = 0
+        idx = 0
+        while idx < len(run):
+            await self._check_control()
+            step = min(len(run) - idx, rng.randint(2, 5))
+            await self._dispatch_input("Input.insertText", {"text": run[idx : idx + step]})
+            idx += step
+            segs += 1
+            chars_since_breath += step
+            await self._pause(gauss_delay(0.042, 0.105, rng=self._rng))
+            if idx < len(run) and chars_since_breath >= next_breath_at:
+                await self._pause(gauss_delay(0.22, 0.58, rng=self._rng))
+                chars_since_breath = 0
+                next_breath_at = rng.randint(75, 115)
+            elif idx < len(run) and rng.random() < 0.05:
+                await self._pause(gauss_delay(0.12, 0.28, rng=self._rng))
+        return segs, chars_since_breath, next_breath_at
+
     async def type_text(
         self,
         text: str,
@@ -499,7 +552,6 @@ class HumanInput:
                 await self._pause(gauss_delay(0.025, 0.06, rng=self._rng))
 
             prev_kind: str | None = None
-            punct_pause_chars = frozenset(",.?!;:，。？！；：")
             for kind, run in segment_text_runs(content):
                 await self._check_control()
                 # Subtle natural hesitation when switching between ASCII and CJK/IME runs.
@@ -513,38 +565,15 @@ class HumanInput:
                     seg_count += 1
                     chars_since_breath += 1
                 elif kind == "ascii":
-                    for ch in run:
-                        await self._check_control()
-                        await self.press_key(ch, focus=False)
-                        if ch in punct_pause_chars:
-                            await self._pause(gauss_delay(0.06, 0.17, rng=self._rng))
-                        elif ch == " ":
-                            await self._pause(gauss_delay(0.028, 0.075, rng=self._rng))
-                        else:
-                            await self._pause(gauss_delay(0.018, 0.058, rng=self._rng))
-                        seg_count += 1
-                        chars_since_breath += 1
-                        if chars_since_breath >= next_breath_at:
-                            await self._pause(gauss_delay(0.22, 0.55, rng=self._rng))
-                            chars_since_breath = 0
-                            next_breath_at = r.randint(75, 115)
+                    segs, chars_since_breath, next_breath_at = await self._type_ascii_run(
+                        run, rng=r, chars_since_breath=chars_since_breath, next_breath_at=next_breath_at
+                    )
+                    seg_count += segs
                 else:
-                    idx = 0
-                    while idx < len(run):
-                        await self._check_control()
-                        step = min(len(run) - idx, r.randint(2, 5))
-                        chunk = run[idx : idx + step]
-                        await self._dispatch_input("Input.insertText", {"text": chunk})
-                        idx += step
-                        seg_count += 1
-                        chars_since_breath += step
-                        await self._pause(gauss_delay(0.042, 0.105, rng=self._rng))
-                        if idx < len(run) and chars_since_breath >= next_breath_at:
-                            await self._pause(gauss_delay(0.22, 0.58, rng=self._rng))
-                            chars_since_breath = 0
-                            next_breath_at = r.randint(75, 115)
-                        elif idx < len(run) and r.random() < 0.05:
-                            await self._pause(gauss_delay(0.12, 0.28, rng=self._rng))
+                    segs, chars_since_breath, next_breath_at = await self._type_ime_run(
+                        run, rng=r, chars_since_breath=chars_since_breath, next_breath_at=next_breath_at
+                    )
+                    seg_count += segs
 
         return {"ok": True, "chars": len(content), "segments": seg_count}
 

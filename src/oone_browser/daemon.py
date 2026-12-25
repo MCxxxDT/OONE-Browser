@@ -20,7 +20,7 @@ import uuid
 
 from .command_registry import DAEMON_DISPATCHABLE_METHODS
 from .core.clock import DEFAULT_CLOCK, ensure_utc
-from .errors import BrowserConnectionError, ErrorCode
+from .errors import BrowserConnectionError, ErrorCode, OoneBrowserError
 from .models import CommandResponse, ErrorPayload
 from .paths import BrowserPaths
 from .platform import DaemonTransportKind, get_platform_adapter

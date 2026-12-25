@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import random
 
@@ -14,9 +15,30 @@ from oone_browser.paths import BrowserPaths
 from fake_cdp import FakeCdpBrowser, FakeCdpHub
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-e2e",
+        action="store_true",
+        default=False,
+        help="Run real headless Chromium E2E tests (also enabled by OONE_RUN_E2E=1).",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    env_flag = os.environ.get("OONE_RUN_E2E", "").strip().lower() in {"1", "true", "yes", "on"}
+    if config.getoption("--run-e2e") or env_flag:
+        return
+    skip_e2e = pytest.mark.skip(reason="real Chrome E2E test skipped by default (pass --run-e2e or OONE_RUN_E2E=1)")
+    for item in items:
+        if "e2e" in item.keywords:
+            item.add_marker(skip_e2e)
+
+
 @pytest.fixture(autouse=True)
-def _stub_os_window_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stub_os_window_probes(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep all unit tests 100% offline with zero OS netstat/Win32/ps window probes."""
+    if request.node.get_closest_marker("e2e") is not None:
+        return
     monkeypatch.setattr(window_host_mod, "query_win32_window_visibility", lambda _port: "visible_unfocused")
     monkeypatch.setattr(window_host_mod, "count_browser_windows", lambda _port: 1)
     monkeypatch.setattr(window_host_mod, "bring_win32_browser_to_front", lambda _port: (True, [1001]))

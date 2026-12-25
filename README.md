@@ -20,7 +20,7 @@
   - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），支持浏览器热连接复用与断连自愈，并采用 Windows 零子进程原生端口探测，显著降低步间延迟并消除控制台闪现；
   - `recipe`：高频固定流程 0 Token 语义配方回放（严格显式调用 + 前置网址/锚点门禁防误用于非固定任务 + 改版自动停手附带最新快照交回 AI 自愈 + 人工接管交回默认转交 AI 复核绝不盲跑旧计划）。
 - **原生零 DOM 注入覆盖层、防自看隐身、一碰即停、前台双击 `Esc` 急停与零 Token 无缝等待**：
-  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认系统级排除出屏幕采集流防止视觉模型自看误认，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件；
+  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认系统级排除出屏幕采集流防止视觉模型自看误认，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件（Linux 端当前自动优雅降级，不渲染原生 OS 覆盖层与点击接管，核心 CDP/CLI/MCP/守护功能完整可用）；
   - 物理鼠标点击浏览器页面（一碰即停）、前台受控窗口内 0.8 秒双击 `Esc` 急停或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。
 - **程序目录 100% 只读**：所有运行态状态库（SQLite WAL）、截图与独立浏览器配置目录统一落盘至系统用户数据区（Windows 为 `%LOCALAPPDATA%\oone-browser\`，macOS 为 `~/Library/Application Support/oone-browser/`，Linux 为 `~/.local/share/oone-browser/`，均可通过 `--data-dir` 或 `OONE_BROWSER_DATA_DIR` 覆盖）。
 
@@ -128,13 +128,17 @@ for root in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
 done
 ```
 
-## 运行离线单元测试
+## 运行测试（离线单测 & 可选真实 Chrome E2E）
 
 ```bash
-uv run pytest -q -s
+# 默认 100% 离线单元测试（无需联网、不启动真实浏览器）
+uv run --extra mcp pytest -q -s
+
+# 可选：在本机已安装 Chrome/Chromium 时运行真实无头 E2E 冒烟套件
+OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/
 ```
 
-全部测试均基于本地内存模拟 CDP 通道、`FakeClock` 与临时目录运行，不访问外网、不启动真实浏览器、不写入系统真实用户数据目录。
+默认测试均基于本地内存模拟 CDP 通道、`FakeClock` 与临时目录运行，不访问外网、不启动真实浏览器、不写入系统真实用户数据目录；真实无头 Chrome E2E 默认跳过，仅在显式设置 `OONE_RUN_E2E=1` 或 `--run-e2e` 时运行。
 
 ## 演进路线图、防风控文档与公开评测
 
