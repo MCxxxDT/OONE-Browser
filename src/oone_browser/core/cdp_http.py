@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import suppress
 import inspect
+import os
+from pathlib import Path
+import socket
+import sys
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 import websockets
@@ -61,18 +68,109 @@ async def default_ws_connect(ws_url: str, timeout: float) -> CdpWebSocket:
     return await websockets.connect(ws_url, **kwargs)
 
 
+def _default_devtools_active_port_paths() -> list[Path]:
+    """Return standard Chromium user-data `DevToolsActivePort` paths for the current OS."""
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        if not local_app:
+            return []
+        root = Path(local_app)
+        return [
+            root / "Google" / "Chrome" / "User Data" / "DevToolsActivePort",
+            root / "Google" / "Chrome Beta" / "User Data" / "DevToolsActivePort",
+            root / "Google" / "Chrome SxS" / "User Data" / "DevToolsActivePort",
+            root / "Microsoft" / "Edge" / "User Data" / "DevToolsActivePort",
+            root / "BraveSoftware" / "Brave-Browser" / "User Data" / "DevToolsActivePort",
+        ]
+    home = Path.home()
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+        return [
+            base / "Google" / "Chrome" / "DevToolsActivePort",
+            base / "Google" / "Chrome Beta" / "DevToolsActivePort",
+            base / "Google" / "Chrome Canary" / "DevToolsActivePort",
+            base / "Microsoft Edge" / "DevToolsActivePort",
+            base / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+        ]
+    cfg = home / ".config"
+    return [
+        cfg / "google-chrome" / "DevToolsActivePort",
+        cfg / "chromium" / "DevToolsActivePort",
+        cfg / "microsoft-edge" / "DevToolsActivePort",
+        cfg / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+    ]
+
+
+def _is_loopback_port_listening(host: str, port: int, timeout: float = 0.4) -> bool:
+    connect_host = "127.0.0.1" if host in {"localhost", "127.0.0.1", ""} else host
+    try:
+        with socket.create_connection((connect_host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def discover_devtools_active_port_ws_url(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    candidate_paths: Sequence[Path] | None = None,
+    check_socket: bool = True,
+) -> str | None:
+    """Resolve `ws://127.0.0.1:<port>/devtools/browser/...` from `DevToolsActivePort` files."""
+    if port <= 0:
+        return None
+    paths = list(candidate_paths) if candidate_paths is not None else _default_devtools_active_port_paths()
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        except OSError:
+            continue
+        if len(lines) < 2:
+            continue
+        with suppress(ValueError):
+            file_port = int(lines[0])
+            ws_path = lines[1]
+            if file_port == port and ws_path.startswith("/devtools/browser/"):
+                if check_socket and not _is_loopback_port_listening(host, port):
+                    return None
+                return f"ws://127.0.0.1:{port}{ws_path}"
+    return None
+
+
+def _try_active_port_fallback(cdp_http: str) -> dict[str, Any] | None:
+    parsed = urlsplit(cdp_http)
+    host = (parsed.hostname or "").lower()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    ws_url = discover_devtools_active_port_ws_url(port, host=host)
+    if not ws_url:
+        return None
+    return {"webSocketDebuggerUrl": ws_url, "source": "devtools_active_port"}
+
+
 async def discover_cdp_version(
     cdp_http: str = "http://127.0.0.1:9222",
     *,
     timeout: float = 2.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Query `/json/version` bypassing all system HTTP_PROXY/HTTPS_PROXY variables."""
+    """Query `/json/version` (bypassing proxies), falling back to `DevToolsActivePort` on HTTP 404."""
     version_url = f"{cdp_http.rstrip('/')}/json/version"
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(trust_env=False, timeout=timeout)
     try:
         response = await client.get(version_url, timeout=timeout)
+        if response.status_code == 404:
+            fallback = _try_active_port_fallback(cdp_http)
+            if fallback is not None:
+                return fallback
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict) or not payload.get("webSocketDebuggerUrl"):

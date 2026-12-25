@@ -252,6 +252,8 @@ class RawCdpSession:
             target_ws_url = ws_url
             if not target_ws_url and self._cdp_http.startswith("pipe://"):
                 target_ws_url = self._cdp_http
+            ws_timeout = timeout
+            from_active_port = False
             if not target_ws_url:
                 ver = await discover_cdp_version(
                     self._cdp_http,
@@ -259,12 +261,22 @@ class RawCdpSession:
                     http_client=self._http_client,
                 )
                 target_ws_url = str(ver["webSocketDebuggerUrl"])
+                if ver.get("source") == "devtools_active_port":
+                    # Chrome's chrome://inspect/#remote-debugging toggle holds the WS handshake
+                    # open until the user clicks Allow in the browser prompt.
+                    from_active_port = True
+                    ws_timeout = max(timeout, 60.0)
 
             try:
-                self._ws = await self._ws_factory(target_ws_url, timeout)
+                self._ws = await self._ws_factory(target_ws_url, ws_timeout)
             except Exception as exc:
+                hint = (
+                    " (If Chrome shows an 'Allow remote debugging?' dialog, click Allow and retry.)"
+                    if from_active_port and isinstance(exc, TimeoutError)
+                    else ""
+                )
                 raise BrowserConnectionError(
-                    f"Failed to connect CDP WebSocket: {type(exc).__name__}: {exc}",
+                    f"Failed to connect CDP WebSocket: {type(exc).__name__}: {exc}{hint}",
                     code=ErrorCode.CDP_CONNECTION_FAILED,
                 ) from exc
 
