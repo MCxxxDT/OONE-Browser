@@ -338,7 +338,9 @@ async def execute_session_start(
         target.ownership = "managed"
         target.owned_pids = owned_pids
 
-    async with mgr.make_session(target.cdp_http) as session:
+    async with mgr.browser_session(
+        profile=profile, cdp_http=target.cdp_http, cdp_port=target.cdp_port
+    ) as session:
         target_id, navigated, previous_url = await _attach_and_navigate_start_tab(
             mgr,
             session,
@@ -465,76 +467,71 @@ async def execute_session_navigate(
 ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
     """Navigate bound tab (or a guarded new tab) with tiered readiness & partial rendered fallback."""
     import asyncio
-    from contextlib import suppress
     from .core.redaction import redact_url
 
     clean_url = str(url or "").strip()
     if not clean_url:
         raise InvalidArgsError("Navigation URL must be non-empty.")
 
-    store, _state, host, session, ownership = await mgr.open_attached_session(
-        profile=profile, cdp_http=cdp_http, port=port
-    )
-    session.set_dialog_policy(dialog_policy or "dismiss")
-    with suppress(Exception):
-        await session.retain_page_domain()
-    lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
-    try:
-        previous_url = ""
-        if new_tab:
-            pages_before = await session.get_page_targets()
-            mgr._assert_url_new_tab_allowed(
-                pages_before, allow_url_new_tab=allow_url_new_tab, command="navigate"
+    async with mgr.attached_session(
+        profile=profile, cdp_http=cdp_http, port=port, dialog_policy=dialog_policy
+    ) as (store, _state, host, session, ownership):
+        lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
+        try:
+            previous_url = ""
+            if new_tab:
+                pages_before = await session.get_page_targets()
+                mgr._assert_url_new_tab_allowed(
+                    pages_before, allow_url_new_tab=allow_url_new_tab, command="navigate"
+                )
+                new_tid = await session.open_tab(clean_url, background=True)
+                store.update_session(active_target_id=new_tid)
+            else:
+                previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
+                await session.navigate(clean_url)
+            store.clear_snapshot()
+            commit_info = await wait_for_navigation_commit(
+                session,
+                expected_url=clean_url,
+                previous_url=previous_url,
+                timeout=max(0.2, float(wait_timeout)),
+                wait_until=wait_until,
+                clock=mgr._clock,
             )
-            new_tid = await session.open_tab(clean_url, background=True)
-            store.update_session(active_target_id=new_tid)
-        else:
-            previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-            await session.navigate(clean_url)
-        store.clear_snapshot()
-        commit_info = await wait_for_navigation_commit(
-            session,
-            expected_url=clean_url,
-            previous_url=previous_url,
-            timeout=max(0.2, float(wait_timeout)),
-            wait_until=wait_until,
-            clock=mgr._clock,
-        )
-        _raise_if_nav_commit_failed(clean_url, commit_info, wait_timeout)
-        if wait_seconds > 0:
-            await asyncio.sleep(float(wait_seconds))
-        page_info = await read_sanitized_page_info(session)
-        visibility = await host.async_get_window_visibility_state(session=session)
-        page_tab_count, window_count = await mgr.collect_runtime_counts(session, host)
-        dialogs_handled = session.consume_handled_dialogs()
-        mw_fallback = session.consume_main_world_fallback_flag()
-        is_partial = bool(commit_info.get("partial"))
-        payload_out: dict[str, Any] = {
-            "target_id": session.tab_id,
-            "requested_url": redact_url(clean_url),
-            "new_tab": bool(new_tab),
-            "committed": True,
-            "partial": is_partial,
-            "completion_status": str(commit_info.get("status") or "complete"),
-            "wait_until": str(wait_until or "auto"),
-            "ready_state": str(commit_info.get("ready_state") or "complete"),
-            "navigation_elapsed_seconds": commit_info["elapsed_seconds"],
-            "page_tab_count": page_tab_count,
-            "window_count": window_count,
-            **page_info,
-        }
-        if commit_info.get("rendered_evidence"):
-            payload_out["rendered_evidence"] = commit_info["rendered_evidence"]
-        if dialogs_handled:
-            payload_out["dialogs_handled"] = dialogs_handled
-            payload_out["_dialogs_handled"] = dialogs_handled
-        if mw_fallback:
-            payload_out["main_world_fallback"] = True
-            payload_out["_main_world_fallback"] = True
-        return (payload_out, visibility, ownership)
-    finally:
-        store.release_suppression_lease(lease, trailing_seconds=quiet_tail_seconds)
-        await session.close()
+            _raise_if_nav_commit_failed(clean_url, commit_info, wait_timeout)
+            if wait_seconds > 0:
+                await asyncio.sleep(float(wait_seconds))
+            page_info = await read_sanitized_page_info(session)
+            visibility = await host.async_get_window_visibility_state(session=session)
+            page_tab_count, window_count = await mgr.collect_runtime_counts(session, host)
+            dialogs_handled = session.consume_handled_dialogs()
+            mw_fallback = session.consume_main_world_fallback_flag()
+            is_partial = bool(commit_info.get("partial"))
+            payload_out: dict[str, Any] = {
+                "target_id": session.tab_id,
+                "requested_url": redact_url(clean_url),
+                "new_tab": bool(new_tab),
+                "committed": True,
+                "partial": is_partial,
+                "completion_status": str(commit_info.get("status") or "complete"),
+                "wait_until": str(wait_until or "auto"),
+                "ready_state": str(commit_info.get("ready_state") or "complete"),
+                "navigation_elapsed_seconds": commit_info["elapsed_seconds"],
+                "page_tab_count": page_tab_count,
+                "window_count": window_count,
+                **page_info,
+            }
+            if commit_info.get("rendered_evidence"):
+                payload_out["rendered_evidence"] = commit_info["rendered_evidence"]
+            if dialogs_handled:
+                payload_out["dialogs_handled"] = dialogs_handled
+                payload_out["_dialogs_handled"] = dialogs_handled
+            if mw_fallback:
+                payload_out["main_world_fallback"] = True
+                payload_out["_main_world_fallback"] = True
+            return (payload_out, visibility, ownership)
+        finally:
+            store.release_suppression_lease(lease, trailing_seconds=quiet_tail_seconds)
 
 
 async def execute_session_status(
@@ -592,7 +589,9 @@ async def execute_session_status(
         owned_pids=state.owned_pids if ownership == "managed" else (),
         launched_by_host=(ownership == "managed"),
     )
-    async with mgr.make_session(target_http) as session:
+    async with mgr.browser_session(
+        profile=profile, cdp_http=target_http, cdp_port=target_port
+    ) as session:
         pages = await session.get_page_targets()
         page_tab_count = len(pages)
         preferred = state.active_target_id if state.cdp_port == target_port else None

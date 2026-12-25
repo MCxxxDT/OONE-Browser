@@ -380,11 +380,51 @@ class SessionManager:
                 await self._http_client.aclose()
             self._http_client = None
 
-    def _is_warm_session_healthy(self, session: RawCdpSession) -> bool:
-        if not session.is_connected or not session.sid:
+    @staticmethod
+    def _is_warm_transport_alive(session: RawCdpSession) -> bool:
+        if not session.is_connected:
             return False
         reader = getattr(session, "_reader_task", None)
         return not (reader is not None and reader.done())
+
+    def _is_warm_session_healthy(self, session: RawCdpSession) -> bool:
+        return self._is_warm_transport_alive(session) and bool(session.sid)
+
+    @asynccontextmanager
+    async def browser_session(
+        self, *, profile: str, cdp_http: str, cdp_port: int
+    ) -> AsyncIterator[RawCdpSession]:
+        """Acquire a warm reusable CDP transport without requiring or mutating tab state."""
+        if not self._keep_warm_sessions:
+            async with self.make_session(cdp_http) as session:
+                yield session
+            return
+        entry = self._warm_sessions.get(profile)
+        if (
+            entry is not None
+            and entry.cdp_http == cdp_http
+            and entry.cdp_port == cdp_port
+            and self._is_warm_transport_alive(entry.session)
+        ):
+            session = entry.session
+        else:
+            if entry is not None:
+                await self.invalidate_warm_session(profile)
+            session = self.make_session(cdp_http)
+            await session.connect()
+            self._warm_sessions[profile] = _WarmSessionEntry(cdp_http, cdp_port, session, time.monotonic())
+        try:
+            yield session
+        except Exception as exc:
+            if isinstance(exc, BrowserConnectionError) or not self._is_warm_transport_alive(session):
+                await self.invalidate_warm_session(profile)
+            raise
+        else:
+            cur = self._warm_sessions.get(profile)
+            if cur is not None and cur.session is session and self._is_warm_transport_alive(session):
+                cur.last_used_mono = time.monotonic()
+            elif not self._is_warm_transport_alive(session):
+                await self.invalidate_warm_session(profile)
 
     async def _try_acquire_warm_session(
         self,
@@ -405,7 +445,7 @@ class SessionManager:
             and desired_http
             and entry.cdp_http == desired_http
             and entry.cdp_port == desired_port
-            and self._is_warm_session_healthy(entry.session)
+            and self._is_warm_transport_alive(entry.session)
         ):
             if entry is not None:
                 await self.invalidate_warm_session(profile)
@@ -413,12 +453,14 @@ class SessionManager:
 
         warm_session = entry.session
         preferred = state.active_target_id if state.cdp_port == desired_port else None
-        if preferred and warm_session.tab_id != preferred:
-            try:
+        try:
+            if preferred and warm_session.tab_id != preferred:
                 await warm_session.attach_target_id(preferred)
-            except (OoneBrowserError, OSError, TimeoutError):
-                await self.invalidate_warm_session(profile)
-                return None
+            elif not warm_session.sid:
+                await warm_session.ensure_single_tab(preferred_target_id=preferred, background=True)
+        except (OoneBrowserError, OSError, TimeoutError):
+            await self.invalidate_warm_session(profile)
+            return None
 
         ownership: OwnershipMode = (
             state.ownership
@@ -534,27 +576,18 @@ class SessionManager:
         port: int | None = None,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Explicitly bring the browser window & bound tab to foreground for user handoff."""
-        _store, _state, host, session, ownership = await self.open_attached_session(
-            profile=profile,
-            cdp_http=cdp_http,
-            port=port,
-        )
-        try:
+        async with self.attached_session(profile=profile, cdp_http=cdp_http, port=port) as (
+            _store, _state, host, session, ownership
+        ):
             res = await host.bring_to_front(session=session)
             visibility = await host.async_get_window_visibility_state(session=session)
             if visibility == "unknown" and res.get("ok"):
                 visibility = "visible_foreground"
             return (
-                {
-                    "shown": bool(res.get("ok")),
-                    "target_id": session.tab_id,
-                    "visibility": visibility,
-                },
+                {"shown": bool(res.get("ok")), "target_id": session.tab_id, "visibility": visibility},
                 visibility,
                 ownership,
             )
-        finally:
-            await session.close()
 
     async def stop(
         self,
@@ -575,17 +608,9 @@ class SessionManager:
         if not target_http or target_port <= 0:
             await self.invalidate_warm_session(profile)
             store.clear_session()
-            return (
-                {"closed": False, "detached": True, "reason": "not_running", "terminated_pids": []},
-                "unknown",
-                "none",
-            )
+            return ({"closed": False, "detached": True, "reason": "not_running", "terminated_pids": []}, "unknown", "none")
 
-        ownership: OwnershipMode = (
-            state.ownership
-            if state.cdp_port == target_port and state.ownership != "none"
-            else "external"
-        )
+        ownership: OwnershipMode = state.ownership if state.cdp_port == target_port and state.ownership != "none" else "external"
         host = self.make_window_host(
             profile=profile,
             cdp_http=target_http,
@@ -593,19 +618,21 @@ class SessionManager:
             launched_by_host=(ownership == "managed"),
         )
         session: RawCdpSession | None = None
-        if await self._is_cdp_reachable(target_http):
-            session = self.make_session(target_http)
-            with suppress(Exception):
-                await session.connect(timeout=2.0)
+        owns_temp = False
+        warm = self._warm_sessions.get(profile)
+        if ownership == "managed" or include_external:
+            if warm is not None and warm.cdp_http == target_http and warm.cdp_port == target_port and self._is_warm_transport_alive(warm.session):
+                session = warm.session
+            elif await self._is_cdp_reachable(target_http):
+                session = self.make_session(target_http)
+                owns_temp = True
+                with suppress(Exception):
+                    await session.connect(timeout=2.0)
 
         try:
-            shutdown_res = await host.shutdown(
-                session=session,
-                force=force,
-                include_external=include_external,
-            )
+            shutdown_res = await host.shutdown(session=session, force=force, include_external=include_external)
         finally:
-            if session is not None:
+            if owns_temp and session is not None:
                 with suppress(Exception):
                     await session.close()
 
@@ -646,7 +673,9 @@ class SessionManager:
             owned_pids=state.owned_pids if ownership == "managed" else (),
             launched_by_host=(ownership == "managed"),
         )
-        async with self.make_session(target_http) as session:
+        async with self.browser_session(
+            profile=profile, cdp_http=target_http, cdp_port=target_port
+        ) as session:
             targets = await session.get_page_targets()
             active_id = state.active_target_id if state.cdp_port == target_port else None
             tabs = [
@@ -691,7 +720,9 @@ class SessionManager:
             cdp_http=target_http,
             launched_by_host=(ownership == "managed"),
         )
-        async with self.make_session(target_http) as session:
+        async with self.browser_session(
+            profile=profile, cdp_http=target_http, cdp_port=target_port
+        ) as session:
             attached_id = await session.attach_target_id(target_id)
             # Wake Chrome's tab compositor inside the tab strip so subsequent screenshots/reads never stall.
             with suppress(Exception):

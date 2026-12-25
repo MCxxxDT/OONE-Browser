@@ -51,13 +51,14 @@ async def test_warm_cdp_session_reuses_websocket_and_heals_on_disconnect(
             start_res = await svc.start()
             assert start_res.ok is True
             before_warm = ws_open_count
+            assert before_warm == 1
 
-            # Three sequential commands over warm service must open ONLY ONE reusable WebSocket!
+            # Three sequential commands over warm service reuse the single WebSocket opened by start().
             r1 = await svc.snapshot()
             r2 = await svc.click(ref="@e1", fast=True)
             r3 = await svc.snapshot()
             assert r1.ok and r2.ok and r3.ok
-            assert ws_open_count == before_warm + 1
+            assert ws_open_count == before_warm
 
             # Simulate unexpected connection loss -> next command auto-heals seamlessly.
             warm_entry = svc._sessions._warm_sessions.get("default")
@@ -66,7 +67,7 @@ async def test_warm_cdp_session_reuses_websocket_and_heals_on_disconnect(
 
             r4 = await svc.snapshot()
             assert r4.ok is True
-            assert ws_open_count == before_warm + 2
+            assert ws_open_count == before_warm + 1
         finally:
             await svc.close()
 

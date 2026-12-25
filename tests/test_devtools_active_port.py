@@ -62,3 +62,129 @@ async def test_discover_cdp_version_does_not_fallback_for_non_loopback() -> None
             except Exception as exc:
                 assert "404" in str(exc)
             mocked.assert_not_called()
+
+
+async def test_warm_attach_lifecycle_opens_single_websocket(
+    isolated_paths: Path,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    from oone_browser.service import BrowserService
+
+    ws_open_count = 0
+    orig_ws_factory = cdp_hub.ws_factory
+
+    async def counting_ws_factory(ws_url: str, timeout: float):
+        nonlocal ws_open_count
+        ws_open_count += 1
+        return await orig_ws_factory(ws_url, timeout)
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=counting_ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=True,
+        )
+        try:
+            r_start = await svc.start(attach_only=True, port=9222)
+            assert r_start.ok is True
+            assert ws_open_count == 1
+
+            r_status = await svc.status()
+            r_tabs = await svc.tabs()
+            assert r_status.ok is True and r_tabs.ok is True
+            first_tid = r_tabs.data["tabs"][0]["target_id"]
+            r_sel = await svc.select_tab(first_tid)
+            r_nav = await svc.navigate("https://example.invalid/after")
+            r_snap = await svc.snapshot()
+            r_show = await svc.show()
+            assert all(r.ok for r in (r_sel, r_nav, r_snap, r_show))
+            assert ws_open_count == 1
+
+            # Detaching an external browser must not open a second WebSocket.
+            r_stop = await svc.stop()
+            assert r_stop.ok is True
+            assert r_stop.data["closed"] is False
+            assert r_stop.data["detached"] is True
+            assert ws_open_count == 1
+        finally:
+            await svc.close()
+
+
+async def test_warm_stop_external_without_cached_session_skips_connect(
+    isolated_paths: Path,
+    fake_clock,
+    cdp_hub,
+) -> None:
+    from oone_browser.service import BrowserService
+
+    ws_open_count = 0
+    orig_ws_factory = cdp_hub.ws_factory
+
+    async def counting_ws_factory(ws_url: str, timeout: float):
+        nonlocal ws_open_count
+        ws_open_count += 1
+        return await orig_ws_factory(ws_url, timeout)
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=counting_ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=True,
+        )
+        try:
+            store = svc._sessions.make_store("default")
+            store.update_session(cdp_http="http://127.0.0.1:9222", cdp_port=9222, ownership="external")
+            r_stop = await svc.stop()
+            assert r_stop.ok is True
+            assert r_stop.data["closed"] is False
+            assert r_stop.data["detached"] is True
+            assert ws_open_count == 0
+        finally:
+            await svc.close()
+
+
+async def test_warm_status_before_snapshot_reuses_transport(
+    isolated_paths: Path,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    from oone_browser.service import BrowserService
+
+    ws_open_count = 0
+    orig_ws_factory = cdp_hub.ws_factory
+
+    async def counting_ws_factory(ws_url: str, timeout: float):
+        nonlocal ws_open_count
+        ws_open_count += 1
+        return await orig_ws_factory(ws_url, timeout)
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=counting_ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=True,
+        )
+        try:
+            r_status = await svc.status(port=9222)
+            assert r_status.ok is True
+            assert r_status.data["running"] is True
+            assert ws_open_count == 1
+            store = svc._sessions.make_store("default")
+            store.update_session(cdp_http="http://127.0.0.1:9222", cdp_port=9222, ownership="external")
+            r_snap = await svc.snapshot()
+            assert r_snap.ok is True
+            assert ws_open_count == 1
+        finally:
+            await svc.close()

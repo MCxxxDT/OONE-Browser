@@ -233,44 +233,43 @@ class IoServiceMixin:
             parsed_modes = parse_watch_modes(modes)
             argv = parse_exec_argv(exec_cmd=exec_cmd, exec_json=exec_json)
             effective_max = 1 if once else max_events
-            store, _state, host, session, own = await self._sessions.open_attached_session(
+            async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
-            )
-            callback_results: list[dict[str, Any]] = []
+            ) as (store, _state, host, session, own):
+                callback_results: list[dict[str, Any]] = []
 
-            async def _handle_event(ev: WatchEvent) -> None:
-                if argv is not None:
-                    cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
-                    callback_results.append({"event_id": ev.event_id, **cb_res})
-                if on_event is not None:
-                    res = on_event(ev)
-                    if inspect.isawaitable(res):
-                        await res
+                async def _handle_event(ev: WatchEvent) -> None:
+                    if argv is not None:
+                        cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
+                        callback_results.append({"event_id": ev.event_id, **cb_res})
+                    if on_event is not None:
+                        res = on_event(ev)
+                        if inspect.isawaitable(res):
+                            await res
 
-            watcher = PageChangeWatcher(
-                session,
-                store,
-                profile=profile,
-                cdp_port=host.cdp_port,
-                modes=parsed_modes,
-                url_contains=url_contains,
-                min_bytes=min_bytes,
-                debounce_seconds=debounce_seconds,
-                min_interval_seconds=min_interval_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                quiet_tail_seconds=(
-                    self._quiet_tail_seconds if quiet_tail_seconds is None else float(quiet_tail_seconds)
-                ),
-                suppress_during_callback=suppress_during_callback,
-                on_event=_handle_event,
-                observer=self._observer,
-                control_gate=self._control_gate_for(store),
-                clock=self._clock,
-                sleep_fn=self._sleep_fn,
-            )
-            try:
+                watcher = PageChangeWatcher(
+                    session,
+                    store,
+                    profile=profile,
+                    cdp_port=host.cdp_port,
+                    modes=parsed_modes,
+                    url_contains=url_contains,
+                    min_bytes=min_bytes,
+                    debounce_seconds=debounce_seconds,
+                    min_interval_seconds=min_interval_seconds,
+                    poll_interval_seconds=poll_interval_seconds,
+                    quiet_tail_seconds=(
+                        self._quiet_tail_seconds if quiet_tail_seconds is None else float(quiet_tail_seconds)
+                    ),
+                    suppress_during_callback=suppress_during_callback,
+                    on_event=_handle_event,
+                    observer=self._observer,
+                    control_gate=self._control_gate_for(store),
+                    clock=self._clock,
+                    sleep_fn=self._sleep_fn,
+                )
                 vis = await host.async_get_window_visibility_state(session=session)
                 emitted = await watcher.run(max_events=effective_max)
                 return (
@@ -284,7 +283,5 @@ class IoServiceMixin:
                     0.0,
                     None,
                 )
-            finally:
-                await session.close()
 
         return await self._run_command(command="watch", profile=profile, use_lock=False, fn=_op)
