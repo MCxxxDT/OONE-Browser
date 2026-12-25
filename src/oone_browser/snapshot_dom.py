@@ -135,6 +135,98 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = r"""
     if (clickables.length >= 120) break;
   }
 
+  // Detect unlabeled icon-only close buttons in the top-right corner of visible modal dialogs.
+  const dialogRoots = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+  const closeGlyphRe = /^[×✕✖✖️xX]$/;
+  const scannedClose = new Set();
+  const tryPushClose = (el, dRect) => {
+    if (!el || scannedClose.has(el) || clickables.length >= 120) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 16 || r.height < 16 || r.width > 56 || r.height > 56) return;
+    if (r.right < dRect.left + dRect.width * 0.65 || r.top > dRect.top + dRect.height * 0.35) return;
+    if (!inVp(r) || !isTopmost(el, r)) return;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return;
+    const txt = String(el.textContent || '').trim();
+    const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+    const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
+    if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return;
+    if (txt && !closeGlyphRe.test(txt)) return;
+    if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && el.tagName.toLowerCase() !== 'svg') return;
+    scannedClose.add(el);
+    clickables.push({
+      role: 'button',
+      x: Math.round(r.left * 10) / 10,
+      y: Math.round(r.top * 10) / 10,
+      w: Math.round(r.width * 10) / 10,
+      h: Math.round(r.height * 10) / 10,
+      text: 'close (icon)',
+      disabled: false,
+    });
+  };
+  for (let d = 0; d < dialogRoots.length; d++) {
+    const dlg = dialogRoots[d];
+    const dRect = dlg.getBoundingClientRect();
+    if (dRect.width < 180 || dRect.height < 120 || !inVp(dRect)) continue;
+    const iconCands = dlg.querySelectorAll('button, [role="button"], svg, div, span');
+    for (let j = 0; j < Math.min(iconCands.length, 200); j++) {
+      tryPushClose(iconCands[j], dRect);
+    }
+  }
+  // Fallback for centered modal overlays without ARIA dialog roles:
+  // Pattern A: a fixed/absolute centered dialog container directly.
+  // Pattern B: a relative/static centered card wrapped by a full-viewport fixed/absolute backdrop.
+  const hasFullVpOverlayAncestor = (el) => {
+    let anc = el ? el.parentElement : null;
+    for (let k = 0; anc && anc !== document.body && k < 3; k++) {
+      const ast = window.getComputedStyle(anc);
+      const ar = anc.getBoundingClientRect();
+      const az = parseInt(ast ? ast.zIndex : '', 10);
+      if (
+        ast &&
+        (ast.position === 'fixed' || ast.position === 'absolute') &&
+        ar.width >= vw * 0.90 && ar.height >= vh * 0.85 &&
+        ((!Number.isNaN(az) && az >= 10) || anc.getAttribute('role') === 'presentation')
+      ) {
+        return true;
+      }
+      anc = anc.parentElement;
+    }
+    return false;
+  };
+  const centerTop = document.elementFromPoint(vw / 2, vh / 2);
+  let cur = centerTop;
+  let bestCard = null;
+  let bestRect = null;
+  for (let depth = 0; cur && cur !== document.body && depth < 14; depth++) {
+    const st = window.getComputedStyle(cur);
+    const cr = cur.getBoundingClientRect();
+    const isFullVp = cr.width >= vw * 0.92 && cr.height >= vh * 0.85;
+    const isDirectOverlay = Boolean(st && (st.position === 'fixed' || st.position === 'absolute'));
+    if (isDirectOverlay && isFullVp) {
+      break;
+    }
+    const isCardSize =
+      cr.width >= 260 && cr.width <= vw * 0.92 &&
+      cr.height >= 180 && cr.height <= vh * 0.92 &&
+      (cr.width * cr.height) >= (vw * vh * 0.14);
+    const isCentered =
+      Math.abs((cr.left + cr.width / 2) - vw / 2) <= vw * 0.16 &&
+      Math.abs((cr.top + cr.height / 2) - vh / 2) <= vh * 0.16;
+    if (isCardSize && isCentered && (isDirectOverlay || hasFullVpOverlayAncestor(cur))) {
+      bestCard = cur;
+      bestRect = cr;
+      if (isDirectOverlay) break;
+    }
+    cur = cur.parentElement;
+  }
+  if (bestCard && bestRect) {
+    const iconCands = bestCard.querySelectorAll('svg, [class*="close" i], button');
+    for (let j = 0; j < Math.min(iconCands.length, 60); j++) {
+      tryPushClose(iconCands[j], bestRect);
+    }
+  }
+
   return JSON.stringify({ clickables, cards });
 })()
 """

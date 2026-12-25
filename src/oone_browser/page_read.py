@@ -198,6 +198,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
   return JSON.stringify({
     url: location.href || '',
     title: document.title || '',
+    is_top: window === window.top,
     viewport_w: Math.round(vw),
     viewport_h: Math.round(vh),
     scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
@@ -249,13 +250,18 @@ async def read_page_text(
         .replace("__FULL_PAGE__", "true" if full_page else "false")
         .replace("__MAX_CHARS__", str(int(max_chars)))
     )
-    raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
     parsed: dict[str, Any] = {}
-    if isinstance(raw, str) and raw.startswith("{"):
-        with suppress(json.JSONDecodeError):
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                parsed = obj
+    for attempt in range(2):
+        raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
+        if isinstance(raw, str) and raw.startswith("{"):
+            with suppress(json.JSONDecodeError):
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    if obj.get("is_top") is False and attempt == 0:
+                        session._isolated_world_ids.clear()
+                        continue
+                    parsed = obj
+        break
 
     text_val = str(parsed.get("text") or "")
     if redact:

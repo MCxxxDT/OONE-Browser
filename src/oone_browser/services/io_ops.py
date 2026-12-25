@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Collection
 import inspect
 from typing import Any, Literal
@@ -186,16 +187,22 @@ class IoServiceMixin:
                 cdp_http=cdp_http,
                 port=port,
             ) as (_store, _state, host, session, own):
-                vis = await host.async_get_window_visibility_state(session=session)
-                data = await collect_page_logs(
-                    session,
-                    listen_seconds=listen_seconds,
-                    url_contains=url_contains,
-                    status_min=status_min,
-                    limit=limit,
-                    include_resources=include_resources,
-                    clock=self._clock,
+                vis, (page_count, win_count), data = await asyncio.gather(
+                    host.async_get_window_visibility_state(session=session),
+                    self._sessions.collect_runtime_counts(session, host),
+                    collect_page_logs(
+                        session,
+                        listen_seconds=listen_seconds,
+                        url_contains=url_contains,
+                        status_min=status_min,
+                        limit=limit,
+                        include_resources=include_resources,
+                        clock=self._clock,
+                    ),
                 )
+                data["page_tab_count"] = page_count
+                data["window_count"] = win_count
+                self._record_session_flags(data, session)
                 return data, vis, own, 0.0, None
 
         return await self._run_command(command="logs", profile=profile, use_lock=False, fn=_op)

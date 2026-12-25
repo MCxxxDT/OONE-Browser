@@ -273,6 +273,10 @@ async def evaluate_session_isolated(
         if not isinstance(result_obj, dict):
             return None
         if result_obj.get("subtype") == "error" or "exceptionDetails" in reply:
+            exc_text = str(reply.get("exceptionDetails") or "").lower()
+            if attempt == 0 and any(tok in exc_text for tok in ("cannot find context", "execution context")):
+                session._isolated_world_ids.clear()
+                continue
             return None
         return result_obj.get("value")
 

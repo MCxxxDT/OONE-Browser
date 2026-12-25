@@ -539,6 +539,7 @@ class RawCdpSession:
         self.is_reused_tab = True
         self._network_refcount = 0
         self._page_refcount = 0
+        self._isolated_world_ids.clear()
         self._notify_attached(self.sid)
         return clean_id
 
@@ -571,6 +572,7 @@ class RawCdpSession:
             self.is_reused_tab = True
             self._network_refcount = 0
             self._page_refcount = 0
+            self._isolated_world_ids.clear()
             self._notify_attached(self.sid)
             return self.tab_id
         return None
