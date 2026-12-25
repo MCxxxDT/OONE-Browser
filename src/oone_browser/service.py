@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 import random
 import time
 from typing import TYPE_CHECKING, Any
@@ -39,6 +40,7 @@ from .models import (
     WindowVisibilityState,
 )
 from .overlay import OverlayManager
+from .overlay.protocol import resolve_overlay_hold_seconds
 from .paths import BrowserPaths
 from .platform import ProfileProcessInfo, listening_pids_on_port
 from .recipes import RecipeStore
@@ -269,6 +271,11 @@ class BrowserService(
             ),
         )
 
+    def _is_profile_paused(self, profile: str) -> bool:
+        with suppress(Exception):
+            return self.get_store(profile).get_control_status().status == "paused"
+        return False
+
     async def _run_command(
         self,
         *,
@@ -286,7 +293,7 @@ class BrowserService(
         ownership: OwnershipMode = "none"
         resumed_from_pause = False
         leases_overlay = command in _AGENT_CONTROL_COMMANDS
-        if leases_overlay:
+        if leases_overlay and not self._is_profile_paused(profile):
             self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
         try:
             self._paths.ensure_profile_dirs(profile)
@@ -355,5 +362,7 @@ class BrowserService(
                 details={},
             )
         finally:
-            if leases_overlay:
-                self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
+            if leases_overlay and not self._is_profile_paused(profile):
+                self._overlay.notify_lease(
+                    profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds()
+                )

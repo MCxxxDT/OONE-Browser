@@ -43,9 +43,12 @@ async def test_watcher_debounce_merges_bursts_and_never_starves_on_short_poll(
     store = ProfileStateStore(isolated_paths.state_db_path("default"), profile="default", clock=fake_clock)
     events: list[WatchEvent] = []
 
+    poll_started = asyncio.Event()
+
     async def _fast_sleep(sec: float) -> None:
+        poll_started.set()
         fake_clock.advance(sec)
-        await asyncio.sleep(min(0.1, max(0.002, float(sec))))
+        await asyncio.sleep(min(0.2, max(0.002, float(sec))))
 
     async with cdp_hub.make_http_client() as client:
         async with RawCdpSession(
@@ -62,9 +65,9 @@ async def test_watcher_debounce_merges_bursts_and_never_starves_on_short_poll(
                 cdp_port=fake_browser.port,
                 modes=("nav", "title", "dom_digest", "network"),
                 min_bytes=16,
-                debounce_seconds=0.05,
+                debounce_seconds=0.16,
                 min_interval_seconds=0.0,
-                poll_interval_seconds=0.01,
+                poll_interval_seconds=0.05,
                 quiet_tail_seconds=0.0,
                 suppress_during_callback=False,
                 on_event=events.append,
@@ -73,7 +76,7 @@ async def test_watcher_debounce_merges_bursts_and_never_starves_on_short_poll(
             )
 
             async def _trigger_changes() -> None:
-                await asyncio.sleep(0.02)
+                await poll_started.wait()
                 # Mutate title + digest + send a WS control frame (ignored) + real data frame.
                 fake_browser.set_tab_state(title="(1) Updated", digest="1111222233334444")
                 fake_browser.push_event(
