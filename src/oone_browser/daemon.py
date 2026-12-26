@@ -403,8 +403,7 @@ class ProfileDaemonServer:
                 },
             }
         safe_params = dict(params)
-        if "profile" in safe_params:
-            safe_params["profile"] = self._profile
+        safe_params["profile"] = self._profile
 
         inflight = self._inflight_replies.get(req_id) if req_id else None
         if inflight is not None:

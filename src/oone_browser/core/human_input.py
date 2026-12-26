@@ -40,6 +40,7 @@ _SPECIAL_KEYS: dict[str, tuple[str, int, str]] = {
     "PageDown": ("PageDown", 34, ""),
     "Space": ("Space", 32, " "),
 }
+_SPECIAL_KEYS_LOWER: dict[str, str] = {k.lower(): k for k in _SPECIAL_KEYS}
 
 _PUNCT_KEYS: dict[str, tuple[str, int]] = {
     " ": ("Space", 32),
@@ -117,9 +118,10 @@ def is_fast_mode(fast_mode: bool | None = None) -> bool:
 
 def resolve_key_spec(key: str) -> tuple[str, str, int, str, bool]:
     """Resolve a key name or single character to `(key, code, vk, text, auto_shift)`."""
-    if key in _SPECIAL_KEYS:
-        code, vk, txt = _SPECIAL_KEYS[key]
-        key_name = " " if key == "Space" else key
+    canonical = key if key in _SPECIAL_KEYS else _SPECIAL_KEYS_LOWER.get(key.lower())
+    if canonical is not None:
+        code, vk, txt = _SPECIAL_KEYS[canonical]
+        key_name = " " if canonical == "Space" else canonical
         return key_name, code, vk, txt, False
     if len(key) == 1:
         if "a" <= key <= "z":

@@ -116,7 +116,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
                 help="Disable OS-native visual overlay on start",
             ),
         ),
-        mcp_params=("profile", "url", "port", "attach_only", "managed_only", "new_tab", "allow_url_new_tab", "overlay"),
+        mcp_params=("profile", "url", "port", "attach_only", "managed_only", "wait_timeout", "new_tab", "allow_url_new_tab", "overlay"),
     ),
     CommandSpec(
         service_method="status",
@@ -538,7 +538,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             CliArgSpec(("--text-template",), param="text_template", default=None, has_default=True, help="Updated text_template"),
             CliArgSpec(("--url-pattern",), param="url_pattern", default=None, has_default=True, help="Updated url_pattern"),
         ),
-        mcp_params=("name", "step_index", "anchor", "label", "text_template", "url_pattern", "profile"),
+        mcp_params=("name", "step_index", "anchor", "label", "text_template", "url_pattern", "irreversible", "profile"),
         mcp_type_overrides=(("anchor", "dict_or_none"),),
     ),
     CommandSpec(

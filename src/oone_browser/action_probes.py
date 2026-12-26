@@ -161,11 +161,25 @@ _ACTIVE_INPUT_PROBE_JS = r"""
 (() => {
   let el = document.activeElement;
   let depth = 0;
-  while (el && el.shadowRoot && el.shadowRoot.activeElement && depth < 6) {
-    const inner = el.shadowRoot.activeElement;
-    if (!inner || inner === el) break;
-    el = inner;
-    depth++;
+  while (el && depth < 6) {
+    if (el.shadowRoot && el.shadowRoot.activeElement && el.shadowRoot.activeElement !== el) {
+      el = el.shadowRoot.activeElement;
+      depth++;
+      continue;
+    }
+    if (String(el.tagName || '').toUpperCase() === 'IFRAME') {
+      try {
+        const innerDoc = el.contentDocument;
+        if (innerDoc && innerDoc.activeElement) {
+          el = innerDoc.activeElement;
+          depth++;
+          continue;
+        }
+      } catch (_e) {
+        return JSON.stringify({ kind: 'oone_input_state', probed: false });
+      }
+    }
+    break;
   }
   if (!el) {
     return JSON.stringify({ kind: 'oone_input_state', probed: true, editable: false, disabled: false, tag: '', input_type: '', value_length: 0 });

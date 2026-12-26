@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .core.window_host import validate_chrome_start_url
 from .errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, InvalidArgsError
 from .models import OwnershipMode, ProfileState, WindowVisibilityState
 from .page_meta import (
@@ -291,9 +292,14 @@ async def execute_session_start(
     """Execute Scheme A start workflow cleanly on `SessionManager`."""
     if attach_only and managed_only:
         raise InvalidArgsError("Cannot specify both --attach and --managed.")
+    if url is not None and str(url).strip():
+        url = validate_chrome_start_url(url)
 
     store = mgr.make_store(profile)
     state = store.load_state()
+    if state.control_status == "aborted":
+        store.set_control_status("running", reason="")
+        state = store.load_state()
     profile_dir = mgr._paths.chrome_profile_dir(profile)
 
     if explicit_http is not None and explicit_port is not None:
@@ -472,6 +478,7 @@ async def execute_session_navigate(
     clean_url = str(url or "").strip()
     if not clean_url:
         raise InvalidArgsError("Navigation URL must be non-empty.")
+    clean_url = validate_chrome_start_url(clean_url)
 
     async with mgr.attached_session(
         profile=profile, cdp_http=cdp_http, port=port, dialog_policy=dialog_policy

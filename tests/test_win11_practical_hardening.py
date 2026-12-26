@@ -1,0 +1,482 @@
+"""Regression tests for practical Windows 11 & core-loop hardening fixes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from oone_browser.core.human_input import resolve_key_spec
+from oone_browser.core.redaction import REDACTED, is_secret_label, redact_text
+from oone_browser.core.transport import RawCdpSession
+from oone_browser.daemon import ProfileDaemonServer
+from oone_browser.errors import BrowserConnectionError, ErrorCode
+from oone_browser.file_transfer import (
+    _safe_download_leaf_name,
+    configure_download_directory,
+    wait_for_download_on_session,
+)
+from oone_browser.models import ElementBounds, SnapshotElement
+from oone_browser.overlay.protocol import read_overlay_info, write_overlay_info
+from oone_browser.overlay.windows_backend import WindowsWin32OverlayBackend
+from oone_browser.overlay.windows_overlay import WindowsOverlayApp
+from oone_browser.paths import BrowserPaths
+from oone_browser.recipe_recorder import _write_recording
+from oone_browser.service import BrowserService
+from oone_browser.session_state_io import export_session_state, import_session_state
+from oone_browser.snapshot import _node_to_ax_candidate
+from oone_browser.snapshot_delta import _format_element_line
+from oone_browser.watcher import PageChangeWatcher
+
+
+async def test_navigate_and_reused_start_block_javascript_urls(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+        )
+        assert (await svc.start()).ok is True
+        for bad_url in ("javascript:alert(1)", "vbscript:msgbox(1)", "--remote-debugging-address=0.0.0.0"):
+            nav_res = await svc.navigate(bad_url)
+            assert nav_res.ok is False
+            assert nav_res.error is not None
+            assert nav_res.error.code == ErrorCode.INVALID_ARGS.value
+
+            start_res = await svc.start(url=bad_url)
+            assert start_res.ok is False
+            assert start_res.error is not None
+            assert start_res.error.code == ErrorCode.INVALID_ARGS.value
+
+
+async def test_abort_then_stop_or_start_recovers_control_status(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+        )
+        assert (await svc.start()).ok is True
+        assert (await svc.abort(reason="user_cancel")).ok is True
+        assert svc.get_store("default").get_control_status().status == "aborted"
+
+        # Calling start() on an aborted profile resets control_status back to running.
+        res_start = await svc.start()
+        assert res_start.ok is True
+        assert svc.get_store("default").get_control_status().status == "running"
+
+        # Calling stop() after abort also clears aborted + stale flag files.
+        assert (await svc.abort(reason="stop_test")).ok is True
+        isolated_paths.pending_dialog_flag_path("default").touch()
+        isolated_paths.downloads_configured_flag_path("default").touch()
+        assert (await svc.stop()).ok is True
+        assert svc.get_store("default").get_control_status().status == "running"
+        assert not isolated_paths.pending_dialog_flag_path("default").exists()
+        assert not isolated_paths.downloads_configured_flag_path("default").exists()
+
+
+async def test_daemon_missing_profile_binds_to_daemon_profile(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+        )
+        daemon = ProfileDaemonServer(svc, profile="work")
+        reply = await daemon._dispatch_service_rpc("status", {}, "req-missing-prof")
+        assert reply["ok"] is True
+        assert reply["response"]["profile"] == "work"
+
+
+async def test_stale_manual_dialog_flag_recovers_on_next_dismiss_and_preserves_policy(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=True,
+        )
+        try:
+            assert (await svc.start()).ok is True
+            # Simulate previous command leaving a manual JS dialog flag on disk.
+            flag = isolated_paths.pending_dialog_flag_path("default")
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.touch()
+
+            # Read-only helper with preserve_dialog_policy=True keeps manual policy intact.
+            async with svc._sessions.attached_session(profile="default", dialog_policy="manual") as (
+                _st, _state, _h, sess, _o
+            ):
+                assert sess.dialog_policy == "manual"
+                assert flag.is_file()
+            async with svc._sessions.attached_session(profile="default", preserve_dialog_policy=True) as (
+                _st, _state, _h, sess, _o
+            ):
+                assert sess.dialog_policy == "manual"
+
+            # Next dismiss command clears the flag and proactively sends Page.handleJavaScriptDialog.
+            fake_browser.received_commands.clear()
+            snap_res = await svc.snapshot(dialog_policy="dismiss")
+            assert snap_res.ok is True
+            assert not flag.exists()
+            handle_cmds = [c for c in fake_browser.received_commands if c["method"] == "Page.handleJavaScriptDialog"]
+            assert len(handle_cmds) == 1
+            assert handle_cmds[0]["params"]["accept"] is False
+        finally:
+            await svc.close()
+
+
+async def test_cold_cli_stale_manual_dialog_fails_fast_with_js_dialog_open(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    from oone_browser.errors import ActionTimeoutError
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=False,
+        )
+        assert (await svc.start()).ok is True
+        flag = isolated_paths.pending_dialog_flag_path("default")
+        flag.touch()
+
+        async def _fake_recover(self: Any, **_kw: Any) -> bool:
+            return False
+
+        async def _fake_retain(self: Any, **_kw: Any) -> None:
+            raise ActionTimeoutError("Page.enable timed out")
+
+        with (
+            patch.object(RawCdpSession, "recover_stale_js_dialog", _fake_recover),
+            patch.object(RawCdpSession, "retain_page_domain", _fake_retain),
+        ):
+            res = await svc.snapshot(dialog_policy="dismiss")
+        assert res.ok is False
+        assert res.error is not None
+        assert res.error.code == ErrorCode.JS_DIALOG_OPEN.value
+        assert flag.is_file()
+
+
+async def test_download_filename_sanitization_and_buffered_completion(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    # Windows reserved names, trailing dots/spaces, and traversal are neutralized.
+    assert _safe_download_leaf_name("CON.txt") == "_CON.txt"
+    assert _safe_download_leaf_name("nul") == "_nul"
+    assert _safe_download_leaf_name("report.txt...  ") == "report.txt"
+    assert _safe_download_leaf_name("../../evil.exe") == "evil.exe"
+
+    async with cdp_hub.make_http_client() as client:
+        async with RawCdpSession(
+            fake_browser.http_url,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            clock=fake_clock,
+        ) as session:
+            await session.ensure_single_tab()
+            dl_dir = await configure_download_directory(session, isolated_paths, "default")
+            assert isolated_paths.downloads_configured_flag_path("default").is_file()
+            # Prefers behavior='allow' so Chrome preserves original filenames directly.
+            set_cmds = [c for c in fake_browser.received_commands if c["method"] == "Browser.setDownloadBehavior"]
+            assert set_cmds and set_cmds[-1]["params"]["behavior"] == "allow"
+
+            # Simulate a fast download that already completed in the ring buffer BEFORE wait() is called.
+            real_file = dl_dir / "invoice.pdf"
+            real_file.write_bytes(b"%PDF-1.7 test")
+            session._dispatch_cdp_event(
+                {
+                    "method": "Browser.downloadWillBegin",
+                    "params": {
+                        "guid": "dl-fast-1",
+                        "suggestedFilename": "invoice.pdf",
+                        "url": "http://127.0.0.1:8000/invoice.pdf",
+                    },
+                }
+            )
+            session._dispatch_cdp_event(
+                {
+                    "method": "Browser.downloadProgress",
+                    "params": {"guid": "dl-fast-1", "state": "completed", "totalBytes": 13},
+                }
+            )
+            res = await wait_for_download_on_session(session, isolated_paths, "default", timeout=1.0, clock=fake_clock)
+            assert res["completed"] is True
+            assert res["suggested_filename"] == "invoice.pdf"
+            assert Path(res["path"]).is_file()
+
+
+async def test_state_export_redacts_keys_and_import_skips_origin_mismatch(
+    tmp_path: Path,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        async with RawCdpSession(
+            fake_browser.http_url,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            clock=fake_clock,
+        ) as session:
+            await session.ensure_single_tab()
+
+            async def _fake_eval(expr: str, **_kwargs: Any) -> Any:
+                if "expected_origin" in expr:
+                    # Simulate JS returning origin_mismatch when current tab origin differs.
+                    return json.dumps(
+                        {
+                            "kind": "oone_storage_write",
+                            "skipped_reason": "origin_mismatch",
+                            "expected_origin": "https://app.example",
+                            "current_origin": "https://other.example",
+                            "local_storage_imported": 0,
+                            "session_storage_imported": 0,
+                        }
+                    )
+                return json.dumps(
+                    {
+                        "kind": "oone_storage_dump",
+                        "origin": "https://app.example",
+                        "local_storage": {"user_alice@example.com": "val1", "theme": "dark"},
+                        "session_storage": {"token=sk-1234567890abcdef": "val2"},
+                    }
+                )
+
+            with patch.object(session, "evaluate_isolated", side_effect=_fake_eval):
+                out_file = tmp_path / "state.json"
+                exported = await export_session_state(session, out_path=out_file, clock=fake_clock)
+                assert "alice@example.com" not in json.dumps(exported)
+                assert "sk-1234567890abcdef" not in json.dumps(exported)
+
+                imported = await import_session_state(session, file_path=out_file)
+                assert imported["storage_skipped_reason"] == "origin_mismatch"
+                assert imported["local_storage_imported"] == 0
+                assert imported["session_storage_imported"] == 0
+
+
+async def test_watch_exits_cleanly_on_transport_disconnect(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    async with cdp_hub.make_http_client() as client:
+        async with RawCdpSession(
+            fake_browser.http_url,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            clock=fake_clock,
+        ) as session:
+            await session.ensure_single_tab()
+            store = BrowserService(paths=isolated_paths, clock=fake_clock).get_store("default")
+            watcher = PageChangeWatcher(
+                session,
+                store,
+                profile="default",
+                cdp_port=9222,
+                modes=("nav", "title"),
+                poll_interval_seconds=5.0,
+                clock=fake_clock,
+            )
+
+            async def _drop_soon() -> None:
+                await asyncio.sleep(0.05)
+                session._fail_pending_requests("browser process closed")
+
+            dropper = asyncio.create_task(_drop_soon())
+            try:
+                with pytest.raises(BrowserConnectionError) as exc_info:
+                    await asyncio.wait_for(watcher.run(), timeout=2.0)
+                assert exc_info.value.code == ErrorCode.CDP_CONNECTION_FAILED
+            finally:
+                await dropper
+
+
+def test_redaction_idempotency_snapshot_secret_masking_delta_and_keys() -> None:
+    # No double closing bracket and strictly idempotent.
+    once = redact_text("token=sk-1234567890abcdef&api_key=mysecret")
+    assert once == "token=[REDACTED]&api_key=[REDACTED]"
+    assert redact_text(once) == once
+
+    # Secret label detection without benign false positives.
+    assert is_secret_label("API Key") is True
+    assert is_secret_label("Password") is True
+    assert is_secret_label("API 密钥") is True
+    assert is_secret_label("Username") is False
+    assert is_secret_label("Token usage limit") is False
+
+    # Snapshot masks secret-labeled textbox values while leaving normal textboxes readable.
+    secret_cand = _node_to_ax_candidate(
+        "f1",
+        {
+            "backendDOMNodeId": 10,
+            "role": {"value": "textbox"},
+            "name": {"value": "API Key"},
+            "value": {"value": "plain-custom-secret-999"},
+            "properties": [{"name": "focusable", "value": {"value": True}}],
+        },
+        interactive_only=True,
+    )
+    assert secret_cand is not None
+    assert secret_cand["value"] == REDACTED
+
+    normal_cand = _node_to_ax_candidate(
+        "f1",
+        {
+            "backendDOMNodeId": 11,
+            "role": {"value": "textbox"},
+            "name": {"value": "Username"},
+            "value": {"value": "tester"},
+            "properties": [{"name": "focusable", "value": {"value": True}}],
+        },
+        interactive_only=True,
+    )
+    assert normal_cand is not None
+    assert normal_cand["value"] == "tester"
+
+    # Delta formatting omits checked=false / expanded=false noise.
+    el_false = SnapshotElement(
+        ref="@e1",
+        role="checkbox",
+        name="Remember",
+        bounds=ElementBounds(x=10, y=20, width=20, height=20, center_x=20, center_y=30),
+        checked=False,
+        expanded=False,
+    )
+    line_false = _format_element_line("+", el_false)
+    assert "checked" not in line_false
+    assert "expanded" not in line_false
+
+    el_true = el_false.model_copy(update={"checked": True, "expanded": True})
+    line_true = _format_element_line("~", el_true)
+    assert "[checked,expanded]" in line_true
+
+    # Case-insensitive special keys preserve single-letter case.
+    assert resolve_key_spec("enter") == ("Enter", "Enter", 13, "\r", False)
+    assert resolve_key_spec("escape") == ("Escape", "Escape", 27, "", False)
+    assert resolve_key_spec("arrowdown") == ("ArrowDown", "ArrowDown", 40, "", False)
+    assert resolve_key_spec("a") == ("a", "KeyA", 65, "a", False)
+    assert resolve_key_spec("A") == ("A", "KeyA", 65, "A", True)
+
+
+def test_overlay_no_cmdline_token_atomic_files_and_fast_double_esc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = BrowserPaths(data_dir=tmp_path / "data")
+    write_overlay_info(paths, "default", {"pid": 1, "udp_port": 12345, "token": "secret-tok"})
+    assert read_overlay_info(paths, "default")["token"] == "secret-tok"
+    assert not list(paths.profile_dir("default").glob("*.tmp"))
+
+    _write_recording(paths, "default", {"active": True, "name": "rec1", "steps": []})
+    assert paths.recording_path("default").is_file()
+    assert not list(paths.profile_dir("default").glob("*.tmp"))
+
+    # WindowsWin32OverlayBackend must NOT pass --token on command line.
+    launched_cmds: list[list[str]] = []
+
+    class _DummyProc:
+        pass
+
+    monkeypatch.setattr("oone_browser.overlay.windows_backend.os.name", "nt")
+    monkeypatch.setattr(
+        "oone_browser.overlay.windows_backend.subprocess.Popen",
+        lambda cmd, **_kw: launched_cmds.append(list(cmd)) or _DummyProc(),
+    )
+    monkeypatch.setattr(
+        "oone_browser.overlay.windows_backend.ping_overlay_udp",
+        lambda _p, _prof, timeout=0.35: {"running": True, "pid": 999},
+    )
+    backend = WindowsWin32OverlayBackend()
+    res = backend.launch(paths=paths, profile="default", cdp_port=9222, target_pids=[1234])
+    assert res["running"] is True
+    assert launched_cmds
+    assert "--token" not in launched_cmds[0]
+
+    # Fast <50ms Escape double-tap caught via LSB 0x0001 after foreground entry flush.
+    class _EscUser32:
+        def __init__(self) -> None:
+            self.key_states = [0x0001, 0x0001, 0x0001]  # 1st flushed on entry, 2nd & 3rd are fast taps
+            self.idx = 0
+
+        def GetForegroundWindow(self) -> int:
+            return 100
+
+        def GetAsyncKeyState(self, _vk: int) -> int:
+            val = self.key_states[min(self.idx, len(self.key_states) - 1)]
+            self.idx += 1
+            return val
+
+    class _FakeApi:
+        def __init__(self, u: Any) -> None:
+            self.user32 = u
+
+    fake_u = _EscUser32()
+    monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "45")
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._Win32GdiPlusApi", lambda: _FakeApi(fake_u))
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._WNDPROC", lambda fn: fn)
+    monkeypatch.setattr("oone_browser.overlay.windows_overlay._HOOKPROC", lambda fn: fn)
+    app = WindowsOverlayApp(
+        paths=paths,
+        profile="default",
+        cdp_port=9222,
+        target_pids=[1234],
+        token="tok",
+        auto_takeover_on_click=False,
+    )
+    assert app._default_hold_seconds == 45.0
+    app._position_pill_for_frame = lambda **_kw: None  # type: ignore[method-assign]
+    app._last_resume_mono = 0.0
+    app._lease.on_lease(10.0, active=True, ttl_seconds=60.0)
+
+    # Tick 1 enters foreground and flushes stale LSB bit without counting a press.
+    app._poll_double_esc(100, 10.0)
+    assert app._control_status == "running"
+    # Tick 2 registers first fast tap (pressed & released between ticks).
+    app._poll_double_esc(100, 10.1)
+    assert app._control_status == "running"
+    # Tick 3 registers second fast tap within 0.8s -> triggers pause!
+    app._poll_double_esc(100, 10.25)
+    assert app._control_status == "paused"

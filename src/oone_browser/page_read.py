@@ -20,6 +20,8 @@ _READ_TEXT_JS_TEMPLATE = r"""
   const REGION = __REGION_JSON__;
   const FULL_PAGE = __FULL_PAGE__;
   const MAX_CHARS = __MAX_CHARS__;
+  const REDACT = __REDACT__;
+  const SECRET_LABEL_RE = /(?:password|passwd|pwd|passcode|secret|api[\s_-]?key|apikey|access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|bearer[\s_-]?token|session[\s_-]?token|private[\s_-]?key|client[\s_-]?secret|credential|密码|口令|密钥|秘钥|访问令牌|认证令牌)/i;
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
   const rx1 = REGION ? REGION.x : 0;
@@ -162,7 +164,13 @@ _READ_TEXT_JS_TEMPLATE = r"""
           if (val) {
             const rc = node.getBoundingClientRect();
             if (intersects(rc)) {
-              curLine.push(val);
+              const fieldLabel = [
+                node.getAttribute('aria-label') || '',
+                node.getAttribute('name') || '',
+                node.getAttribute('id') || '',
+                node.getAttribute('placeholder') || '',
+              ].join(' ');
+              curLine.push(REDACT && SECRET_LABEL_RE.test(fieldLabel) ? '[REDACTED]' : val);
               flushLine();
             }
           }
@@ -250,6 +258,7 @@ async def read_page_text(
         )
         .replace("__FULL_PAGE__", "true" if full_page else "false")
         .replace("__MAX_CHARS__", str(int(max_chars)))
+        .replace("__REDACT__", "true" if redact else "false")
     )
     parsed: dict[str, Any] = {}
     for attempt in range(2):

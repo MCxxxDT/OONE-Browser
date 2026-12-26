@@ -259,6 +259,10 @@ class WindowsPlatformAdapter:
             from ctypes import wintypes
 
             user32 = ctypes.windll.user32
+            vx = int(user32.GetSystemMetrics(76) or 0)
+            vy = int(user32.GetSystemMetrics(77) or 0)
+            vw = int(user32.GetSystemMetrics(78) or 0)
+            vh = int(user32.GetSystemMetrics(79) or 0)
             restored: list[int] = []
             for hwnd in target_hwnds:
                 if bool(user32.IsIconic(hwnd)):
@@ -269,8 +273,17 @@ class WindowsPlatformAdapter:
                 height = rect.bottom - rect.top
                 if width <= 0 or height <= 0:
                     continue
-                # Only reposition if STILL genuinely off-screen after SW_RESTORE.
-                if rect.left < -500 or rect.top < -500:
+                # Only reposition if STILL genuinely outside the multi-monitor virtual desktop after SW_RESTORE.
+                if vw > 0 and vh > 0:
+                    offscreen = (
+                        rect.right <= vx + 40
+                        or rect.left >= vx + vw - 40
+                        or rect.bottom <= vy + 40
+                        or rect.top >= vy + vh - 40
+                    )
+                else:
+                    offscreen = rect.left < -500 or rect.top < -500
+                if offscreen:
                     user32.SetWindowPos(hwnd, 0, 100, 80, 1280, 860, 0x0040)
                 with suppress(Exception):
                     user32.SetForegroundWindow(hwnd)

@@ -99,6 +99,12 @@ class BrowserPaths:
     def recording_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "recording.json"
 
+    def pending_dialog_flag_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / ".pending_js_dialog"
+
+    def downloads_configured_flag_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / ".downloads_configured"
+
     @property
     def bin_dir(self) -> Path:
         return self._root / "bin"

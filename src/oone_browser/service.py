@@ -337,6 +337,9 @@ class BrowserService(
             )
             return CommandResponse(ok=True, command=command, profile=profile, data=data, meta=meta, error=None)
         except OoneBrowserError as exc:
+            if exc.code == ErrorCode.JS_DIALOG_OPEN:
+                with suppress(OSError):
+                    self._paths.pending_dialog_flag_path(profile).touch()
             safe_details = redact_mapping(exc.details)
             return await self._build_error_response(
                 command=command,

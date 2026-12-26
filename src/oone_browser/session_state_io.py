@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
-from .core.redaction import redact_url
+from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
 from .errors import InvalidArgsError
 
@@ -36,6 +36,18 @@ _READ_STORAGE_JS = r"""
 _WRITE_STORAGE_JS_TEMPLATE = r"""
 (() => {
   const payload = __PAYLOAD__;
+  const curOrigin = String(location.origin || '');
+  const expOrigin = String(payload.expected_origin || '').trim();
+  if (expOrigin && /^https?:\/\//i.test(expOrigin) && curOrigin !== expOrigin) {
+    return JSON.stringify({
+      kind: 'oone_storage_write',
+      skipped_reason: 'origin_mismatch',
+      expected_origin: expOrigin,
+      current_origin: curOrigin,
+      local_storage_imported: 0,
+      session_storage_imported: 0
+    });
+  }
   let localCount = 0;
   let sessionCount = 0;
   if (payload.local_storage && window.localStorage) {
@@ -52,6 +64,8 @@ _WRITE_STORAGE_JS_TEMPLATE = r"""
   }
   return JSON.stringify({
     kind: 'oone_storage_write',
+    skipped_reason: '',
+    current_origin: curOrigin,
     local_storage_imported: localCount,
     session_storage_imported: sessionCount
   });
@@ -180,9 +194,9 @@ async def export_session_state(
         "cookie_count": len(cookies),
         "cookie_domains": domains[:50],
         "local_storage_count": len(local_storage),
-        "local_storage_keys": sorted(local_storage.keys())[:50],
+        "local_storage_keys": [redact_text(k) for k in sorted(local_storage.keys())[:50]],
         "session_storage_count": len(session_storage),
-        "session_storage_keys": sorted(session_storage.keys())[:50],
+        "session_storage_keys": [redact_text(k) for k in sorted(session_storage.keys())[:50]],
         "secrets_redacted_from_stdout": True,
     }
 
@@ -210,22 +224,39 @@ async def _write_web_storage(
     parsed: dict[str, Any],
     *,
     timeout: float,
-) -> tuple[int, int]:
+) -> tuple[int, int, dict[str, str]]:
     loc_map = parsed.get("local_storage") if isinstance(parsed.get("local_storage"), dict) else {}
     ses_map = parsed.get("session_storage") if isinstance(parsed.get("session_storage"), dict) else {}
     if not (loc_map or ses_map):
-        return 0, 0
+        return 0, 0, {}
+    expected_origin = str(parsed.get("origin") or "").strip()
     expr = _WRITE_STORAGE_JS_TEMPLATE.replace(
         "__PAYLOAD__",
-        json.dumps({"local_storage": loc_map, "session_storage": ses_map}, ensure_ascii=False),
+        json.dumps(
+            {
+                "expected_origin": expected_origin,
+                "local_storage": loc_map,
+                "session_storage": ses_map,
+            },
+            ensure_ascii=False,
+        ),
     )
     raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
     if isinstance(raw, str) and raw.startswith("{"):
         with suppress(Exception):
             wres = json.loads(raw)
             if isinstance(wres, dict) and wres.get("kind") == "oone_storage_write":
-                return int(wres.get("local_storage_imported") or 0), int(wres.get("session_storage_imported") or 0)
-    return 0, 0
+                meta: dict[str, str] = {}
+                if wres.get("skipped_reason"):
+                    meta["storage_skipped_reason"] = str(wres["skipped_reason"])
+                    meta["expected_origin"] = redact_url(expected_origin)
+                    meta["current_origin"] = redact_url(str(wres.get("current_origin") or ""))
+                return (
+                    int(wres.get("local_storage_imported") or 0),
+                    int(wres.get("session_storage_imported") or 0),
+                    meta,
+                )
+    return 0, 0, {}
 
 
 async def import_session_state(
@@ -258,13 +289,13 @@ async def import_session_state(
             await session.send("Network.setCookies", {"cookies": clean_cookies}, session_id=session.sid, timeout=timeout)
             cookies_imported = len(clean_cookies)
 
-    local_imported, session_imported = (
+    local_imported, session_imported, storage_meta = (
         await _write_web_storage(session, parsed, timeout=min(4.0, timeout))
         if include_storage
-        else (0, 0)
+        else (0, 0, {})
     )
 
-    return {
+    out: dict[str, Any] = {
         "imported": True,
         "path": str(src),
         "cookies_imported": cookies_imported,
@@ -272,3 +303,6 @@ async def import_session_state(
         "session_storage_imported": session_imported,
         "secrets_redacted_from_stdout": True,
     }
+    if storage_meta:
+        out.update(storage_meta)
+    return out

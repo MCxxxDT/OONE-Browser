@@ -89,9 +89,31 @@ def test_overlay_commits_surfaces_before_showing_and_skips_redundant_set_window_
         app._tick_count = tick
         app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=False, udp_dirty=False)
     assert u.set_window_pos_count == 0
-    # Pulse redraw throttled to tick % 4 == 0 (only tick 4 out of 2,3,4,5).
-    assert u.calls.count(("redraw_glow", 200)) == 1
+    # Idle stationary glow throttles to tick % 20 == 0 (1 FPS) to avoid 10MB DIB churn.
+    assert u.calls.count(("redraw_glow", 200)) == 0
     assert u.calls.count(("redraw_pill", 300)) == 0
+
+    app._tick_count = 20
+    app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=False, udp_dirty=False)
+    assert u.calls.count(("redraw_glow", 200)) == 1
+
+    # Switching to paused widens the pill once; steady-state paused ticks do zero periodic DIB redraws.
+    app._control_status = "paused"
+    app._tick_count = 39
+    app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=False, udp_dirty=False)
+    u.calls.clear()
+    app._tick_count = 40
+    app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=False, udp_dirty=False)
+    assert u.calls.count(("redraw_glow", 200)) == 0
+
+    # When cursor animation is active, glow still updates smoothly at tick % 4 == 0.
+    app._control_status = "running"
+    app._cursor_visible = True
+    u.calls.clear()
+    app._tick_count = 44
+    app._position_pill_for_frame(chrome_hwnd=100, update_glow=True, geom_changed=False, udp_dirty=False)
+    assert u.calls.count(("redraw_glow", 200)) == 1
+    app._cursor_visible = False
 
     # 3. Drifted Z-order triggers a single clean re-dock.
     u.prev_map[100] = 999

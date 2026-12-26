@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import json
 from pathlib import Path
 from typing import Any
 
@@ -139,27 +140,53 @@ async def upload_files_on_session(
     return out
 
 
+_WIN32_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _snapshot_download_names(dl_dir: Path) -> list[str]:
+    if not dl_dir.is_dir():
+        return []
+    return sorted(
+        p.name for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith((".crdownload", ".tmp"))
+    )
+
+
+def _write_download_marker(paths: BrowserPaths, profile: str, known_files: list[str]) -> None:
+    flag = paths.downloads_configured_flag_path(profile)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        flag.write_text(json.dumps({"known_files": known_files}, ensure_ascii=False), encoding="utf-8")
+
+
+def _read_download_marker_known_files(paths: BrowserPaths, profile: str) -> set[str] | None:
+    flag = paths.downloads_configured_flag_path(profile)
+    if not flag.is_file():
+        return None
+    with suppress(OSError, json.JSONDecodeError, ValueError):
+        parsed = json.loads(flag.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("known_files"), list):
+            return {str(name) for name in parsed["known_files"]}
+    return None
+
+
 async def configure_download_directory(
     session: RawCdpSession,
     paths: BrowserPaths,
     profile: str = "default",
     *,
     timeout: float = 4.0,
+    record_baseline: bool = True,
 ) -> Path:
-    """Direct browser downloads into the profile's isolated downloads directory (program dir stays read-only)."""
+    """Direct browser downloads into the profile's isolated downloads directory (preserving real filenames)."""
     dl_dir = paths.downloads_dir(profile)
     dl_dir.mkdir(parents=True, exist_ok=True)
     try:
-        await session.send(
-            "Browser.setDownloadBehavior",
-            {
-                "behavior": "allowAndName",
-                "downloadPath": str(dl_dir),
-                "eventsEnabled": True,
-            },
-            timeout=timeout,
-        )
-    except (OoneBrowserError, OSError, TimeoutError):
         await session.send(
             "Browser.setDownloadBehavior",
             {
@@ -169,6 +196,18 @@ async def configure_download_directory(
             },
             timeout=timeout,
         )
+    except (OoneBrowserError, OSError, TimeoutError):
+        await session.send(
+            "Browser.setDownloadBehavior",
+            {
+                "behavior": "allowAndName",
+                "downloadPath": str(dl_dir),
+                "eventsEnabled": True,
+            },
+            timeout=timeout,
+        )
+    if record_baseline:
+        _write_download_marker(paths, profile, _snapshot_download_names(dl_dir))
     return dl_dir
 
 
@@ -210,9 +249,12 @@ def _safe_download_leaf_name(raw: str) -> str:
         return ""
     # Split on both POSIX and Windows separators regardless of host OS.
     leaf = text.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    leaf = "".join(ch for ch in leaf if ord(ch) >= 32 and ch not in '<>:"|?*')
+    leaf = "".join(ch for ch in leaf if ord(ch) >= 32 and ch not in '<>:"|?*').rstrip(". ")
     if leaf in {"", ".", ".."}:
         return ""
+    stem = leaf.split(".", 1)[0].upper()
+    if stem in _WIN32_RESERVED_NAMES:
+        leaf = f"_{leaf}"
     return leaf[:200]
 
 
@@ -279,6 +321,36 @@ def _finalize_cdp_download(dl_dir: Path, guid: str, meta: dict[str, Any], params
     }
 
 
+def _preseed_buffered_downloads(
+    session: Any,
+    dl_dir: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    consumed: set[str] = getattr(session, "_consumed_download_guids", set())
+    seen_guid: dict[str, dict[str, Any]] = {}
+    ready_result: dict[str, Any] | None = None
+    for prev_ev in session.events:
+        method = str(prev_ev.get("method") or "")
+        prev_p = prev_ev.get("params") if isinstance(prev_ev.get("params"), dict) else {}
+        prev_guid = str(prev_p.get("guid") or "")
+        if not prev_guid:
+            continue
+        if method == "Browser.downloadWillBegin":
+            seen_guid[prev_guid] = {
+                "guid": prev_guid,
+                "suggested_filename": str(prev_p.get("suggestedFilename") or ""),
+                "url": redact_url(str(prev_p.get("url") or "")),
+            }
+        elif method == "Browser.downloadProgress" and str(prev_p.get("state") or "").lower() == "completed":
+            if prev_guid not in consumed:
+                meta = seen_guid.get(prev_guid, {"guid": prev_guid, "suggested_filename": "", "url": ""})
+                ready_result = _finalize_cdp_download(dl_dir, prev_guid, meta, prev_p)
+                consumed = set(consumed)
+                consumed.add(prev_guid)
+                with suppress(AttributeError):
+                    session._consumed_download_guids = consumed
+    return seen_guid, ready_result
+
+
 async def wait_for_download_on_session(
     session: RawCdpSession,
     paths: BrowserPaths,
@@ -289,22 +361,24 @@ async def wait_for_download_on_session(
 ) -> dict[str, Any]:
     """Configure download directory and wait for a browser download to complete via CDP events."""
     clk = clock or DEFAULT_CLOCK
-    dl_dir = await configure_download_directory(session, paths, profile)
-    before_files = {p.name for p in dl_dir.iterdir() if p.is_file() and not p.name.endswith((".crdownload", ".tmp"))}
+    marker_before = _read_download_marker_known_files(paths, profile)
+    dl_dir = await configure_download_directory(session, paths, profile, record_baseline=False)
+    current_before = set(_snapshot_download_names(dl_dir))
+    before_files = marker_before if marker_before is not None else current_before
+
+    seen_guid, buffered_done = _preseed_buffered_downloads(session, dl_dir)
+    if buffered_done is not None:
+        _write_download_marker(paths, profile, _snapshot_download_names(dl_dir))
+        return buffered_done
+
+    # Catch fast cold-CLI downloads that finished between `click` and `downloads --action wait`.
+    if marker_before is not None:
+        already_landed = _find_new_download_file(dl_dir, marker_before)
+        if already_landed is not None:
+            _write_download_marker(paths, profile, _snapshot_download_names(dl_dir))
+            return already_landed
 
     queue, unsubscribe = session.subscribe_events(maxsize=256)
-    seen_guid: dict[str, dict[str, Any]] = {}
-    for prev_ev in session.events:
-        if str(prev_ev.get("method") or "") != "Browser.downloadWillBegin":
-            continue
-        prev_p = prev_ev.get("params") if isinstance(prev_ev.get("params"), dict) else {}
-        prev_guid = str(prev_p.get("guid") or "")
-        if prev_guid:
-            seen_guid[prev_guid] = {
-                "guid": prev_guid,
-                "suggested_filename": str(prev_p.get("suggestedFilename") or ""),
-                "url": redact_url(str(prev_p.get("url") or "")),
-            }
     total_wait = max(0.2, float(timeout))
     deadline = float(clk.monotonic()) + total_wait
     wall_elapsed = 0.0
@@ -320,6 +394,7 @@ async def wait_for_download_on_session(
                     wall_elapsed += step
                 found = _find_new_download_file(dl_dir, before_files)
                 if found is not None:
+                    _write_download_marker(paths, profile, _snapshot_download_names(dl_dir))
                     return found
                 continue
 
@@ -343,7 +418,13 @@ async def wait_for_download_on_session(
                         details={"state": "canceled", **meta},
                     )
                 if state == "completed":
-                    return _finalize_cdp_download(dl_dir, guid, meta, params)
+                    consumed: set[str] = set(getattr(session, "_consumed_download_guids", set()))
+                    consumed.add(guid)
+                    with suppress(AttributeError):
+                        session._consumed_download_guids = consumed
+                    res = _finalize_cdp_download(dl_dir, guid, meta, params)
+                    _write_download_marker(paths, profile, _snapshot_download_names(dl_dir))
+                    return res
         raise ActionTimeoutError(
             f"Timed out after {total_wait:.1f}s waiting for browser download in {dl_dir}.",
             code=ErrorCode.ACTION_TIMEOUT,

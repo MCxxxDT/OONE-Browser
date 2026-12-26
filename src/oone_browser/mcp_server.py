@@ -47,6 +47,10 @@ MCP_TOOLSET_GROUPS: dict[str, frozenset[str]] = {
         "browser_scroll",
         "browser_batch",
         "browser_wait",
+        "browser_show",
+        "browser_pause",
+        "browser_resume",
+        "browser_await_resume",
     }),
     "files": frozenset({"browser_upload", "browser_downloads", "browser_logs"}),
     "control": frozenset({"browser_show", "browser_pause", "browser_resume", "browser_abort", "browser_await_resume"}),
@@ -89,6 +93,8 @@ _COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
     "clip": "CSS crop 'x,y,width,height' or {x,y,width,height}.",
     "region": "CSS region 'x,y,width,height' or {x,y,width,height}.",
     "overlay": "Enable (true) or disable (false) OS-native overlay.",
+    "wait_timeout": "Max seconds to wait for readiness.",
+    "irreversible": "Mark step irreversible (requires confirmation before replay).",
 }
 
 

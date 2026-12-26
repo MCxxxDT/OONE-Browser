@@ -35,6 +35,8 @@ from .cdp_http import (
     get_session_main_frame_id as _get_session_main_frame_id,
     is_stale_target_session_error,
     restore_browser_window as _restore_browser_window,
+    try_recover_stale_js_dialog as _try_recover_stale_js_dialog,
+    maybe_recover_dialog_on_timeout as _maybe_recover_dialog_on_timeout,
 )
 from .clock import Clock, DEFAULT_CLOCK
 from .redaction import redact_text, redact_url
@@ -240,10 +242,11 @@ class RawCdpSession:
             if self._network_refcount == 0 and self._ws is not None and self.sid:
                 await self.send("Network.disable", session_id=self.sid)
 
-    async def retain_page_domain(self) -> None:
+    async def retain_page_domain(self, *, timeout: float | None = None) -> None:
         async with self._page_lock:
             if self._page_refcount == 0 and self.sid:
-                await self.send("Page.enable", session_id=self.sid)
+                eff_timeout = min(3.0, self._command_timeout) if timeout is None else float(timeout)
+                await self.send("Page.enable", session_id=self.sid, timeout=eff_timeout)
             self._page_refcount += 1
 
     async def release_page_domain(self) -> None:
@@ -385,6 +388,13 @@ class RawCdpSession:
         self._pending_methods.clear()
         self._ws = None
         self.invalidate_tab_session()
+        disc_ev = {"method": "__oone_transport_disconnected__", "params": {"reason": message}}
+        for queue in list(self._event_subscribers.values()):
+            if queue.full():
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(disc_ev)
 
     def _dispatch_cdp_event(self, data: dict[str, Any]) -> None:
         ev_method = str(data.get("method") or "")
@@ -502,6 +512,10 @@ class RawCdpSession:
             recoverable=True,
         )
 
+    async def recover_stale_js_dialog(self, *, accept: bool = False, timeout: float = 1.5) -> bool:
+        """Dismiss/accept a lingering JS dialog opened before this CDP session attached."""
+        return await _try_recover_stale_js_dialog(self, accept=accept, timeout=timeout)
+
     async def send(
         self,
         method: str,
@@ -509,6 +523,7 @@ class RawCdpSession:
         *,
         session_id: str | None = None,
         timeout: float | None = None,
+        _allow_dialog_retry: bool = True,
     ) -> dict[str, Any]:
         """Send a single raw CDP JSON-RPC command; physically blocks forbidden *.enable calls."""
         clean_method = method.strip()
@@ -533,6 +548,7 @@ class RawCdpSession:
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[msg_id] = fut
         self._pending_methods[msg_id] = clean_method
+        eff_timeout = self._command_timeout if timeout is None else timeout
 
         try:
             try:
@@ -542,14 +558,15 @@ class RawCdpSession:
                     f"CDP WebSocket send failed ({clean_method}): {type(exc).__name__}: {exc}",
                     code=ErrorCode.CDP_CONNECTION_FAILED,
                 ) from exc
-            reply = await asyncio.wait_for(fut, timeout=self._command_timeout if timeout is None else timeout)
+            reply = await asyncio.wait_for(fut, timeout=eff_timeout)
         except TimeoutError as exc:
             self._pending.pop(msg_id, None)
             self._pending_methods.pop(msg_id, None)
-            raise ActionTimeoutError(
-                f"CDP command timed out: {clean_method}",
-                details={"method": clean_method},
-            ) from exc
+            if await _maybe_recover_dialog_on_timeout(
+                self, clean_method, session_id, eff_timeout, allow_retry=_allow_dialog_retry
+            ):
+                return await self.send(clean_method, params, session_id=session_id, timeout=timeout, _allow_dialog_retry=False)
+            raise ActionTimeoutError(f"CDP command timed out: {clean_method}", details={"method": clean_method}) from exc
         except BaseException:
             self._pending.pop(msg_id, None)
             self._pending_methods.pop(msg_id, None)
@@ -682,13 +699,8 @@ class RawCdpSession:
     ) -> Any:
         """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint)."""
         return await _evaluate_session_isolated(
-            self,
-            expression,
-            frame_id=frame_id,
-            await_promise=await_promise,
-            return_by_value=return_by_value,
-            timeout=timeout,
-            allow_main_world_fallback=allow_main_world_fallback,
+            self, expression, frame_id=frame_id, await_promise=await_promise,
+            return_by_value=return_by_value, timeout=timeout, allow_main_world_fallback=allow_main_world_fallback,
         )
 
     async def ensure_single_tab(

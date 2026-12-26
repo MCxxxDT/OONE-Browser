@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
-from .core.redaction import compact_url_for_display, redact_text, redact_url
+from .core.redaction import REDACTED, compact_url_for_display, is_secret_label, redact_text, redact_url
 from .core.transport import RawCdpSession
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
@@ -284,6 +284,8 @@ def _node_to_ax_candidate(
     focusable = bool(props.get("focusable"))
     name = redact_text(str(_ax_val(node.get("name")) or "").strip())[:100]
     value = redact_text(str(_ax_val(node.get("value")) or "").strip())[:80]
+    if value and role in {"textbox", "searchbox"} and is_secret_label(name):
+        value = REDACTED
     is_interactive = role in INTERACTIVE_AX_ROLES or (
         focusable
         and role in {"generic", "gridcell", "row", "listitem", "cell", "img", "group"}

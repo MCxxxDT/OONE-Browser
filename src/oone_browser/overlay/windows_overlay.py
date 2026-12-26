@@ -34,6 +34,7 @@ from .protocol import (
     DoubleEscapeDetector,
     OverlayVisibilityLease,
     remove_overlay_info,
+    resolve_overlay_hold_seconds,
     write_overlay_info,
 )
 from .win32_gdiplus import (
@@ -107,7 +108,9 @@ class WindowsOverlayApp:
         self._exclude_from_capture = bool(exclude_from_capture)
         self._capture_excluded_applied: bool = False
         self._esc_detector = DoubleEscapeDetector(window_seconds=0.8)
-        self._lease = OverlayVisibilityLease(initial_hold_seconds=4.0, now_mono=time.monotonic())
+        self._default_hold_seconds = resolve_overlay_hold_seconds()
+        self._lease = OverlayVisibilityLease(initial_hold_seconds=self._default_hold_seconds, now_mono=time.monotonic())
+        self._last_esc_fg_hwnd: int = 0
         self._store = ProfileStateStore(paths.state_db_path(profile), profile=profile)
 
         self._api = _Win32GdiPlusApi()
@@ -260,7 +263,7 @@ class WindowsOverlayApp:
             self._control_status = "running"
             self._action_label = "Agent 正在恢复"
             self._last_resume_mono = now
-            self._lease.on_lease(now, active=False, waiting=False, hold_seconds=2.0)
+            self._lease.on_lease(now, active=False, waiting=False, hold_seconds=self._default_hold_seconds)
         else:
             self._store.set_control_status("paused", reason="user_takeover_button")
             self._control_status = "paused"
@@ -440,7 +443,9 @@ class WindowsOverlayApp:
                 active=bool(msg.get("active")),
                 waiting=bool(msg.get("waiting")),
                 ttl_seconds=float(msg.get("ttl_seconds") or 90.0),
-                hold_seconds=float(msg.get("hold_seconds") if msg.get("hold_seconds") is not None else 4.0),
+                hold_seconds=float(
+                    msg.get("hold_seconds") if msg.get("hold_seconds") is not None else self._default_hold_seconds
+                ),
             )
             if not bool(msg.get("active")) and not bool(msg.get("waiting")):
                 self._cursor_visible = False
@@ -452,7 +457,7 @@ class WindowsOverlayApp:
                 self._cursor_visible = True
             if msg.get("label"):
                 self._action_label = str(msg["label"])[:32]
-            self._lease.on_activity(time.monotonic(), hold_seconds=5.0)
+            self._lease.on_activity(time.monotonic(), hold_seconds=self._default_hold_seconds)
             return True, False
         if kind == "viewport":
             self._apply_udp_viewport(msg)
@@ -535,7 +540,12 @@ class WindowsOverlayApp:
         pill_size_changed = (pw, ph) != (self._pill_rect_screen[2], self._pill_rect_screen[3])
         self._pill_rect_screen = (pl, pt, pw, ph)
 
-        redraw_glow = update_glow and (geom_changed or udp_dirty or pill_size_changed or (self._tick_count % 4 == 0))
+        periodic_glow = (
+            (self._tick_count % 4 == 0)
+            if self._cursor_visible
+            else (self._control_status != "paused" and self._tick_count % 20 == 0)
+        )
+        redraw_glow = update_glow and (geom_changed or udp_dirty or pill_size_changed or periodic_glow)
         redraw_pill = (not update_glow) or geom_changed or udp_dirty or pill_size_changed
         need_reposition = geom_changed or pill_rect_changed or not self._z_order_is_aligned(hwnd)
         # Commit layered bitmaps before showing hidden/resized surfaces to prevent blank-frame flashes.
@@ -566,14 +576,24 @@ class WindowsOverlayApp:
         if self._control_status == "running" and self._lease.is_takeover_armed(now):
             fg_hwnd = int(self._api.user32.GetForegroundWindow() or 0)
             if fg_hwnd == chrome_hwnd and (now - self._last_resume_mono) >= 0.4:
-                esc_down = bool(self._api.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
-                if self._esc_detector.feed(esc_down, now):
+                raw_state = int(self._api.user32.GetAsyncKeyState(_VK_ESCAPE) or 0)
+                if self._last_esc_fg_hwnd != chrome_hwnd:
+                    self._last_esc_fg_hwnd = chrome_hwnd
+                    self._esc_detector.reset()
+                    return
+                esc_down = bool(raw_state & 0x8000)
+                triggered = self._esc_detector.feed(esc_down, now)
+                if not triggered and not esc_down and bool(raw_state & 0x0001):
+                    triggered = self._esc_detector.feed(True, now)
+                    self._esc_detector.feed(False, now)
+                if triggered:
                     self._control_status = "paused"
                     self._action_label = "已接管 · 待交回"
                     self._store.set_control_status("paused", reason="user_double_esc")
                     self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
                     self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, udp_dirty=True)
                 return
+        self._last_esc_fg_hwnd = 0
         self._esc_detector.reset()
 
     def _on_tick(self) -> None:
@@ -743,7 +763,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--cdp-port", type=int, default=0)
     parser.add_argument("--target-pids", default="")
-    parser.add_argument("--token", required=True)
+    parser.add_argument("--token", default=None)
     parser.add_argument("--no-click-takeover", action="store_true")
     parser.add_argument("--allow-capture", action="store_true")
     args = parser.parse_args(argv)
@@ -755,7 +775,7 @@ def _main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         cdp_port=args.cdp_port,
         target_pids=pids,
-        token=args.token,
+        token=str(args.token or secrets.token_hex(24)),
         auto_takeover_on_click=not bool(args.no_click_takeover),
         exclude_from_capture=not bool(args.allow_capture),
     )

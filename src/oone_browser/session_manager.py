@@ -529,6 +529,51 @@ class SessionManager:
             else:
                 await self.invalidate_warm_session(profile, expected_session=session)
 
+    async def _prepare_attached_session(
+        self,
+        profile: str,
+        session: RawCdpSession,
+        *,
+        dialog_policy: DialogPolicy | None,
+        preserve_dialog_policy: bool,
+    ) -> bool:
+        if not preserve_dialog_policy or dialog_policy is not None:
+            session.set_dialog_policy(dialog_policy or "dismiss")
+        pending_flag = self._paths.pending_dialog_flag_path(profile)
+        page_retained = False
+        if session.dialog_policy in {"dismiss", "accept"} and pending_flag.is_file():
+            if await session.recover_stale_js_dialog(accept=(session.dialog_policy == "accept")):
+                with suppress(OSError):
+                    pending_flag.unlink(missing_ok=True)
+            else:
+                try:
+                    await session.retain_page_domain(timeout=1.5)
+                    page_retained = True
+                    with suppress(OSError):
+                        pending_flag.unlink(missing_ok=True)
+                except OoneBrowserError as exc:
+                    raise OoneBrowserError(
+                        ErrorCode.JS_DIALOG_OPEN,
+                        "A native JavaScript dialog from a previous `--dialog-policy manual` CLI command is still "
+                        "blocking this tab. Close it in the browser window, or start `oone-browser daemon start` "
+                        "to resolve manual dialogs programmatically across commands.",
+                        recoverable=True,
+                    ) from exc
+        if not self._keep_warm_sessions and self._paths.downloads_configured_flag_path(profile).is_file():
+            from .file_transfer import configure_download_directory
+
+            with suppress(OoneBrowserError, OSError, TimeoutError):
+                await configure_download_directory(session, self._paths, profile, record_baseline=False)
+        return page_retained
+
+    def _reset_stopped_profile_flags(self, profile: str, store: ProfileStateStore) -> None:
+        store.clear_session()
+        if store.get_control_status().status == "aborted":
+            store.set_control_status("running", reason="")
+        with suppress(OSError):
+            self._paths.pending_dialog_flag_path(profile).unlink(missing_ok=True)
+            self._paths.downloads_configured_flag_path(profile).unlink(missing_ok=True)
+
     @asynccontextmanager
     async def attached_session(
         self,
@@ -537,17 +582,21 @@ class SessionManager:
         cdp_http: str | None = None,
         port: int | None = None,
         dialog_policy: DialogPolicy | None = None,
+        preserve_dialog_policy: bool = False,
     ) -> AsyncIterator[tuple[ProfileStateStore, ProfileState, ChromeWindowHost, RawCdpSession, OwnershipMode]]:
         """Acquire a warm reusable CDP session (when enabled) with automatic self-healing on disconnect."""
         if not self._keep_warm_sessions:
             opened = await self.open_attached_session(profile=profile, cdp_http=cdp_http, port=port)
             session = opened[3]
-            session.set_dialog_policy(dialog_policy or "dismiss")
             page_retained = False
-            with suppress(Exception):
-                await session.retain_page_domain()
-                page_retained = True
             try:
+                page_retained = await self._prepare_attached_session(
+                    profile, session, dialog_policy=dialog_policy, preserve_dialog_policy=preserve_dialog_policy
+                )
+                if not page_retained:
+                    with suppress(Exception):
+                        await session.retain_page_domain(timeout=2.0)
+                        page_retained = True
                 yield opened
             finally:
                 if page_retained and session.is_connected and session.sid and session.active_dialog is None:
@@ -567,11 +616,13 @@ class SessionManager:
                     last_used_mono=time.monotonic(),
                 )
             session = bundle[3]
-            session.set_dialog_policy(dialog_policy or "dismiss")
+            page_retained = await self._prepare_attached_session(
+                profile, session, dialog_policy=dialog_policy, preserve_dialog_policy=preserve_dialog_policy
+            )
             # Keep Page domain enabled once per warm tab to cut 2 CDP round-trips & toggles per command.
-            if getattr(session, "_page_refcount", 0) == 0:
+            if not page_retained and getattr(session, "_page_refcount", 0) == 0:
                 with suppress(Exception):
-                    await session.retain_page_domain()
+                    await session.retain_page_domain(timeout=2.0)
         async with self._lease_warm_session(profile, bundle) as leased:
             yield leased
 
@@ -587,7 +638,9 @@ class SessionManager:
         self, *, profile: str = "default", cdp_http: str | None = None, port: int | None = None
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Explicitly bring the browser window & bound tab to foreground for user handoff."""
-        async with self.attached_session(profile=profile, cdp_http=cdp_http, port=port) as (
+        async with self.attached_session(
+            profile=profile, cdp_http=cdp_http, port=port, preserve_dialog_policy=True
+        ) as (
             _store, _state, host, session, ownership
         ):
             res = await host.bring_to_front(session=session)
@@ -614,7 +667,7 @@ class SessionManager:
 
         if not target_http or target_port <= 0:
             await self.invalidate_warm_session(profile)
-            store.clear_session()
+            self._reset_stopped_profile_flags(profile, store)
             return ({"closed": False, "detached": True, "reason": "not_running", "terminated_pids": []}, "unknown", "none")
 
         ownership: OwnershipMode = state.ownership if state.cdp_port == target_port and state.ownership != "none" else "external"
@@ -643,7 +696,7 @@ class SessionManager:
                     await session.close()
 
         await self.invalidate_warm_session(profile)
-        store.clear_session()
+        self._reset_stopped_profile_flags(profile, store)
         closed_flag = bool(shutdown_res.get("closed"))
         port_closed_verified = (not await self._is_cdp_reachable(target_http, retries=1)) if closed_flag else False
         return (

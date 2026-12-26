@@ -16,7 +16,7 @@ from uuid import uuid4
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
-from .errors import ErrorCode, InvalidArgsError, OoneBrowserError
+from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError
 from .hooks import (
     ActionEvent,
     CompositeEventObserver,
@@ -435,10 +435,13 @@ class PageChangeWatcher:
 
     async def process_cdp_event(self, ev: dict[str, Any]) -> None:
         """Inspect a single raw CDP event for `nav` or generic `network` changes."""
-        if not self._session.sid or ev.get("sessionId") != self._session.sid:
-            return
         method = str(ev.get("method") or "")
         params = ev.get("params") or {}
+        if method == "__oone_transport_disconnected__":
+            reason = str(params.get("reason") if isinstance(params, dict) else "") or "CDP WebSocket disconnected"
+            raise BrowserConnectionError(reason, code=ErrorCode.CDP_CONNECTION_FAILED)
+        if not self._session.sid or ev.get("sessionId") != self._session.sid:
+            return
         if not isinstance(params, dict):
             return
 
@@ -456,6 +459,11 @@ class PageChangeWatcher:
     async def poll_once(self) -> bool:
         """Run one lightweight digest/title check, auto-rebaselining right after quiet windows."""
         await enforce_control_gate(self._control_gate, profile=self._profile, command="watch")
+        if not self._session.is_connected:
+            raise BrowserConnectionError(
+                "CDP session disconnected while watching.",
+                code=ErrorCode.CDP_CONNECTION_FAILED,
+            )
         if self._is_suppressed():
             self._was_suppressed = True
             return False

@@ -105,7 +105,13 @@ _RE_API_KEY = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
 )
 _RE_INLINE_SECRET = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|ticket)\b(\s*[:=]\s*)([^\s&;,'\"\)\]\}>]+)"
+    r"(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|ticket)\b(\s*[:=]\s*)(?!\[REDACTED(?:_[A-Z]+)?\])([^\s&;,'\"\)\]\}>]+)"
+)
+_RE_SECRET_LABEL = re.compile(
+    r"(?i)(?:\b(?:password|passwd|pwd|passcode|secret|api[\s_-]?key|apikey|access[\s_-]?token|"
+    r"refresh[\s_-]?token|auth[\s_-]?token|bearer[\s_-]?token|session[\s_-]?token|id[\s_-]?token|"
+    r"private[\s_-]?key|client[\s_-]?secret|credential|credentials)\b|"
+    r"密码|口令|密钥|秘钥|访问令牌|认证令牌)"
 )
 _RE_OPAQUE_QUERY_BLOB = re.compile(r"^[A-Za-z0-9._~+/=-]{64,}$")
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -115,6 +121,15 @@ _RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
 def _is_secret_key(key: str) -> bool:
     low = str(key or "").strip().lower().replace("-", "_")
     return low in _SECRET_KEYS or any(low.endswith(suf) for suf in _SECRET_SUFFIXES)
+
+
+def is_secret_label(label: str) -> bool:
+    """Return True when an input field's accessible label/name clearly denotes a credential or secret."""
+    clean = str(label or "").strip()
+    if not clean:
+        return False
+    norm = re.sub(r"[\s-]+", "_", clean.lower())
+    return _is_secret_key(norm) or bool(_RE_SECRET_LABEL.search(clean))
 
 
 def _is_pii_key(key: str) -> bool:
@@ -166,8 +181,8 @@ def redact_text(text: str) -> str:
     out = str(text)
     out = _RE_COOKIE_HEADER.sub(lambda m: f"{m.group(1)}: {REDACTED}", out)
     out = _RE_BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
-    out = _RE_API_KEY.sub(REDACTED, out)
     out = _RE_INLINE_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+    out = _RE_API_KEY.sub(REDACTED, out)
     out = _RE_EMAIL.sub(REDACTED_EMAIL, out)
     out = _RE_CN_PHONE.sub(REDACTED_PHONE, out)
     return out

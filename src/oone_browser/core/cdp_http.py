@@ -460,3 +460,66 @@ async def evaluate_session_isolated(
         )
     return None
 
+
+async def try_recover_stale_js_dialog(
+    session: Any,
+    *,
+    accept: bool = False,
+    timeout: float = 1.5,
+) -> bool:
+    """Attempt to dismiss/accept an already-open JS dialog that predated this CDP session."""
+    from ..errors import OoneBrowserError
+
+    if not session.is_connected or not session.sid:
+        return False
+    policy_label = "accept" if accept else "dismiss"
+    try:
+        await session.send(
+            "Page.handleJavaScriptDialog",
+            {"accept": bool(accept)},
+            session_id=session.sid,
+            timeout=timeout,
+        )
+    except (OoneBrowserError, OSError, TimeoutError):
+        return False
+    session._active_dialog = None
+    session._handled_dialogs.append(
+        {
+            "type": "unknown",
+            "message": "",
+            "url": "",
+            "default_prompt": "",
+            "has_browser_handler": True,
+            "policy_applied": policy_label,
+            "handled": True,
+            "recovered_stale_dialog": True,
+        }
+    )
+    if len(session._handled_dialogs) > 32:
+        del session._handled_dialogs[:-32]
+    return True
+
+
+async def maybe_recover_dialog_on_timeout(
+    session: Any,
+    clean_method: str,
+    session_id: str | None,
+    eff_timeout: float,
+    *,
+    allow_retry: bool,
+) -> bool:
+    """When a tab CDP command times out under dismiss/accept policy, try clearing a stale JS dialog once."""
+    if (
+        not allow_retry
+        or not session_id
+        or session.dialog_policy not in {"dismiss", "accept"}
+        or clean_method.startswith(("Target.", "Browser."))
+        or clean_method in {"Page.handleJavaScriptDialog", "Page.disable", "Page.enable"}
+    ):
+        return False
+    return await try_recover_stale_js_dialog(
+        session,
+        accept=(session.dialog_policy == "accept"),
+        timeout=min(1.5, eff_timeout),
+    )
+

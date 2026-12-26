@@ -120,6 +120,7 @@ class RecipeServiceMixin:
                     profile=profile,
                     cdp_http=cdp_http,
                     port=port,
+                    preserve_dialog_policy=True,
                 ) as (store, _state, host, session, attached_own):
                     own = attached_own
                     vis = await host.async_get_window_visibility_state(session=session)
@@ -148,7 +149,7 @@ class RecipeServiceMixin:
             )
             return data, vis, own, 0.0, None
 
-        return await self._run_command(command="recipe", profile=profile, use_lock=False, fn=_op)
+        return await self._run_command(command="recipe", profile=profile, use_lock=True, fn=_op)
 
     async def recipe_record_status(self: Any, *, profile: str = "default") -> CommandResponse:
         """Inspect active semantic recipe recording status for this profile."""

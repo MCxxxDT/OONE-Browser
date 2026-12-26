@@ -432,21 +432,25 @@ async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions
         core_tools = await core_server.list_tools()
 
     assert len(full_tools) == 37
-    assert len(core_tools) == 15
-    assert len(get_tool_definitions("core")) == 15
+    assert len(core_tools) == 19
+    assert len(get_tool_definitions("core")) == 19
 
     full_bytes = len(json.dumps([t.model_dump() for t in full_tools], ensure_ascii=False).encode("utf-8"))
     core_bytes = len(json.dumps([t.model_dump() for t in core_tools], ensure_ascii=False).encode("utf-8"))
-    assert core_bytes < full_bytes * 0.55
+    assert core_bytes < full_bytes * 0.65
 
     # Verify parameter descriptions are populated and key parity params exist.
     by_name = {t.name: t for t in full_tools}
+    core_names = {t.name for t in core_tools}
+    assert {"browser_show", "browser_pause", "browser_resume", "browser_await_resume"} <= core_names
     click_props = by_name["browser_click"].inputSchema["properties"]
     assert click_props["ref"].get("description")
     assert click_props["dialog_policy"].get("description")
     assert "on_pause" in by_name["browser_read"].inputSchema["properties"]
     assert "dialog_policy" in by_name["browser_read"].inputSchema["properties"]
     assert "overlay" in by_name["browser_start"].inputSchema["properties"]
+    assert "wait_timeout" in by_name["browser_start"].inputSchema["properties"]
+    assert "irreversible" in by_name["browser_recipe_patch_step"].inputSchema["properties"]
     assert "document_coords" in by_name["browser_screenshot"].inputSchema["properties"]
 
     with pytest.raises(InvalidArgsError):
