@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -420,7 +421,7 @@ def test_overlay_no_cmdline_token_atomic_files_and_fast_double_esc(
     class _DummyProc:
         pass
 
-    monkeypatch.setattr("oone_browser.overlay.windows_backend.os.name", "nt")
+    monkeypatch.setattr("oone_browser.overlay.windows_backend.os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(
         "oone_browser.overlay.windows_backend.subprocess.Popen",
         lambda cmd, **_kw: launched_cmds.append(list(cmd)) or _DummyProc(),
