@@ -594,7 +594,7 @@ final class MacOverlayCoordinator: NSObject {
 
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(udpFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(udpFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bindRes == 0 else { close(udpFd); udpFd = -1; return }
