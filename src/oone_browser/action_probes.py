@@ -107,10 +107,28 @@ _CLICK_HIT_TEST_JS_TEMPLATE = r"""
     const lowHit = hitText.toLowerCase();
     const nameMatches = Boolean(lowExp && lowHit && (lowHit.includes(lowExp) || lowExp.includes(lowHit)));
 
-    // 1. Fullscreen / large non-interactive mask or backdrop sitting on top of a smaller target control.
+    // 1. Fullscreen / large non-interactive mask, backdrop, or fixed/sticky top header covering target.
     const st = window.getComputedStyle(el);
     const cls = String(el.className || '').toLowerCase();
     const isIframeHit = String(el.tagName || '').toUpperCase() === 'IFRAME';
+    const hasFixedStickyCover = (() => {
+      if (isIframeHit) return false;
+      let cur = el;
+      for (let k = 0; cur && cur !== document.body && k < 7; k++) {
+        const cst = window.getComputedStyle(cur);
+        if (cst && (cst.position === 'fixed' || cst.position === 'sticky')) {
+          const cr = cur.getBoundingClientRect();
+          const cArea = Math.max(1, cr.width * cr.height);
+          const ovX = Math.max(0, Math.min(ex2, cr.right) - Math.max(ex1, cr.left));
+          const ovY = Math.max(0, Math.min(ey2, cr.bottom) - Math.max(ey1, cr.top));
+          const crInter = ovX * ovY;
+          const isMuchLargerBar = cArea > expArea * 2.5 && crInter / cArea < 0.35;
+          if (isMuchLargerBar) return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    })();
     const isBackdropLike =
       !interactiveAncestor &&
       !isIframeHit &&
@@ -121,17 +139,24 @@ _CLICK_HIT_TEST_JS_TEMPLATE = r"""
         (st && (st.position === 'fixed' || st.position === 'sticky') && hitArea > expArea * 3.5)
       );
 
+    const boxOverlap = interArea / Math.min(expArea, hitArea);
+    const sizeRatio = Math.max(hitArea / expArea, expArea / hitArea);
     if (isBackdropLike && !nameMatches) {
       occluded = true;
       occlusionReason = 'covered_by_overlay_or_backdrop';
+    } else if (hasFixedStickyCover && !nameMatches && (boxOverlap < 0.45 || sizeRatio > 3.5 || expBox.y < 0)) {
+      occluded = true;
+      occlusionReason = 'covered_by_fixed_or_sticky_header';
     } else if (interactiveAncestor && !nameMatches && lowExp && lowHit) {
       // 2. Topmost interactive control is a completely different button/link than the expected ref target.
-      const sizeRatio = Math.max(hitArea / expArea, expArea / hitArea);
-      const boxMismatch = interArea / Math.min(expArea, hitArea) < 0.35 || sizeRatio > 4.0;
+      const boxMismatch = boxOverlap < 0.35 || sizeRatio > 4.0;
       if (boxMismatch) {
         occluded = true;
         occlusionReason = 'covered_by_other_interactive_element';
       }
+    } else if (!isIframeHit && !nameMatches && (expBox.y < 0 || expBox.x < 0) && boxOverlap < 0.35) {
+      occluded = true;
+      occlusionReason = 'clipped_outside_viewport_or_covered';
     }
   }
 

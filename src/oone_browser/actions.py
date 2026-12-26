@@ -24,7 +24,7 @@ from .hooks import (
     ControlGate,
     enforce_control_gate,
 )
-from .models import OwnershipMode, PaceMode, SnapshotElement, WindowVisibilityState
+from .models import OwnershipMode, PaceMode, PacingSnapshot, SnapshotElement, WindowVisibilityState
 from .session_manager import read_page_fence
 from .snapshot import resolve_ref_target
 from .state_store import ProfileStateStore
@@ -220,6 +220,7 @@ class ActionExecutor:
         required: bool,
         partial_coords_msg: str,
         negative_coords_msg: str,
+        allow_offscreen_ref: bool = False,
     ) -> tuple[float | None, float | None, float, float, str | None, SnapshotElement | None]:
         """Validate and resolve `--ref @eN` (with page-fence + viewport clamp) or explicit `(x, y)`."""
         resolved_ref: str | None = None
@@ -234,6 +235,12 @@ class ActionExecutor:
                 active_target_id=session.tab_id,
                 live_fence=live_fence,
             )
+            if not allow_offscreen_ref and (elem.bounds.center_x < 0 or elem.bounds.center_y < 0):
+                raise TargetNotFoundError(
+                    f"Target {elem.ref} center ({elem.bounds.center_x}, {elem.bounds.center_y}) is outside the viewport; scroll into view or pass --force.",
+                    code=ErrorCode.ELEMENT_OCCLUDED,
+                    details={"ref": elem.ref, "reason": "center_outside_viewport", "bounds": elem.bounds.model_dump()},
+                )
             vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
             vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
             x, y, width, height = clamp_box_to_viewport(
@@ -352,16 +359,10 @@ class ActionExecutor:
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
         rx, ry, width, height, resolved_ref, resolved_elem = await self._resolve_target_box(
-            session,
-            store,
-            x=x,
-            y=y,
-            ref=ref,
-            width=width,
-            height=height,
-            required=True,
+            session, store, x=x, y=y, ref=ref, width=width, height=height, required=True,
             partial_coords_msg="Provide either --ref @eN or both --x and --y.",
             negative_coords_msg="Click coordinates and box dimensions must be non-negative.",
+            allow_offscreen_ref=force,
         )
         assert rx is not None and ry is not None
         if click_count < 1 or click_count > 3:
@@ -370,19 +371,12 @@ class ActionExecutor:
             raise TargetNotFoundError(
                 f"Target {resolved_elem.ref} ({resolved_elem.role} {resolved_elem.name!r}) is disabled; refusing click (pass --force to override).",
                 code=ErrorCode.ELEMENT_DISABLED,
-                details={
-                    "ref": resolved_elem.ref,
-                    "role": resolved_elem.role,
-                    "name": resolved_elem.name,
-                    "reason": "snapshot_disabled",
-                },
+                details={"ref": resolved_elem.ref, "role": resolved_elem.role, "name": resolved_elem.name, "reason": "snapshot_disabled"},
             )
 
         async def _do_click(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             hit = await probe_click_target(
-                session,
-                rx,
-                ry,
+                session, rx, ry,
                 expected_bounds=(resolved_elem.bounds if resolved_elem is not None else None),
                 expected_role=(resolved_elem.role if resolved_elem is not None else ""),
                 expected_name=(resolved_elem.name if resolved_elem is not None else ""),
@@ -393,46 +387,20 @@ class ActionExecutor:
                     raise TargetNotFoundError(
                         f"Target at ({rx}, {ry}) is disabled in live DOM; refusing click (pass --force to override).",
                         code=ErrorCode.ELEMENT_DISABLED,
-                        details={
-                            "x": rx,
-                            "y": ry,
-                            "ref": resolved_ref,
-                            "reason": "live_dom_disabled",
-                            "hit_element": hit_el,
-                        },
+                        details={"x": rx, "y": ry, "ref": resolved_ref, "reason": "live_dom_disabled", "hit_element": hit_el},
                     )
                 if not force and hit.get("occluded"):
                     raise TargetNotFoundError(
                         f"Target at ({rx}, {ry}) is occluded ({hit.get('occlusion_reason') or 'covered'}); refusing blind click (pass --force to override).",
                         code=ErrorCode.ELEMENT_OCCLUDED,
-                        details={
-                            "x": rx,
-                            "y": ry,
-                            "ref": resolved_ref,
-                            "reason": str(hit.get("occlusion_reason") or "occluded"),
-                            "occluding_element": hit_el,
-                        },
+                        details={"x": rx, "y": ry, "ref": resolved_ref, "reason": str(hit.get("occlusion_reason") or "occluded"), "occluding_element": hit_el},
                     )
 
             tx, ty = await hi.click(
-                rx,
-                ry,
-                width=width,
-                height=height,
-                button=button,
-                click_count=click_count,
-                jitter=jitter,
-                focus=True,
+                rx, ry, width=width, height=height, button=button, click_count=click_count, jitter=jitter, focus=True
             )
-            repeated_zero_jitter = store.check_and_record_click_point(
-                tx, ty, no_jitter=(not jitter)
-            )
-            result_data: dict[str, Any] = {
-                "x": tx,
-                "y": ty,
-                "button": button,
-                "click_count": click_count,
-            }
+            repeated_zero_jitter = store.check_and_record_click_point(tx, ty, no_jitter=(not jitter))
+            result_data: dict[str, Any] = {"x": tx, "y": ty, "button": button, "click_count": click_count}
             if resolved_ref is not None:
                 result_data["ref"] = resolved_ref
             if repeated_zero_jitter:
@@ -679,20 +647,50 @@ class ActionExecutor:
             return data, None, None
 
         return await self._execute_guarded_action(
-            session,
-            store,
-            profile=profile,
-            command="scroll",
-            overlay_label="正在滚动页面",
-            pace=pace,
-            fast=fast,
-            visibility=visibility,
-            ownership=ownership,
-            lease_ttl=60.0,
-            track_tabs=False,
-            before_x=rx,
-            before_y=ry,
-            run_fn=_do_scroll,
+            session, store, profile=profile, command="scroll", overlay_label="正在滚动页面",
+            pace=pace, fast=fast, visibility=visibility, ownership=ownership,
+            lease_ttl=60.0, track_tabs=False, before_x=rx, before_y=ry, run_fn=_do_scroll,
+        )
+
+    async def hover(
+        self,
+        session: RawCdpSession,
+        store: ProfileStateStore,
+        *,
+        profile: str,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        dwell_ms: int = 0,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        visibility: WindowVisibilityState = "unknown",
+        ownership: OwnershipMode = "none",
+    ) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        """Move cursor humanly to `@eN` or `(x, y)` without clicking (reveals hover menus/tooltips)."""
+        rx, ry, _w, _h, resolved_ref, _el = await self._resolve_target_box(
+            session, store, x=x, y=y, ref=ref, width=width, height=height, required=True,
+            partial_coords_msg="Provide either --ref @eN or both --x and --y.",
+            negative_coords_msg="Hover coordinates must be non-negative.",
+        )
+        assert rx is not None and ry is not None
+        dwell_clamped = max(0, min(3000, int(dwell_ms or 0)))
+
+        async def _do_hover(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
+            hx, hy = await hi.move(rx, ry)
+            if dwell_clamped > 0 and not is_fast_mode(fast):
+                await self._sleep_fn(dwell_clamped / 1000.0)
+            out: dict[str, Any] = {"x": hx, "y": hy, "dwell_ms": dwell_clamped}
+            if resolved_ref is not None:
+                out["ref"] = resolved_ref
+            return out, hx, hy
+
+        return await self._execute_guarded_action(
+            session, store, profile=profile, command="hover", overlay_label="正在悬停查看",
+            pace=pace, fast=fast, visibility=visibility, ownership=ownership,
+            lease_ttl=30.0, track_tabs=False, before_x=rx, before_y=ry, run_fn=_do_hover,
         )
 
     async def wait(
@@ -703,17 +701,39 @@ class ActionExecutor:
         seconds: float | None = None,
         reading_chars: int | None = None,
         cooldown: bool = False,
+        reset_pacing: bool = False,
         dry_run: bool = False,
         fast: bool | None = None,
     ) -> dict[str, Any]:
-        """Sleep naturally (explicit seconds, reading delay, or remaining pacing cooldown)."""
-        selected = int(seconds is not None) + int(reading_chars is not None) + int(bool(cooldown))
+        """Sleep naturally (explicit seconds, reading delay, cooldown) or reset pacing counters."""
+        selected = int(seconds is not None) + int(reading_chars is not None) + int(bool(cooldown)) + int(bool(reset_pacing))
         if selected > 1:
-            raise InvalidArgsError("Choose at most one of --seconds, --reading-chars, or --cooldown.")
+            raise InvalidArgsError("Choose at most one of --seconds, --reading-chars, --cooldown, or --reset-pacing.")
         eff_fast = is_fast_mode(fast)
         await enforce_control_gate(self._control_gate, profile=profile, command="wait")
 
         state = store.load_state()
+        if reset_pacing:
+            if not dry_run:
+                store.record_pacing(
+                    PacingSnapshot(
+                        consecutive_actions=0,
+                        total_actions=state.pacing.total_actions,
+                        micro_rest_count=state.pacing.micro_rest_count,
+                        last_action_at_utc=0.0,
+                        recent_action_timestamps=[],
+                        next_recommended_cooldown_seconds=0.0,
+                    )
+                )
+            return {
+                "reason": "pacing_reset",
+                "pacing_reset": not bool(dry_run),
+                "previous_consecutive_actions": state.pacing.consecutive_actions,
+                "planned_seconds": 0.0,
+                "slept_seconds": 0.0,
+                "dry_run": bool(dry_run),
+                "fast_mode": eff_fast,
+            }
         reason = "reading_delay"
         if seconds is not None:
             if float(seconds) < 0:

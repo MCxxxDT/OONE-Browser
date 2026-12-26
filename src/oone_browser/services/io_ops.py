@@ -34,6 +34,7 @@ class IoServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -46,6 +47,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
@@ -178,12 +180,15 @@ class IoServiceMixin:
         *,
         listen_seconds: float = 0.0,
         url_contains: str = "",
+        exclude_url: str = "",
+        initiator: str = "",
         status_min: int = 0,
         limit: int = 50,
         include_resources: bool = True,
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
     ) -> CommandResponse:
         """Read redacted network events, failed requests, resource timings, and visible error banners (zero Runtime.enable)."""
         async def _op():
@@ -191,6 +196,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 preserve_dialog_policy=True,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count), data = await asyncio.gather(
@@ -200,6 +206,8 @@ class IoServiceMixin:
                         session,
                         listen_seconds=listen_seconds,
                         url_contains=url_contains,
+                        exclude_url=exclude_url,
+                        initiator=initiator,
                         status_min=status_min,
                         limit=limit,
                         include_resources=include_resources,

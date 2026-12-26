@@ -463,6 +463,7 @@ async def execute_session_navigate(
     profile: str,
     cdp_http: str | None,
     port: int | None,
+    target_id: str | None = None,
     new_tab: bool,
     allow_url_new_tab: bool,
     wait_seconds: float,
@@ -481,7 +482,7 @@ async def execute_session_navigate(
     clean_url = validate_chrome_start_url(clean_url)
 
     async with mgr.attached_session(
-        profile=profile, cdp_http=cdp_http, port=port, dialog_policy=dialog_policy
+        profile=profile, cdp_http=cdp_http, port=port, target_id=target_id, dialog_policy=dialog_policy
     ) as (store, _state, host, session, ownership):
         lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
         try:
@@ -561,6 +562,7 @@ async def execute_session_status(
     profile: str = "default",
     cdp_http: str | None = None,
     port: int | None = None,
+    target_id: str | None = None,
 ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
     """Pure read-only status probe: never launches browsers, opens tabs, or mutates state."""
     from contextlib import suppress
@@ -615,10 +617,18 @@ async def execute_session_status(
     ) as session:
         pages = await session.get_page_targets()
         page_tab_count = len(pages)
-        preferred = state.active_target_id if state.cdp_port == target_port else None
+        preferred = str(target_id or "").strip() or (state.active_target_id if state.cdp_port == target_port else None)
         chosen_id: str | None = None
         if preferred and any(str(t.get("targetId") or "") == preferred for t in pages):
             chosen_id = preferred
+        elif target_id:
+            from .errors import TargetNotFoundError
+
+            raise TargetNotFoundError(
+                f"Tab target_id '{target_id}' not found among open page targets.",
+                code=ErrorCode.TARGET_NOT_FOUND,
+                details={"target_id": target_id},
+            )
         else:
             for t in pages:
                 u = str(t.get("url") or "")
@@ -655,4 +665,70 @@ async def execute_session_status(
         "pacing": state.pacing.model_dump(),
     }
     return data, visibility, ownership
+
+
+async def execute_session_close_tab(
+    mgr: SessionManager,
+    target_id: str | None = None,
+    *,
+    profile: str = "default",
+    cdp_http: str | None = None,
+    port: int | None = None,
+) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
+    """Close a specific page tab (or the active bound tab) cleanly via CDP Target.closeTarget."""
+    from .errors import TargetNotFoundError
+
+    store, state, target_http, target_port, ownership = await mgr.resolve_active_endpoint(
+        profile=profile, cdp_http=cdp_http, port=port
+    )
+    host = mgr.make_window_host(
+        profile=profile,
+        cdp_http=target_http,
+        owned_pids=state.owned_pids if ownership == "managed" else (),
+        launched_by_host=(ownership == "managed"),
+    )
+    want_id = str(target_id or "").strip() or str(state.active_target_id or "").strip()
+    if not want_id:
+        raise InvalidArgsError("Provide a target_id to close (or bind an active tab first).")
+
+    async with mgr.browser_session(profile=profile, cdp_http=target_http, cdp_port=target_port) as session:
+        pages_before = await session.get_page_targets()
+        known_ids = [str(t.get("targetId") or "") for t in pages_before if t.get("targetId")]
+        if want_id not in known_ids:
+            raise TargetNotFoundError(
+                f"Tab target_id '{want_id}' not found among open page targets.",
+                code=ErrorCode.TARGET_NOT_FOUND,
+                details={"target_id": want_id, "open_tabs": len(known_ids)},
+            )
+        was_warm_tab = session.tab_id == want_id
+        res = await session.send("Target.closeTarget", {"targetId": want_id}, timeout=4.0)
+        closed_ok = bool(res.get("success", True)) if isinstance(res, dict) else True
+        pages_after = await session.get_page_targets()
+        remaining_ids = [str(t.get("targetId") or "") for t in pages_after if t.get("targetId") and str(t.get("targetId")) != want_id]
+        next_active = state.active_target_id
+        if state.active_target_id == want_id:
+            next_active = remaining_ids[0] if remaining_ids else None
+            store.update_session(
+                cdp_http=target_http,
+                cdp_port=target_port,
+                ownership=ownership,
+                active_target_id=next_active,
+            )
+        visibility = await host.async_get_window_visibility_state(session=session)
+        window_count = await host.async_count_visible_windows(session=session)
+
+    if was_warm_tab:
+        await mgr.invalidate_warm_session(profile)
+
+    return (
+        {
+            "closed": closed_ok,
+            "closed_target_id": want_id,
+            "active_target_id": next_active,
+            "page_tab_count": len(remaining_ids),
+            "window_count": window_count,
+        },
+        visibility,
+        ownership,
+    )
 

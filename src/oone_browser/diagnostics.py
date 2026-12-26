@@ -37,16 +37,21 @@ _PAGE_DIAGNOSTICS_JS = r"""
       }))
     : [];
   const alerts = [];
-  const alertEls = document.querySelectorAll('[role="alert"], [role="alertdialog"], .error, .alert-danger');
+  const alertEls = document.querySelectorAll('[role="alert"], [role="alertdialog"], .alert-danger, .alert-error, [aria-live="assertive"]');
+  const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
   for (let i = 0; i < Math.min(alertEls.length, 20); i++) {
     const el = alertEls[i];
+    if (HEADING_TAGS.has(el.tagName) && el.getAttribute('role') !== 'alert') continue;
     const st = window.getComputedStyle(el);
     if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+    const op = parseFloat(st.opacity || '1');
+    if (!Number.isNaN(op) && op < 0.05) continue;
     const txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
     if (txt) alerts.push(txt.slice(0, 160));
   }
   return JSON.stringify({
     kind: 'oone_page_diagnostics',
+    current_url: String(location.href || ''),
     ready_state: String(document.readyState || ''),
     navigation: navEntries,
     resources: resEntries,
@@ -100,23 +105,38 @@ def _normalize_perf_status(raw: Any) -> tuple[int | None, bool]:
     return (st, True) if st > 0 else (None, False)
 
 
+def _parse_csv_tokens(raw: str) -> tuple[str, ...]:
+    return tuple(tok.strip().lower() for tok in str(raw or "").split(",") if tok.strip())
+
+
+def _url_excluded(url: str, exclude_tokens: tuple[str, ...]) -> bool:
+    if not exclude_tokens:
+        return False
+    low = url.lower()
+    return any(tok in low for tok in exclude_tokens)
+
+
 async def _collect_isolated_diagnostics(
     session: RawCdpSession,
     *,
     filter_sub: str,
     min_status: int,
+    initiators: tuple[str, ...] = (),
+    exclude_urls: tuple[str, ...] = (),
     timeout: float,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], str]:
     perf_resources: list[dict[str, Any]] = []
     navigation_timing: list[dict[str, Any]] = []
     visible_alerts: list[str] = []
+    current_url = ""
     with suppress(Exception):
         raw = await session.evaluate_isolated(_PAGE_DIAGNOSTICS_JS, await_promise=False, timeout=timeout)
         if not isinstance(raw, str) or not raw.startswith("{"):
-            return navigation_timing, perf_resources, visible_alerts
+            return navigation_timing, perf_resources, visible_alerts, current_url
         diag = json.loads(raw)
         if not isinstance(diag, dict) or diag.get("kind") != "oone_page_diagnostics":
-            return navigation_timing, perf_resources, visible_alerts
+            return navigation_timing, perf_resources, visible_alerts, current_url
+        current_url = redact_url(str(diag.get("current_url") or ""))
         for item in diag.get("navigation") or ():
             if not isinstance(item, dict):
                 continue
@@ -135,8 +155,14 @@ async def _collect_isolated_diagnostics(
             if not isinstance(item, dict):
                 continue
             u = redact_url(str(item.get("url") or ""))
+            init_type = str(item.get("initiator") or "").lower()
             res_status, res_known = _normalize_perf_status(item.get("status"))
-            if (filter_sub and filter_sub not in u.lower()) or (min_status > 0 and (res_status or 0) < min_status):
+            if (
+                (filter_sub and filter_sub not in u.lower())
+                or _url_excluded(u, exclude_urls)
+                or (initiators and init_type not in initiators)
+                or (min_status > 0 and (res_status or 0) < min_status)
+            ):
                 continue
             perf_resources.append(
                 {
@@ -153,7 +179,7 @@ async def _collect_isolated_diagnostics(
             for al in (diag.get("visible_alerts") or ())
             if (txt := redact_text(str(al or "").strip()))
         ]
-    return navigation_timing, perf_resources, visible_alerts
+    return navigation_timing, perf_resources, visible_alerts, current_url
 
 
 async def _listen_network_events(
@@ -189,6 +215,8 @@ async def collect_page_logs(
     *,
     listen_seconds: float = 0.0,
     url_contains: str = "",
+    exclude_url: str = "",
+    initiator: str = "",
     status_min: int = 0,
     limit: int = 50,
     include_resources: bool = True,
@@ -203,6 +231,8 @@ async def collect_page_logs(
 
     clk = clock or DEFAULT_CLOCK
     filter_sub = str(url_contains or "").strip().lower()
+    exclude_tokens = _parse_csv_tokens(exclude_url)
+    initiator_tokens = _parse_csv_tokens(initiator)
     min_status = max(0, int(status_min))
 
     req_urls: dict[str, str] = {}
@@ -221,11 +251,17 @@ async def collect_page_logs(
         if parsed["kind"] == "failed":
             if not parsed.get("url") and rid in req_urls:
                 parsed["url"] = req_urls[rid]
-            if not filter_sub or filter_sub in str(parsed.get("url") or "").lower():
+            u_fail = str(parsed.get("url") or "")
+            if (not filter_sub or filter_sub in u_fail.lower()) and not _url_excluded(u_fail, exclude_tokens):
                 failed_requests.append(parsed)
             return
-        if (filter_sub and filter_sub not in str(parsed.get("url") or "").lower()) or (
-            min_status > 0 and int(parsed.get("status") or 0) < min_status
+        u_resp = str(parsed.get("url") or "")
+        rtype = str(parsed.get("resource_type") or "").lower()
+        if (
+            (filter_sub and filter_sub not in u_resp.lower())
+            or _url_excluded(u_resp, exclude_tokens)
+            or (initiator_tokens and rtype not in initiator_tokens)
+            or (min_status > 0 and int(parsed.get("status") or 0) < min_status)
         ):
             return
         network_events.append(parsed)
@@ -239,14 +275,24 @@ async def collect_page_logs(
     navigation_timing: list[dict[str, Any]] = []
     perf_resources: list[dict[str, Any]] = []
     visible_alerts: list[str] = []
+    current_url = ""
     if include_resources:
-        navigation_timing, perf_resources, visible_alerts = await _collect_isolated_diagnostics(
-            session, filter_sub=filter_sub, min_status=min_status, timeout=min(3.0, timeout)
+        navigation_timing, perf_resources, visible_alerts, current_url = await _collect_isolated_diagnostics(
+            session,
+            filter_sub=filter_sub,
+            min_status=min_status,
+            initiators=initiator_tokens,
+            exclude_urls=exclude_tokens,
+            timeout=min(3.0, timeout),
         )
 
+    nav_url = str(navigation_timing[0].get("url") or "") if navigation_timing else ""
+    spa_route_changed = bool(current_url and nav_url and current_url != nav_url)
     truncated = len(network_events) > limit or len(perf_resources) > limit or len(failed_requests) > limit
     return {
         "zero_runtime_enable": True,
+        "current_url": current_url,
+        "spa_route_changed": spa_route_changed,
         "console_capture_note": "Console.enable/Log.enable/Runtime.enable are strictly blocked by anti-detection guardrails; surfacing HTTP/network failures, performance resources, and visible alert banners.",
         "network_events": network_events[-limit:],
         "failed_requests": failed_requests[-limit:],

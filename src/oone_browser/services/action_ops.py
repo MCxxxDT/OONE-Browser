@@ -66,6 +66,7 @@ class ActionServiceMixin:
         profile: str,
         cdp_http: str | None,
         port: int | None,
+        target_id: str | None = None,
         on_pause: PauseBehavior,
         pause_wait_timeout: float,
         dialog_policy: DialogPolicy | None,
@@ -86,6 +87,7 @@ class ActionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
@@ -130,6 +132,7 @@ class ActionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -145,6 +148,7 @@ class ActionServiceMixin:
             profile=profile,
             cdp_http=cdp_http,
             port=port,
+            target_id=target_id,
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
@@ -170,6 +174,47 @@ class ActionServiceMixin:
             ),
         )
 
+    async def hover(
+        self: Any,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        ref: str | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        dwell_ms: int = 0,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        def _validate_hover_args() -> None:
+            if ref is not None and (x is not None or y is not None):
+                raise InvalidArgsError("Provide either --ref or (--x, --y), not both.")
+            if ref is None and (x is None or y is None):
+                raise InvalidArgsError("Provide either --ref @eN or both --x and --y.")
+
+        return await self._run_attached_action(
+            command="hover",
+            profile=profile,
+            cdp_http=cdp_http,
+            port=port,
+            target_id=target_id,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            dialog_policy=dialog_policy,
+            pre_validate=_validate_hover_args,
+            action_fn=lambda session, store, vis, own, executor: executor.hover(
+                session, store, profile=profile, x=x, y=y, ref=ref, width=width, height=height,
+                dwell_ms=dwell_ms, pace=pace, fast=fast, visibility=vis, ownership=own,
+            ),
+        )
+
     async def type_text(
         self: Any,
         *,
@@ -187,6 +232,7 @@ class ActionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -196,6 +242,7 @@ class ActionServiceMixin:
             profile=profile,
             cdp_http=cdp_http,
             port=port,
+            target_id=target_id,
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
@@ -230,6 +277,7 @@ class ActionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -239,6 +287,7 @@ class ActionServiceMixin:
             profile=profile,
             cdp_http=cdp_http,
             port=port,
+            target_id=target_id,
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
@@ -271,6 +320,7 @@ class ActionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -280,6 +330,7 @@ class ActionServiceMixin:
             profile=profile,
             cdp_http=cdp_http,
             port=port,
+            target_id=target_id,
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
@@ -310,6 +361,7 @@ class ActionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         stop_on_error: bool = True,
         fast: bool | None = None,
         on_pause: PauseBehavior = "fail",
@@ -325,6 +377,7 @@ class ActionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
@@ -364,6 +417,7 @@ class ActionServiceMixin:
         seconds: float | None = None,
         reading_chars: int | None = None,
         cooldown: bool = False,
+        reset_pacing: bool = False,
         dry_run: bool = False,
         fast: bool | None = None,
         profile: str = "default",
@@ -378,6 +432,7 @@ class ActionServiceMixin:
                 seconds=seconds,
                 reading_chars=reading_chars,
                 cooldown=cooldown,
+                reset_pacing=reset_pacing,
                 dry_run=dry_run,
                 fast=fast,
             )

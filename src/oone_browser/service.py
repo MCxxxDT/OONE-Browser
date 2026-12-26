@@ -327,6 +327,37 @@ class BrowserService(
                 elapsed_ms=elapsed_ms,
                 resumed_from_pause=resumed_from_pause,
             )
+            if command == "batch" and isinstance(data, dict) and data.get("all_ok") is False:
+                first_err = next(
+                    (
+                        r["error"]
+                        for r in (data.get("results") or ())
+                        if isinstance(r, dict) and not r.get("ok") and isinstance(r.get("error"), dict)
+                    ),
+                    None,
+                )
+                err_code = str((first_err or {}).get("code") or data.get("nack_reason") or ErrorCode.INTERNAL_ERROR.value)
+                err_msg = str((first_err or {}).get("message") or "Batch execution stopped due to a step failure.")
+                err_rec = bool((first_err or {}).get("recoverable", True))
+                err_det = dict((first_err or {}).get("details") or {})
+                await emit_telemetry(
+                    self._telemetry_sink,
+                    event_name=f"command.{command}",
+                    command=command,
+                    visibility=visibility,
+                    ownership=ownership,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    error_code=err_code,
+                )
+                return CommandResponse(
+                    ok=False,
+                    command=command,
+                    profile=profile,
+                    data=data,
+                    meta=meta,
+                    error=ErrorPayload(code=err_code, message=redact_text(err_msg), recoverable=err_rec, details=err_det),
+                )
             await emit_telemetry(
                 self._telemetry_sink,
                 event_name=f"command.{command}",

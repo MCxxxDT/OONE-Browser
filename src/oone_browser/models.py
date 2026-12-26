@@ -170,6 +170,10 @@ class SnapshotPayload(BaseModel):
     offscreen_count: int = 0
     truncated: bool = False
     captured_at_utc: str = ""
+    content_fingerprint: str = ""
+    scan_options: dict[str, Any] = Field(default_factory=dict)
+    font_obfuscation_detected: bool = False
+    pua_char_count: int = 0
     text: str = ""
     elements: list[SnapshotElement] = Field(default_factory=list)
 
@@ -197,6 +201,7 @@ class BatchStep(BaseModel):
         "assert_text",
         "wait_text",
         "click",
+        "hover",
         "type",
         "key",
         "scroll",
@@ -228,8 +233,10 @@ class BatchStep(BaseModel):
     reading_chars: int | None = None
     cooldown: bool = False
     dry_run: bool = False
-    clip: str | dict[str, Any] | None = None
-    region: str | dict[str, Any] | None = None
+    clip: str | dict[str, Any] | list[float] | None = None
+    region: str | dict[str, Any] | list[float] | None = None
+    follow_new_tab: bool = False
+    dwell_ms: int = 0
     document_coords: bool = False
     full_page: bool = False
     max_chars: int = 4000

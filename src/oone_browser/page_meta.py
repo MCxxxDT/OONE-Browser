@@ -45,6 +45,22 @@ _PAGE_FENCE_JS = """
 _DPR_JS = "(() => JSON.stringify({dpr: Number(window.devicePixelRatio || 1)}))()"
 
 
+_TRACKING_QUERY_KEYS = frozenset({"spm", "fbclid", "gclid", "msfrom", "ref_src", "_t"})
+
+
+def _normalize_fingerprint_query(raw_query: str) -> str:
+    if not raw_query:
+        return ""
+    from urllib.parse import parse_qsl, urlencode
+
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(raw_query, keep_blank_values=True)
+        if not (k.lower() in _TRACKING_QUERY_KEYS or k.lower().startswith("utm_"))
+    ]
+    return urlencode(kept) if kept else ""
+
+
 def build_url_fingerprint(url: str) -> str:
     """Return a sanitized origin + path + query-hash + fragment fingerprint for stale-snapshot detection."""
     import hashlib
@@ -55,7 +71,8 @@ def build_url_fingerprint(url: str) -> str:
     try:
         sp = urlsplit(clean)
         path = (sp.path or "/").rstrip("/") or "/"
-        q_part = f"?qh={hashlib.sha256(sp.query.encode('utf-8')).hexdigest()[:12]}" if sp.query else ""
+        norm_q = _normalize_fingerprint_query(sp.query)
+        q_part = f"?qh={hashlib.sha256(norm_q.encode('utf-8')).hexdigest()[:12]}" if norm_q else ""
         frag = f"#{sp.fragment}" if sp.fragment else ""
         if sp.scheme and sp.netloc:
             return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{q_part}{frag}"

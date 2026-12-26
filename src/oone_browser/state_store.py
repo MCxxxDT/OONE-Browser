@@ -490,8 +490,8 @@ class ProfileStateStore:
                             and isinstance(item.get("json"), str)
                             and item["id"] != snapshot.snapshot_id
                         ]
-            history.append({"id": snapshot.snapshot_id, "json": encoded})
-            history = history[-8:]
+            history.append({"id": snapshot.snapshot_id, "target_id": snapshot.target_id, "json": encoded})
+            history = history[-16:]
             conn.execute(
                 """
                 UPDATE profile_state
@@ -501,28 +501,51 @@ class ProfileStateStore:
                 (encoded, json.dumps(history, ensure_ascii=False), now_ts),
             )
 
-    def load_snapshot(self) -> SnapshotPayload | None:
+    def load_snapshot(self, *, target_id: str | None = None) -> SnapshotPayload | None:
         self.initialize()
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT last_snapshot_json FROM profile_state WHERE id = 1"
+                "SELECT last_snapshot_json, snapshot_history_json FROM profile_state WHERE id = 1"
             ).fetchone()
         finally:
             conn.close()
-        if row is None or not row["last_snapshot_json"]:
+        if row is None:
             return None
-        with suppress(ValueError):
-            return SnapshotPayload.model_validate_json(str(row["last_snapshot_json"]))
+        want_tab = str(target_id or "").strip()
+        if row["last_snapshot_json"]:
+            with suppress(ValueError):
+                latest = SnapshotPayload.model_validate_json(str(row["last_snapshot_json"]))
+                if not want_tab or latest.target_id == want_tab:
+                    return latest
+        if want_tab and row["snapshot_history_json"]:
+            with suppress(json.JSONDecodeError, ValueError, TypeError):
+                raw_hist = json.loads(str(row["snapshot_history_json"]))
+                if isinstance(raw_hist, list):
+                    for item in reversed(raw_hist):
+                        if not isinstance(item, dict) or not item.get("json"):
+                            continue
+                        item_tab = str(item.get("target_id") or "")
+                        if item_tab and item_tab != want_tab:
+                            continue
+                        with suppress(ValueError):
+                            snap = SnapshotPayload.model_validate_json(str(item["json"]))
+                            if snap.target_id == want_tab:
+                                return snap
         return None
 
-    def load_snapshot_by_id(self, snapshot_id: str | None) -> SnapshotPayload | None:
-        """Load a cached snapshot by exact `snapshot_id`, or the latest when `'last'`/`'latest'`."""
+    def load_snapshot_by_id(
+        self,
+        snapshot_id: str | None,
+        *,
+        target_id: str | None = None,
+    ) -> SnapshotPayload | None:
+        """Load a cached snapshot by exact `snapshot_id`, or latest (per-tab when `target_id` given)."""
         clean = str(snapshot_id or "").strip()
         if not clean:
             return None
         if clean.lower() in {"last", "latest"}:
-            return self.load_snapshot()
+            return self.load_snapshot(target_id=target_id) or self.load_snapshot()
         self.initialize()
         conn = self._connect()
         try:

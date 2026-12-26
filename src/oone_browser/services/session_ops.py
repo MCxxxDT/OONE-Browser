@@ -85,9 +85,12 @@ class SessionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
     ) -> CommandResponse:
         async def _op():
-            data, vis, own = await self._sessions.status(profile=profile, cdp_http=cdp_http, port=port)
+            data, vis, own = await self._sessions.status(
+                profile=profile, cdp_http=cdp_http, port=port, target_id=target_id
+            )
             return data, vis, own, 0.0, None
 
         return await self._run_command(command="status", profile=profile, use_lock=False, fn=_op)
@@ -181,6 +184,25 @@ class SessionServiceMixin:
 
         return await self._run_command(command="tab", profile=profile, use_lock=True, fn=_op)
 
+    async def close_tab(
+        self: Any,
+        target_id: str | None = None,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> CommandResponse:
+        async def _op():
+            data, vis, own = await self._sessions.close_tab(
+                target_id,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(command="close_tab", profile=profile, use_lock=True, fn=_op)
+
     async def navigate(
         self: Any,
         url: str,
@@ -188,6 +210,7 @@ class SessionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         new_tab: bool = False,
         allow_url_new_tab: bool = False,
         wait_seconds: float = 0.0,
@@ -206,6 +229,7 @@ class SessionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 new_tab=new_tab,
                 allow_url_new_tab=allow_url_new_tab,
                 wait_seconds=wait_seconds,
@@ -233,6 +257,7 @@ class SessionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
+        target_id: str | None = None,
         interactive_only: bool = True,
         include_offscreen: bool = False,
         include_elements: bool = False,
@@ -249,13 +274,14 @@ class SessionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (store, _state, host, session, own):
                 vis, (page_count, win_count) = await asyncio.gather(
                     host.async_get_window_visibility_state(session=session),
                     self._sessions.collect_runtime_counts(session, host),
                 )
-                previous_snap = store.load_snapshot_by_id(since) if since else None
+                previous_snap = store.load_snapshot_by_id(since, target_id=session.tab_id) if since else None
                 payload = await capture_ax_snapshot(
                     session,
                     interactive_only=interactive_only,
@@ -296,7 +322,8 @@ class SessionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
-        region: str | dict[str, Any] | None = None,
+        target_id: str | None = None,
+        region: str | dict[str, Any] | list[float] | None = None,
         full_page: bool = False,
         max_chars: int = 4000,
         on_pause: PauseBehavior = "fail",
@@ -311,6 +338,7 @@ class SessionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count), data = await asyncio.gather(
@@ -345,7 +373,8 @@ class SessionServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
-        clip: str | dict[str, Any] | None = None,
+        target_id: str | None = None,
+        clip: str | dict[str, Any] | list[float] | None = None,
         document_coords: bool = False,
         full_page: bool = False,
         image_format: ImageFormat = "png",
@@ -363,6 +392,7 @@ class SessionServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                target_id=target_id,
                 dialog_policy=dialog_policy,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count) = await asyncio.gather(

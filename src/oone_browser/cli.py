@@ -102,6 +102,13 @@ def build_parser() -> argparse.ArgumentParser:
             )
             for arg_spec in spec.cli_args:
                 arg_spec.register(sub_p)
+            if spec.cli_path == ("tab",):
+                sub_p.add_argument(
+                    "close_target_id",
+                    nargs="?",
+                    default=None,
+                    help="Target ID to close when first argument is 'close'",
+                )
 
     # 2. `overlay <start|status|stop>` group (preserves positional action + optional flag order).
     p_overlay = sub.add_parser(
@@ -315,6 +322,8 @@ def _exit_code_for_response(resp: CommandResponse) -> int:
 
 def _resolve_cli_spec_path(args: argparse.Namespace) -> tuple[str, ...]:
     cmd = str(args.command)
+    if cmd == "tab" and str(getattr(args, "target_id", "") or "").lower() == "close":
+        return ("tab", "close")
     if cmd == "overlay":
         return ("overlay", str(args.overlay_action))
     if cmd == "recipe":
@@ -332,7 +341,9 @@ def _apply_custom_cli_params(
     stdin_text: str | None,
 ) -> None:
     """Resolve special input payloads (file/stdin/JSON vars) for commands that accept multiple sources."""
-    if cli_path == ("type",):
+    if cli_path == ("tab", "close"):
+        params["target_id"] = getattr(args, "close_target_id", None)
+    elif cli_path == ("type",):
         params["text"] = _resolve_text_source(
             args.text,
             args.text_file,

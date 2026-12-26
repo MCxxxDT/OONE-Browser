@@ -69,9 +69,12 @@ def parse_batch_steps(
         try:
             validated.append(BatchStep.model_validate(entry))
         except ValidationError as exc:
+            first_err = exc.errors()[0]
+            loc_str = ".".join(str(p) for p in (first_err.get("loc") or ()))
+            field_note = f" field '{loc_str}'" if loc_str else ""
             raise InvalidArgsError(
-                f"Invalid batch step #{idx}: {exc.errors()[0].get('msg', str(exc))}",
-                details={"step_index": idx},
+                f"Invalid batch step #{idx}{field_note}: {first_err.get('msg', str(exc))}",
+                details={"step_index": idx, "field": loc_str},
             ) from exc
     return validated
 
@@ -199,7 +202,7 @@ _StepOutcome = tuple[dict[str, Any], float, dict[str, Any] | None]
 
 async def _op_snapshot(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _StepOutcome:
     pages = await ctx.session.get_page_targets()
-    prev_snap = ctx.store.load_snapshot_by_id(step.since) if step.since else None
+    prev_snap = ctx.store.load_snapshot_by_id(step.since, target_id=ctx.session.tab_id) if step.since else None
     snap = await capture_ax_snapshot(
         ctx.session,
         interactive_only=step.interactive_only,
@@ -287,6 +290,28 @@ async def _op_click(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _StepO
     return data, paced_wait, pacing_info
 
 
+async def _op_hover(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _StepOutcome:
+    eff_ref, matched_name = await _resolve_step_match(step, ctx.session, ctx.store, ctx.clock)
+    data, paced_wait, pacing_info = await ctx.executor.hover(
+        ctx.session,
+        ctx.store,
+        profile=ctx.profile,
+        x=step.x,
+        y=step.y,
+        ref=eff_ref,
+        width=step.width,
+        height=step.height,
+        dwell_ms=step.dwell_ms,
+        pace=step.pace,
+        fast=ctx.fast,
+        visibility=ctx.visibility,
+        ownership=ctx.ownership,
+    )
+    if matched_name:
+        data["matched_name"] = matched_name
+    return data, paced_wait, pacing_info
+
+
 async def _op_type(ctx: _BatchRunContext, step: BatchStep, idx: int) -> _StepOutcome:
     if step.text is None:
         raise InvalidArgsError(f"Batch step #{idx} (type) requires 'text'.")
@@ -304,6 +329,28 @@ async def _op_type(ctx: _BatchRunContext, step: BatchStep, idx: int) -> _StepOut
         clear_first=step.clear_first,
         newline_mode=step.newline_mode,
         force=step.force,
+        pace=step.pace,
+        fast=ctx.fast,
+        visibility=ctx.visibility,
+        ownership=ctx.ownership,
+    )
+    if matched_name:
+        data["matched_name"] = matched_name
+    return data, paced_wait, pacing_info
+
+
+async def _op_hover(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _StepOutcome:
+    eff_ref, matched_name = await _resolve_step_match(step, ctx.session, ctx.store, ctx.clock)
+    data, paced_wait, pacing_info = await ctx.executor.hover(
+        ctx.session,
+        ctx.store,
+        profile=ctx.profile,
+        x=step.x,
+        y=step.y,
+        ref=eff_ref,
+        width=step.width,
+        height=step.height,
+        dwell_ms=step.dwell_ms,
         pace=step.pace,
         fast=ctx.fast,
         visibility=ctx.visibility,
@@ -399,6 +446,7 @@ _BATCH_OP_HANDLERS: dict[str, Any] = {
     "assert_text": _op_assert_text,
     "wait_text": _op_wait_text,
     "click": _op_click,
+    "hover": _op_hover,
     "type": _op_type,
     "key": _op_key,
     "scroll": _op_scroll,
@@ -454,9 +502,14 @@ async def execute_batch_on_session(
             total_paced_wait += float(paced_wait)
             if pacing_info is not None:
                 last_pacing_info = pacing_info
-            for tid in step_data.get("new_tabs_opened") or ():
+            opened_this_step = [str(tid) for tid in (step_data.get("new_tabs_opened") or ()) if tid]
+            for tid in opened_this_step:
                 if tid not in all_new_tabs:
-                    all_new_tabs.append(str(tid))
+                    all_new_tabs.append(tid)
+            if step.follow_new_tab and opened_this_step:
+                follow_tid = opened_this_step[-1]
+                await session.attach_target_id(follow_tid)
+                step_data["followed_tab_id"] = follow_tid
             completed += 1
             results.append(
                 BatchStepResult(

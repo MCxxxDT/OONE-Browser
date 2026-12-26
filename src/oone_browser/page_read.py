@@ -10,7 +10,7 @@ from typing import Any
 
 from .core.cdp_http import clear_session_isolated_worlds
 from .core.clock import Clock, DEFAULT_CLOCK
-from .core.redaction import redact_text, redact_url
+from .core.redaction import detect_pua_font_obfuscation, redact_text, redact_url
 from .core.transport import RawCdpSession
 from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, OoneBrowserError
 from .screenshot import parse_clip_spec
@@ -47,27 +47,65 @@ _READ_TEXT_JS_TEMPLATE = r"""
   const clipCache = new WeakMap();
   const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
 
+  const isScaleZero = (tr) => {
+    if (!tr || tr === 'none') return false;
+    const m = tr.match(/matrix\(([^)]+)\)/);
+    if (m) {
+      const p = m[1].split(',').map(Number);
+      if (p.length >= 4 && (Math.hypot(p[0], p[1]) < 0.02 || Math.hypot(p[2], p[3]) < 0.02)) return true;
+    }
+    const m3 = tr.match(/matrix3d\(([^)]+)\)/);
+    if (m3) {
+      const p = m3[1].split(',').map(Number);
+      if (p.length >= 16 && (Math.hypot(p[0], p[1], p[2]) < 0.02 || Math.hypot(p[4], p[5], p[6]) < 0.02)) return true;
+    }
+    return false;
+  };
+
+  const isZeroClip = (st) => {
+    const clip = st.clip || '';
+    if (/rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)/i.test(clip)) return true;
+    const cp = st.clipPath || '';
+    if (!cp || cp === 'none') return false;
+    if (/inset\(\s*(?:50%|100%)/i.test(cp) || /circle\(\s*0(?:px|%)?/i.test(cp)) return true;
+    if (/polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?)*\s*\)/i.test(cp)) return true;
+    return false;
+  };
+
   const getClippedRect = (el) => {
     if (!el || el.nodeType !== 1) return null;
     if (clipCache.has(el)) return clipCache.get(el);
     let box = null;
     let cur = el;
     let depth = 0;
-    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 12) {
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 14) {
       depth++;
       const st = window.getComputedStyle(cur);
-      if (st && (CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow))) {
-        const cr = cur.getBoundingClientRect();
-        if (cr.width > 0 && cr.height > 0) {
-          if (!box) {
-            box = { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom };
-          } else {
-            box = {
-              left: Math.max(box.left, cr.left),
-              top: Math.max(box.top, cr.top),
-              right: Math.min(box.right, cr.right),
-              bottom: Math.min(box.bottom, cr.bottom),
-            };
+      if (st) {
+        const cx = CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflow);
+        const cy = CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow);
+        if (cx || cy) {
+          const cr = cur.getBoundingClientRect();
+          if ((cx && cr.width <= 1) || (cy && cr.height <= 1)) {
+            const empty = { empty: true };
+            clipCache.set(el, empty);
+            return empty;
+          }
+          if (cr.width > 0 && cr.height > 0) {
+            const nl = cx ? cr.left : -1e9;
+            const nr = cx ? cr.right : 1e9;
+            const nt = cy ? cr.top : -1e9;
+            const nb = cy ? cr.bottom : 1e9;
+            if (!box) {
+              box = { left: nl, top: nt, right: nr, bottom: nb };
+            } else {
+              box = {
+                left: Math.max(box.left, nl),
+                top: Math.max(box.top, nt),
+                right: Math.min(box.right, nr),
+                bottom: Math.min(box.bottom, nb),
+              };
+            }
           }
         }
       }
@@ -81,12 +119,36 @@ _READ_TEXT_JS_TEMPLATE = r"""
     if (!rc || (rc.width <= 0 && rc.height <= 0)) return null;
     const cb = getClippedRect(parentEl);
     if (!cb) return rc;
+    if (cb.empty) return null;
     const left = Math.max(rc.left, cb.left);
     const top = Math.max(rc.top, cb.top);
     const right = Math.min(rc.right, cb.right);
     const bottom = Math.min(rc.bottom, cb.bottom);
     if (right <= left || bottom <= top) return null;
     return { left, top, right, bottom, width: right - left, height: bottom - top };
+  };
+
+  const isCoveredByOverlay = (pel, visRc) => {
+    if (FULL_PAGE && !REGION) return false;
+    const cx = Math.max(rx1 + 1, Math.min(rx2 - 1, (Math.max(visRc.left, rx1) + Math.min(visRc.right, rx2)) / 2));
+    const cy = Math.max(ry1 + 1, Math.min(ry2 - 1, (Math.max(visRc.top, ry1) + Math.min(visRc.bottom, ry2)) / 2));
+    if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) return false;
+    const top = document.elementFromPoint(cx, cy);
+    if (!top || top === pel || pel.contains(top) || top.contains(pel)) return false;
+    // Only reject when the covering element belongs to a positioned overlay/dropdown/modal with opaque bg or zIndex.
+    let cur = top;
+    for (let k = 0; cur && cur !== document.body && k < 6; k++) {
+      if (cur.contains(pel)) return false;
+      const st = window.getComputedStyle(cur);
+      if (st && (st.position === 'fixed' || st.position === 'absolute' || st.position === 'sticky')) {
+        const bg = st.backgroundColor || '';
+        const opaque = bg && bg !== 'transparent' && !/rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/i.test(bg);
+        const z = parseInt(st.zIndex || '0', 10);
+        if (opaque || (!Number.isNaN(z) && z >= 10)) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   };
 
   const isHiddenEl = (el) => {
@@ -97,11 +159,18 @@ _READ_TEXT_JS_TEMPLATE = r"""
       hidden = true;
     } else {
       const st = window.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden') {
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
         hidden = true;
       } else {
         const op = parseFloat(st.opacity || '1');
-        if (!Number.isNaN(op) && op < 0.05) hidden = true;
+        if ((!Number.isNaN(op) && op < 0.05) || isScaleZero(st.transform) || isZeroClip(st)) {
+          hidden = true;
+        } else if (st.pointerEvents === 'none' && !Number.isNaN(op) && op < 0.15) {
+          hidden = true;
+        } else if ((CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY))) {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) hidden = true;
+        }
       }
     }
     hiddenCache.set(el, hidden);
@@ -185,10 +254,10 @@ _READ_TEXT_JS_TEMPLATE = r"""
               range.selectNodeContents(node);
               const rawRc = range.getBoundingClientRect();
               const visRc = intersectWithClip(rawRc, pel);
-              keep = visRc ? intersects(visRc) : false;
+              keep = visRc ? (intersects(visRc) && (!pel || !isCoveredByOverlay(pel, visRc))) : false;
             } catch (_e) {
               const visRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel) : null;
-              keep = visRc ? intersects(visRc) : false;
+              keep = visRc ? (intersects(visRc) && (!pel || !isCoveredByOverlay(pel, visRc))) : false;
             }
           }
           if (keep) {
@@ -207,6 +276,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
   return JSON.stringify({
     url: location.href || '',
     title: document.title || '',
+    ready_state: String(document.readyState || ''),
     is_top: window === window.top,
     viewport_w: Math.round(vw),
     viewport_h: Math.round(vh),
@@ -278,11 +348,15 @@ async def read_page_text(
         text_val = redact_text(text_val)
     url_clean = redact_url(str(parsed.get("url") or ""))
     title_clean = redact_text(str(parsed.get("title") or ""))
+    ready_state = str(parsed.get("ready_state") or "")
+    pua_info = detect_pua_font_obfuscation(text_val)
 
-    return {
+    result: dict[str, Any] = {
         "target_id": str(session.tab_id or ""),
         "url": url_clean,
         "title": title_clean,
+        "ready_state": ready_state,
+        "loading": bool(ready_state in {"loading", "interactive"} and not text_val.strip()),
         "region": parsed_region,
         "full_page": bool(full_page),
         "viewport": {
@@ -293,8 +367,16 @@ async def read_page_text(
         "scroll_y": float(parsed.get("scroll_y") or 0.0),
         "char_count": len(text_val),
         "truncated": bool(parsed.get("truncated")),
+        "font_obfuscation_detected": bool(pua_info["detected"]),
         "text": text_val,
     }
+    if pua_info["detected"]:
+        result["pua_char_count"] = int(pua_info["count"])
+        result["pua_samples"] = list(pua_info["samples"])
+        result["font_obfuscation_hint"] = (
+            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip to read numeric values visually."
+        )
+    return result
 
 
 async def assert_page_text(

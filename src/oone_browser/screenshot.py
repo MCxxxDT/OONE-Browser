@@ -18,8 +18,8 @@ from .session_manager import read_viewport_metrics
 ImageFormat = Literal["png", "jpeg"]
 
 
-def parse_clip_spec(raw: str | dict[str, Any] | None) -> dict[str, float] | None:
-    """Parse `x,y,width,height` string or dict into validated CDP clip parameters."""
+def parse_clip_spec(raw: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None) -> dict[str, float] | None:
+    """Parse `x,y,width,height` string, `[x,y,w,h]` sequence, or dict into validated CDP clip params."""
     if raw is None:
         return None
     if isinstance(raw, str):
@@ -32,6 +32,13 @@ def parse_clip_spec(raw: str | dict[str, Any] | None) -> dict[str, float] | None
             x, y, width, height = (float(p) for p in parts)
         except ValueError as exc:
             raise InvalidArgsError(f"Non-numeric --clip value: {raw!r}") from exc
+    elif isinstance(raw, (list, tuple)):
+        if len(raw) != 4:
+            raise InvalidArgsError(f"Clip/region array must have 4 numbers [x, y, width, height], got {len(raw)}.")
+        try:
+            x, y, width, height = (float(v) for v in raw)
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgsError("Clip/region array requires 4 numeric values [x, y, width, height].") from exc
     elif isinstance(raw, dict):
         try:
             x = float(raw["x"])

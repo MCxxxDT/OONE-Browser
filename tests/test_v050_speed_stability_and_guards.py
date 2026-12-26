@@ -230,7 +230,8 @@ async def test_batch_flushes_remaining_queue_on_stale_page_fence(
             ],
             service=svc,
         )
-        assert batch_res.ok is True and code == 0
+        assert batch_res.ok is False and code != 0
+        assert batch_res.error is not None and batch_res.error.code == ErrorCode.STALE_TARGET.value
         assert batch_res.data is not None
         assert batch_res.data["all_ok"] is False
         assert batch_res.data["completed_steps"] == 0

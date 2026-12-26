@@ -431,9 +431,9 @@ async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions
         full_tools = await full_server.list_tools()
         core_tools = await core_server.list_tools()
 
-    assert len(full_tools) == 37
-    assert len(core_tools) == 19
-    assert len(get_tool_definitions("core")) == 19
+    assert len(full_tools) == 39
+    assert len(core_tools) == 21
+    assert len(get_tool_definitions("core")) == 21
 
     full_bytes = len(json.dumps([t.model_dump() for t in full_tools], ensure_ascii=False).encode("utf-8"))
     core_bytes = len(json.dumps([t.model_dump() for t in core_tools], ensure_ascii=False).encode("utf-8"))

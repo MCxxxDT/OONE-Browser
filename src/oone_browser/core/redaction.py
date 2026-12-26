@@ -92,6 +92,14 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "session_id",
         "sid",
         "jwt",
+        "username",
+        "user_id",
+        "userid",
+        "account",
+        "account_id",
+        "member_id",
+        "login_id",
+        "uid",
     }
 )
 
@@ -116,6 +124,8 @@ _RE_SECRET_LABEL = re.compile(
 _RE_OPAQUE_QUERY_BLOB = re.compile(r"^[A-Za-z0-9._~+/=-]{64,}$")
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
+_RE_PUA = re.compile(r"[\uE000-\uF8FF]")
+_RE_PUA_CONTEXT = re.compile(r"[^\n]{0,10}[\uE000-\uF8FF]+[^\n]{0,10}")
 
 
 def _is_secret_key(key: str) -> bool:
@@ -172,6 +182,23 @@ def _redact_url_fragment(fragment: str) -> str:
     if "=" in fragment:
         return _redact_query_string(fragment)
     return redact_text(fragment)
+
+
+def detect_pua_font_obfuscation(text: str) -> dict[str, Any]:
+    """Detect Unicode Private Use Area (U+E000..U+F8FF) glyphs from custom anti-scrape WebFonts."""
+    if not text:
+        return {"detected": False, "count": 0, "samples": []}
+    matches = _RE_PUA.findall(text)
+    if not matches:
+        return {"detected": False, "count": 0, "samples": []}
+    samples: list[str] = []
+    for m in _RE_PUA_CONTEXT.finditer(text):
+        snippet = m.group(0).strip()
+        if snippet and snippet not in samples:
+            samples.append(snippet[:40])
+            if len(samples) >= 3:
+                break
+    return {"detected": True, "count": len(matches), "samples": samples}
 
 
 def redact_text(text: str) -> str:

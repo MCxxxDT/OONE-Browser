@@ -203,7 +203,8 @@ async def test_batch_assert_text_failure_nack_flushes_remaining_queue(
             ["--fast", "batch", "--continue-on-error", "--steps", json.dumps(steps)],
             service=svc,
         )
-        assert res.ok is True and code == 0
+        assert res.ok is False and code != 0
+        assert res.error is not None and res.error.code == ErrorCode.ASSERTION_FAILED.value
         assert res.data is not None
         assert res.data["all_ok"] is False
         assert res.data["aborted_queue_count"] == 2

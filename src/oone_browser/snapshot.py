@@ -8,13 +8,20 @@ from typing import Any
 from uuid import uuid4
 
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
-from .core.redaction import REDACTED, compact_url_for_display, is_secret_label, redact_text, redact_url
+from .core.redaction import (
+    REDACTED,
+    compact_url_for_display,
+    detect_pua_font_obfuscation,
+    is_secret_label,
+    redact_text,
+    redact_url,
+)
 from .core.transport import RawCdpSession
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
 from .session_manager import read_sanitized_page_info
 from .snapshot_delta import assign_stable_refs, can_compute_delta, compute_snapshot_delta
-from .snapshot_dom import collect_dom_clickable_supplement, merge_dom_supplement
+from .snapshot_dom import audit_ax_elements_visibility, collect_dom_supplement_bundle, merge_dom_supplement
 from .state_store import ProfileStateStore
 
 INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
@@ -419,10 +426,10 @@ async def capture_ax_snapshot(
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
 
     clk = clock or DEFAULT_CLOCK
-    page_info, frame_ids, (dom_clickables, dom_cards) = await asyncio.gather(
+    page_info, frame_ids, (dom_clickables, dom_cards, content_fp) = await asyncio.gather(
         read_sanitized_page_info(session, timeout=min(4.0, timeout)),
         session.get_all_frame_ids(timeout=min(3.0, timeout)),
-        collect_dom_clickable_supplement(
+        collect_dom_supplement_bundle(
             session,
             include_offscreen=include_offscreen,
             timeout=min(2.5, timeout),
@@ -450,6 +457,14 @@ async def capture_ax_snapshot(
         vp_w=vp_w,
         vp_h=vp_h,
     )
+    elements = await audit_ax_elements_visibility(
+        session,
+        elements,
+        include_offscreen=include_offscreen,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        timeout=min(2.0, timeout),
+    )
     offscreen_count += merge_dom_supplement(
         elements,
         dom_clickables,
@@ -465,11 +480,17 @@ async def capture_ax_snapshot(
     url_clean = redact_url(str(page_info.get("url") or ""))
     url_fp = str(page_info.get("url_fingerprint") or "")
     title_clean = redact_text(str(page_info.get("title") or ""))
+    scan_options = {
+        "interactive_only": bool(interactive_only),
+        "include_offscreen": bool(include_offscreen),
+        "max_elements": int(max_elements),
+    }
 
     delta_eligible, _ = can_compute_delta(
         target_id=target_id,
         url_fingerprint=url_fp,
         previous_snapshot=previous_snapshot,
+        current_scan_options=scan_options,
     )
     if delta_eligible and previous_snapshot is not None:
         assign_stable_refs(elements, previous_snapshot)
@@ -487,6 +508,12 @@ async def capture_ax_snapshot(
         offscreen_count=offscreen_count,
         truncated=truncated,
     )
+    pua_info = detect_pua_font_obfuscation(compact_text)
+    if pua_info["detected"]:
+        compact_text = (
+            f"{compact_text}\n[WARN] font_obfuscation_detected "
+            f"(pua_chars={pua_info['count']}; use screenshot --clip to read numeric values visually)"
+        )
     return SnapshotPayload(
         snapshot_id=f"snap_{uuid4().hex[:10]}",
         target_id=target_id,
@@ -500,6 +527,10 @@ async def capture_ax_snapshot(
         offscreen_count=offscreen_count,
         truncated=truncated,
         captured_at_utc=now_utc,
+        content_fingerprint=content_fp,
+        scan_options=scan_options,
+        font_obfuscation_detected=bool(pua_info["detected"]),
+        pua_char_count=int(pua_info["count"]),
         text=compact_text,
         elements=elements,
     )
@@ -514,6 +545,10 @@ def serialize_snapshot_output(
 ) -> dict[str, Any]:
     """Return token-efficient snapshot dict (full compact or incremental `--since` delta)."""
     out = payload.model_dump() if include_elements else payload.model_dump(exclude={"elements"})
+    if payload.font_obfuscation_detected:
+        out["font_obfuscation_hint"] = (
+            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip to read numeric values visually."
+        )
     if not since_requested:
         return out
 
@@ -521,6 +556,7 @@ def serialize_snapshot_output(
         target_id=payload.target_id,
         url_fingerprint=payload.url_fingerprint,
         previous_snapshot=previous_snapshot,
+        current_scan_options=payload.scan_options or None,
     )
     if eligible and previous_snapshot is not None:
         delta_meta, delta_text = compute_snapshot_delta(payload, previous_snapshot)
@@ -644,9 +680,9 @@ def resolve_ref_target(
     active_target_id: str | None,
     live_fence: dict[str, Any] | None = None,
 ) -> SnapshotElement:
-    """Resolve `@eN` against the profile's latest cached AX snapshot, guarding against stale pages."""
+    """Resolve `@eN` against the active tab's latest cached AX snapshot, guarding against stale pages."""
     norm_ref = normalize_ref_token(ref)
-    snap = store.load_snapshot()
+    snap = store.load_snapshot(target_id=active_target_id) or store.load_snapshot()
     if snap is None or not snap.elements:
         raise InvalidArgsError(
             f"No cached snapshot available to resolve {norm_ref}. Run `oone-browser snapshot` first.",
