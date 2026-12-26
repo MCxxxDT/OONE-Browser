@@ -481,3 +481,117 @@ def test_overlay_no_cmdline_token_atomic_files_and_fast_double_esc(
     # Tick 3 registers second fast tap within 0.8s -> triggers pause!
     app._poll_double_esc(100, 10.25)
     assert app._control_status == "paused"
+
+
+async def test_agent_control_auto_revives_overlay_on_already_open_browser_and_respects_no_overlay(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    import os as _os
+
+    from oone_browser.overlay.win32_window import pick_active_browser_hwnd
+
+    start_calls: list[dict[str, Any]] = []
+    target_calls: list[list[int]] = []
+    lease_calls: list[dict[str, Any]] = []
+
+    class _FakeOverlay:
+        def start(self, *, profile: str, cdp_port: int, target_pids: list[int], **_kw: Any) -> dict[str, Any]:
+            start_calls.append({"profile": profile, "cdp_port": cdp_port, "target_pids": list(target_pids)})
+            write_overlay_info(
+                isolated_paths,
+                profile,
+                {"profile": profile, "pid": _os.getpid(), "udp_port": 45678, "cdp_port": cdp_port, "token": "t"},
+            )
+            return {"running": True, "started_new": True}
+
+        def stop(self, profile: str) -> dict[str, Any]:
+            isolated_paths.overlay_info_path(profile).unlink(missing_ok=True)
+            return {"stopped": True}
+
+        def notify_lease(self, _p: str, **kw: Any) -> bool:
+            lease_calls.append(dict(kw))
+            return True
+
+        def notify_action(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_viewport(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_cursor(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_target(self, _p: str, pids: list[int]) -> bool:
+            target_calls.append(list(pids))
+            return True
+
+    def _fake_port_pids(port: int) -> set[int]:
+        return {24012} if port == 9222 else {55555}
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            listening_pids_fn=_fake_port_pids,
+            probe_ports=(9222,),
+            overlay_manager=_FakeOverlay(),  # type: ignore[arg-type]
+            auto_overlay=True,
+        )
+        # 1. Start browser, then simulate overlay having auto-exited (overlay.json absent).
+        assert (await svc.start()).ok is True
+        start_calls.clear()
+        isolated_paths.overlay_info_path("default").unlink(missing_ok=True)
+
+        # Controlling an already-open page via snapshot auto-revives overlay!
+        assert (await svc.snapshot()).ok is True
+        assert len(start_calls) == 1
+        assert start_calls[0]["cdp_port"] == 9222
+        assert start_calls[0]["target_pids"] == [24012]
+        assert any(call.get("active") is True for call in lease_calls)
+
+        # 2. Fast path: next command sees live overlay PID and does NOT re-spawn start().
+        start_calls.clear()
+        assert (await svc.read()).ok is True
+        assert start_calls == []
+
+        # 3. Cross-port target PID isolation: explicit other port does not mix stale owned_pids.
+        store = svc.get_store("default")
+        store.update_session(
+            cdp_http="http://127.0.0.1:9222",
+            cdp_port=9222,
+            ownership="managed",
+            owned_pids=[24012],
+        )
+        assert svc._resolve_overlay_target_pids("default", 9335) == [55555]
+
+        # 4. Explicit start(overlay=False) suppresses auto-revive until re-enabled.
+        assert (await svc.start(overlay=False)).ok is True
+        isolated_paths.overlay_info_path("default").unlink(missing_ok=True)
+        start_calls.clear()
+        assert (await svc.snapshot()).ok is True
+        assert start_calls == []
+        assert (await svc.overlay_start()).ok is True
+        assert len(start_calls) == 1
+
+    # 5. Multi-window picker prefers visible foreground HWND over minimized first HWND.
+    class _MultiWinUser32:
+        def IsWindow(self, _h: int) -> bool:
+            return True
+
+        def IsWindowVisible(self, _h: int) -> bool:
+            return True
+
+        def IsIconic(self, h: int) -> bool:
+            return h == 101
+
+        def GetForegroundWindow(self) -> int:
+            return 202
+
+    with patch("oone_browser.platform.windows.enum_win32_primary_browser_hwnds", return_value=(True, [101, 202])):
+        assert pick_active_browser_hwnd(_MultiWinUser32(), {24012}, 101) == 202
+

@@ -105,6 +105,9 @@ class BrowserPaths:
     def downloads_configured_flag_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / ".downloads_configured"
 
+    def overlay_disabled_flag_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / ".overlay_disabled"
+
     @property
     def bin_dir(self) -> Path:
         return self._root / "bin"

@@ -293,10 +293,11 @@ class BrowserService(
         ownership: OwnershipMode = "none"
         resumed_from_pause = False
         leases_overlay = command in _AGENT_CONTROL_COMMANDS
-        if leases_overlay and not self._is_profile_paused(profile):
-            self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
         try:
             self._paths.ensure_profile_dirs(profile)
+            if leases_overlay and not self._is_profile_paused(profile):
+                await self._ensure_overlay_for_command(profile, cdp_http=cdp_http, port=port)
+                self._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
             try:
                 if use_lock:
                     async with self._make_lock(profile).acquire():

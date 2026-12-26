@@ -28,7 +28,6 @@ import time
 from typing import Any
 
 from ..paths import BrowserPaths
-from ..platform.windows import enum_win32_primary_browser_hwnds
 from ..state_store import ProfileStateStore
 from .protocol import (
     DoubleEscapeDetector,
@@ -72,6 +71,7 @@ from .win32_gdiplus import (
 from .win32_window import (
     find_insert_after_above_chrome as _find_insert_after_above_chrome_win32,
     is_window_chrome_click as _is_window_chrome_click_win32,
+    pick_active_browser_hwnd as _pick_active_browser_hwnd_win32,
     read_chrome_window_geometry as _read_chrome_window_geometry_win32,
     request_mouse_leave_tracking as _request_mouse_leave_tracking_win32,
     z_order_is_aligned as _z_order_is_aligned_win32,
@@ -189,13 +189,18 @@ class WindowsOverlayApp:
                 self._redraw_pill()
 
     def _find_target_chrome_hwnd(self) -> int:
-        if self._target_hwnd and self._api.user32.IsWindow(self._target_hwnd):
-            return self._target_hwnd
-        ok, hwnds = enum_win32_primary_browser_hwnds(self._target_pids)
-        if ok and hwnds:
-            self._target_hwnd = int(hwnds[0])
-            return self._target_hwnd
-        return 0
+        cur = self._target_hwnd
+        if (
+            cur
+            and self._api.user32.IsWindow(cur)
+            and self._api.user32.IsWindowVisible(cur)
+            and not self._api.user32.IsIconic(cur)
+            and (self._tick_count % 10 != 0)
+        ):
+            return cur
+        picked = _pick_active_browser_hwnd_win32(self._api.user32, self._target_pids, cur)
+        self._target_hwnd = picked
+        return picked
 
     def _read_chrome_geometry(self, hwnd: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
         return _read_chrome_window_geometry_win32(self._api, hwnd)
@@ -613,6 +618,7 @@ class WindowsOverlayApp:
             self._request_exit()
             return
 
+        prev_hwnd = self._target_hwnd
         chrome_hwnd = self._find_target_chrome_hwnd()
         geom = None
         if lease_visible and chrome_hwnd and self._api.user32.IsWindow(chrome_hwnd):
@@ -622,7 +628,12 @@ class WindowsOverlayApp:
         if geom is not None:
             self._missing_ticks = 0
             frame_rect, client_rect = geom
-            geom_changed = (frame_rect != self._frame_rect) or (client_rect != self._client_rect) or (not self._overlay_shown)
+            geom_changed = (
+                (chrome_hwnd != prev_hwnd)
+                or (frame_rect != self._frame_rect)
+                or (client_rect != self._client_rect)
+                or (not self._overlay_shown)
+            )
             self._frame_rect, self._client_rect = frame_rect, client_rect
             self._target_visible = True
             self._overlay_shown = True

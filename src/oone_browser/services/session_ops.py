@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from typing import Any
 
 from ..hooks import ActionEvent, enforce_control_gate
@@ -45,6 +46,13 @@ class SessionServiceMixin:
                 allow_url_new_tab=allow_url_new_tab,
             )
             want_overlay = is_auto_overlay_enabled(overlay if overlay is not None else self._auto_overlay)
+            opt_out_flag = self._paths.overlay_disabled_flag_path(profile)
+            if overlay is False:
+                with suppress(OSError):
+                    opt_out_flag.touch()
+            else:
+                with suppress(OSError):
+                    opt_out_flag.unlink(missing_ok=True)
             if want_overlay:
                 cdp_port_val = int(data.get("cdp_port") or 0)
                 target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
@@ -117,6 +125,8 @@ class SessionServiceMixin:
         include_external: bool = False,
     ) -> CommandResponse:
         async def _op():
+            with suppress(OSError):
+                self._paths.overlay_disabled_flag_path(profile).unlink(missing_ok=True)
             await asyncio.to_thread(self._overlay.stop, profile)
             data, vis, own = await self._sessions.stop(
                 profile=profile,

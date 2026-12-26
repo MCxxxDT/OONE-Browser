@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import time
 from typing import Any
 
+from ..core.window_host import parse_cdp_port
 from ..errors import ControlBlockedError, ErrorCode
 from ..hooks import enforce_control_gate
 from ..models import CommandResponse, OwnershipMode, WindowVisibilityState
+from ..overlay import is_auto_overlay_enabled
+from ..overlay.protocol import is_overlay_process_alive
 
 
 class ControlServiceMixin:
@@ -16,13 +20,58 @@ class ControlServiceMixin:
 
     def _resolve_overlay_target_pids(self: Any, profile: str, cdp_port: int) -> list[int]:
         state = self.get_store(profile).load_state()
-        pids: set[int] = {int(p) for p in state.owned_pids if int(p) > 0}
+        pids: set[int] = set()
+        if cdp_port <= 0 or state.cdp_port == cdp_port:
+            pids.update(int(p) for p in state.owned_pids if int(p) > 0)
         if cdp_port > 0:
             try:
                 pids.update(int(p) for p in self._listening_pids_fn(cdp_port) if int(p) > 0)
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
         return sorted(pids)
+
+    async def _ensure_overlay_for_command(
+        self: Any,
+        profile: str,
+        *,
+        cdp_http: str | None = None,
+        port: int | None = None,
+    ) -> None:
+        """Auto-start or retarget the native overlay when Agent controls an already-open browser."""
+        if not is_auto_overlay_enabled(self._auto_overlay):
+            return
+        if self._paths.overlay_disabled_flag_path(profile).is_file():
+            return
+        if not hasattr(self._overlay, "start"):
+            return
+        state = self.get_store(profile).load_state()
+        cdp_port_val = int(port or 0)
+        if cdp_port_val <= 0 and cdp_http:
+            cdp_port_val = parse_cdp_port(cdp_http, 0)
+        if cdp_port_val <= 0:
+            cdp_port_val = int(state.cdp_port or 0)
+        if cdp_port_val <= 0:
+            return
+
+        live_info = is_overlay_process_alive(self._paths, profile)
+        if live_info is not None:
+            if int(live_info.get("cdp_port") or 0) != cdp_port_val:
+                target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+                if target_pids:
+                    self._overlay.notify_target(profile, target_pids)
+            return
+
+        target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+        if not target_pids:
+            return
+        with suppress(OSError, RuntimeError, ValueError, TypeError):
+            await asyncio.to_thread(
+                self._overlay.start,
+                profile=profile,
+                cdp_port=cdp_port_val,
+                target_pids=target_pids,
+                wait_timeout=2.5,
+            )
 
     def _push_overlay_viewport(self: Any, profile: str, viewport: Any) -> None:
         if isinstance(viewport, dict):
@@ -230,6 +279,8 @@ class ControlServiceMixin:
     ) -> CommandResponse:
         """Start (or re-attach) the OS-native zero-DOM-injection overlay for the active browser."""
         async def _op():
+            with suppress(OSError):
+                self._paths.overlay_disabled_flag_path(profile).unlink(missing_ok=True)
             st_data, vis, own = await self._sessions.status(
                 profile=profile,
                 cdp_http=cdp_http,

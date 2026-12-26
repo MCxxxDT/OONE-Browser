@@ -299,6 +299,7 @@ async def run_recipe_workflow(
                         port=port,
                         dialog_policy=dialog_policy,
                     ) as (store, _state, host, session, own):
+                        await service._ensure_overlay_for_command(profile, cdp_http=cdp_http, port=port)
                         service._overlay.notify_lease(profile, active=True, waiting=False, ttl_seconds=90.0)
                         try:
                             ownership = own

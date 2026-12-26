@@ -150,3 +150,27 @@ def request_mouse_leave_tracking(user32: Any, hwnd: int) -> None:
         user32.TrackMouseEvent(ctypes.byref(tme))
     except OSError:
         pass
+
+
+def pick_active_browser_hwnd(
+    user32: Any,
+    target_pids: set[int],
+    current_hwnd: int,
+) -> int:
+    """Select the best visible/foreground primary browser HWND across multi-window sessions."""
+    from ..platform.windows import enum_win32_primary_browser_hwnds
+
+    ok, hwnds = enum_win32_primary_browser_hwnds(target_pids)
+    if not ok or not hwnds:
+        if current_hwnd and user32.IsWindow(current_hwnd):
+            return current_hwnd
+        return 0
+    fg = int(user32.GetForegroundWindow() or 0)
+    if fg in hwnds and user32.IsWindowVisible(fg) and not user32.IsIconic(fg):
+        return fg
+    if current_hwnd in hwnds and user32.IsWindowVisible(current_hwnd) and not user32.IsIconic(current_hwnd):
+        return current_hwnd
+    for h in hwnds:
+        if user32.IsWindowVisible(h) and not user32.IsIconic(h):
+            return int(h)
+    return int(hwnds[0])

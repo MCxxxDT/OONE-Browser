@@ -204,6 +204,30 @@ def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str
         return None
 
 
+def is_overlay_process_alive(paths: BrowserPaths, profile: str = "default") -> dict[str, Any] | None:
+    """Fast (<0.1ms, zero-UDP) liveness check of the recorded overlay helper PID."""
+    info = read_overlay_info(paths, profile)
+    if not info:
+        return None
+    try:
+        pid = int(info.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        from .win32_gdiplus import is_pid_alive_win32
+
+        return info if is_pid_alive_win32(pid) else None
+    try:
+        os.kill(pid, 0)
+        return info
+    except PermissionError:
+        return info
+    except OSError:
+        return None
+
+
 def write_overlay_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
     """Atomically write `<profile>/overlay.json` with 0600 permissions on creation."""
     info_path = paths.overlay_info_path(profile)
