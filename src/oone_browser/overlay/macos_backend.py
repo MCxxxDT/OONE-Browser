@@ -56,7 +56,7 @@ class MacOSAppKitOverlayBackend:
             "zero_dom_injection": True,
             "click_to_takeover": True,
             "double_esc_takeover": True,
-            "capture_excluded_default": True,
+            "capture_excluded_default": False,
             "zero_permission_pill_buttons": True,
         }
 
@@ -145,8 +145,8 @@ class MacOSAppKitOverlayBackend:
         ]
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")
-        if not is_overlay_capture_excluded():
-            cmd.append("--allow-capture")
+        if is_overlay_capture_excluded():
+            cmd.append("--exclude-capture")
 
         self._popen(
             cmd,

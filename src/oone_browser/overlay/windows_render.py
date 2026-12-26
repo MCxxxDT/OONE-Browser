@@ -184,6 +184,30 @@ def _make_concave_notch_path(
     return path
 
 
+def _make_viewport_frame_path(
+    api: Win32GdiPlusApi,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    bottom_radius: float,
+) -> ctypes.c_void_p:
+    """Build viewport border path: crisp 90-degree top corners flush with Chrome's bar, rounded Windows 11 bottom corners."""
+    gp = api.gdiplus
+    path = ctypes.c_void_p()
+    gp.GdipCreatePath(0, ctypes.byref(path))
+    r = max(1.0, min(float(bottom_radius), w / 2.0, h / 2.0))
+    d = r * 2.0
+    gp.GdipAddPathLine(path, x, y, x + w, y)
+    gp.GdipAddPathLine(path, x + w, y, x + w, y + h - r)
+    gp.GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0)
+    gp.GdipAddPathLine(path, x + w - r, y + h, x + r, y + h)
+    gp.GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0)
+    gp.GdipAddPathLine(path, x, y + h - r, x, y)
+    gp.GdipClosePathFigure(path)
+    return path
+
+
 def _draw_viewport_ambient_glow(
     api: Win32GdiPlusApi,
     gfx: ctypes.c_void_p,
@@ -202,23 +226,24 @@ def _draw_viewport_ambient_glow(
         return
     pulse = 0.88 + 0.12 * math.sin(pulse_phase)
     angle = 25.0 + 16.0 * math.sin(pulse_phase * 0.3)
-    corner_r = 10.5 * scale
+    bot_r = 8.0 * scale
 
-    clip_path = api.make_rounded_path(vx, vy, vw, vh, corner_r)
-    rim_path = api.make_rounded_path(
-        vx + 0.8 * scale, vy + 0.8 * scale, vw - 1.6 * scale, vh - 1.6 * scale, max(2.0, corner_r - 0.8 * scale)
+    clip_path = _make_viewport_frame_path(api, vx, vy, vw, vh, bot_r)
+    rim_path = _make_viewport_frame_path(
+        api, vx + 0.75 * scale, vy + 0.75 * scale, vw - 1.5 * scale, vh - 1.5 * scale, max(2.0, bot_r - 0.75 * scale)
     )
     grad_rect = RectF(vx, vy, vw, vh)
 
-    c1_rgb, c2_rgb = (68, 138, 255), (114, 170, 255)
+    # Calibrated for true sRGB premultiplied alpha (no gamma-2.2 washout): velvety cobalt-sky inner aura
+    c1_rgb, c2_rgb = (59, 130, 246), (112, 168, 255)
     layers = (
-        (32.0, int(round(6 * pulse))),
-        (23.0, int(round(10 * pulse))),
-        (15.5, int(round(17 * pulse))),
-        (9.8, int(round(27 * pulse))),
-        (5.4, int(round(44 * pulse))),
-        (2.5, int(round(78 * pulse))),
-        (1.25, int(round(188 * pulse))),
+        (30.0, int(round(10 * pulse))),
+        (21.0, int(round(16 * pulse))),
+        (14.0, int(round(26 * pulse))),
+        (8.6, int(round(42 * pulse))),
+        (4.6, int(round(72 * pulse))),
+        (2.2, int(round(125 * pulse))),
+        (1.2, int(round(215 * pulse))),
     )
 
     try:
@@ -409,29 +434,29 @@ def _draw_oone_brand_mark(
     is_paused: bool,
     pulse: float,
 ) -> tuple[bool, float]:
-    """Draw tiny luminous status pulse dot + crisp official Gothic OONE logo PNG; return `(has_logo, text_x)`."""
-    dot_d = 5.6 * scale
-    dot_cx = body_l + 17.0 * scale
+    """Draw refined status LED dot + razor-sharp official Gothic OONE logo PNG; return `(has_logo, text_x)`."""
+    dot_d = 5.4 * scale
+    dot_cx = body_l + 15.0 * scale
     dot_cy = top_y + notch_h / 2.0
     if is_paused:
         _fill_ellipse(api, gfx, argb(190, 148, 163, 184), dot_cx - dot_d / 2.0, dot_cy - dot_d / 2.0, dot_d, dot_d)
     else:
         dot_rgb = (96, 165, 250)
         _fill_radial_glow(
-            api, gfx, cx=dot_cx, cy=dot_cy, rx=10.5 * scale, ry=10.5 * scale,
-            center_col=argb(int(round(115 * pulse)), *dot_rgb), edge_col=argb(0, *dot_rgb),
+            api, gfx, cx=dot_cx, cy=dot_cy, rx=7.8 * scale, ry=7.8 * scale,
+            center_col=argb(int(round(92 * pulse)), *dot_rgb), edge_col=argb(0, *dot_rgb),
         )
         _fill_ellipse(api, gfx, argb(255, *dot_rgb), dot_cx - dot_d / 2.0, dot_cy - dot_d / 2.0, dot_d, dot_d)
 
     logo_img = api.get_oone_logo_image()
     if logo_img is not None:
-        logo_h = 15.2 * scale
+        logo_h = 14.4 * scale
         logo_w = logo_h * 3.61  # exact 256x71 wordmark aspect ratio
-        lx = body_l + 26.5 * scale
-        ly = top_y + (notch_h - logo_h) / 2.0 + 0.4 * scale
+        lx = body_l + 24.5 * scale
+        ly = top_y + (notch_h - logo_h) / 2.0 + 0.3 * scale
         api.gdiplus.GdipDrawImageRect(gfx, logo_img, float(lx), float(ly), float(logo_w), float(logo_h))
         return True, lx + logo_w + 8.5 * scale
-    return False, body_l + 28.0 * scale
+    return False, body_l + 26.0 * scale
 
 
 def _draw_notch_controls(
@@ -450,28 +475,29 @@ def _draw_notch_controls(
     btn_h = 22.0 * scale
     btn_y = top_y + (notch_h - btn_h) / 2.0
     abort_d = 22.0 * scale
-    prim_w = (64.0 if is_paused else 44.0) * scale
-    ax = body_r - 12.0 * scale - abort_d
+    prim_w = (62.0 if is_paused else 44.0) * scale
+    ax = body_r - 10.5 * scale - abort_d
     px = ax - 5.0 * scale - prim_w
 
     p_rect = RectF(px, btn_y, prim_w, btn_h)
     p_path = api.make_rounded_path(px, btn_y, prim_w, btn_h, btn_h / 2.0)
     if is_paused:
         # Monochrome luxury crisp white pill button with obsidian ink (Apple / Linear / Vercel aesthetic)
-        c1 = argb(255, 255, 255, 255) if hover_btn == "primary" else argb(248, 244, 246, 250)
-        c2 = argb(255, 242, 245, 250) if hover_btn == "primary" else argb(246, 228, 233, 242)
+        c1 = argb(255, 255, 255, 255) if hover_btn == "primary" else argb(250, 246, 248, 252)
+        c2 = argb(255, 240, 244, 250) if hover_btn == "primary" else argb(248, 230, 235, 244)
         _fill_gradient_path(api, gfx, p_path, p_rect, c1, c2, angle=90.0)
-        ix, iy = px + 11.5 * scale, btn_y + btn_h / 2.0
-        tri = (PointF * 3)(PointF(ix, iy - 3.2 * scale), PointF(ix, iy + 3.2 * scale), PointF(ix + 5.0 * scale, iy))
+        ix, iy = px + 11.0 * scale, btn_y + btn_h / 2.0
+        tri = (PointF * 3)(PointF(ix, iy - 3.1 * scale), PointF(ix, iy + 3.1 * scale), PointF(ix + 4.8 * scale, iy))
         tb = ctypes.c_void_p()
-        if gp.GdipCreateSolidFill(argb(245, 11, 15, 24), ctypes.byref(tb)) == 0 and tb.value:
+        if gp.GdipCreateSolidFill(argb(248, 11, 15, 24), ctypes.byref(tb)) == 0 and tb.value:
             gp.GdipFillPolygon(gfx, tb, tri, 3, 0)
             gp.GdipDeleteBrush(tb)
     else:
-        bg = argb(44, 255, 255, 255) if hover_btn == "primary" else argb(14, 255, 255, 255)
+        # True-sRGB subtle translucent dark glass button (clean & understated, never muddy gray)
+        bg = argb(46, 255, 255, 255) if hover_btn == "primary" else argb(22, 255, 255, 255)
         _fill_solid_path(api, gfx, p_path, bg)
         _stroke_path(
-            api, gfx, p_path, argb(62 if hover_btn == "primary" else 24, 255, 255, 255), max(0.9, 0.9 * scale)
+            api, gfx, p_path, argb(76 if hover_btn == "primary" else 36, 255, 255, 255), max(0.9, 0.9 * scale)
         )
     gp.GdipDeletePath(p_path)
 
@@ -566,9 +592,9 @@ def draw_pill_surface(
     """Render Muse-style obsidian top-center concave notch with soft cobalt-blue under-glow."""
     gp = api.gdiplus
     pulse = 0.84 + 0.16 * math.sin(pulse_phase)
-    notch_h = max(28.0 * scale, float(h) - 28.0 * scale)
-    ear_r = 13.0 * scale
-    side_margin = 34.0 * scale
+    notch_h = max(28.0 * scale, float(h) - 26.0 * scale)
+    ear_r = 12.5 * scale
+    side_margin = 30.0 * scale
     body_l = side_margin
     body_r = max(body_l + 140.0 * scale, float(w) - side_margin)
     body_w = body_r - body_l
@@ -578,15 +604,15 @@ def draw_pill_surface(
     if not is_paused:
         glow_rgb = (78, 148, 255)
         glow_cy = notch_h * 0.56
-        glow_rx = min(body_w * 0.54 + 14.0 * scale, float(w) * 0.5 - 2.0)
-        glow_ry = min(notch_h * 0.65 + 14.0 * scale, float(h) - glow_cy - 2.0)
+        glow_rx = min(body_w * 0.53 + 13.0 * scale, float(w) * 0.5 - 2.0)
+        glow_ry = min(notch_h * 0.64 + 13.0 * scale, float(h) - glow_cy - 2.0)
         _fill_radial_glow(
             api, gfx, cx=(body_l + body_r) / 2.0, cy=glow_cy,
             rx=max(10.0, glow_rx), ry=max(10.0, glow_ry),
-            center_col=argb(int(round(96 * pulse)), *glow_rgb), edge_col=argb(0, *glow_rgb),
+            center_col=argb(int(round(120 * pulse)), *glow_rgb), edge_col=argb(0, *glow_rgb),
         )
     # Soft ambient grounding shadow directly beneath the obsidian curve
-    shadow_passes = ((7.0, 5.5, 6), (4.5, 3.6, 12), (2.4, 2.0, 20), (1.1, 0.9, 28)) if is_paused else ((5.5, 4.5, 10), (3.0, 2.5, 18), (1.3, 1.1, 28))
+    shadow_passes = ((7.5, 5.5, 10), (4.8, 3.6, 18), (2.4, 2.0, 28), (1.1, 0.9, 38)) if is_paused else ((5.5, 4.5, 14), (3.0, 2.5, 24), (1.3, 1.1, 36))
     for dy, spread, alpha in shadow_passes:
         sh_path = _make_concave_notch_path(
             api,

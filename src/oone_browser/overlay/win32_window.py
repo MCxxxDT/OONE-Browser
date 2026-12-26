@@ -11,6 +11,7 @@ from .win32_gdiplus import (
     NON_CLIENT_TAKEOVER_IGNORE_CODES,
     SMTO_ABORTIFHUNG,
     WM_NCHITTEST,
+    WNDENUMPROC,
     wintypes,
 )
 
@@ -176,22 +177,70 @@ def pick_active_browser_hwnd(
     return int(hwnds[0])
 
 
+def read_chrome_render_viewport_rect(
+    api: Any,
+    chrome_hwnd: int,
+    client_rect: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    """Read Chrome's native `Chrome_RenderWidgetHostHWND` bounds clipped strictly to `client_rect`."""
+    if wintypes is None or WNDENUMPROC is None or not chrome_hwnd:
+        return None
+    u = api.user32
+    if not hasattr(u, "EnumChildWindows") or not hasattr(u, "GetClassNameW"):
+        return None
+    cl, ct, cw, ch = client_rect
+    if cw < 160 or ch < 120:
+        return None
+    c_right, c_bottom = cl + cw, ct + ch
+    best_rect: tuple[int, int, int, int] | None = None
+    best_area = 0
+    cls_buf = ctypes.create_unicode_buffer(64)
+    rc = wintypes.RECT()
+
+    def _cb(child_hwnd: int, _lp: int) -> bool:
+        nonlocal best_rect, best_area
+        if not u.IsWindowVisible(child_hwnd):
+            return True
+        if u.GetClassNameW(child_hwnd, cls_buf, 64) <= 0 or cls_buf.value != "Chrome_RenderWidgetHostHWND":
+            return True
+        if not u.GetWindowRect(child_hwnd, ctypes.byref(rc)):
+            return True
+        rl = max(cl, int(rc.left))
+        rt = max(ct, int(rc.top))
+        rr = min(c_right, int(rc.right))
+        rb = min(c_bottom, int(rc.bottom))
+        rw, rh = rr - rl, rb - rt
+        if rw >= 160 and rh >= 120 and (rw * rh) > best_area:
+            best_area = rw * rh
+            best_rect = (rl, rt, rw, rh)
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    try:
+        u.EnumChildWindows(chrome_hwnd, cb, 0)
+    except OSError:
+        return None
+    return best_rect
+
+
 def compute_viewport_and_notch_layout(
     *,
     frame_rect: tuple[int, int, int, int],
     client_rect: tuple[int, int, int, int],
     scale: float,
     toolbar_height_px: int | None,
+    render_viewport_rect: tuple[int, int, int, int] | None = None,
     viewport_h: float = 0.0,
     viewport_dpr: float = 1.0,
+    viewport_reported: bool = False,
     is_paused: bool,
     offset_x: int,
     offset_y: int,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], int, int, int | None]:
     """Compute `(viewport_rect_in_frame, notch_screen_rect, clamped_ox, clamped_oy, updated_tb)`.
 
-    Docks the glow frame cleanly onto Chrome's web viewport (right below the toolbar/bookmarks bar)
-    and attaches the Muse-style concave top notch flush to the viewport's top-center edge.
+    Prefers Chrome's native `Chrome_RenderWidgetHostHWND` rect (0px drift across bookmarks-bar
+    toggles, side panels, and zoom), falling back cleanly to reported CDP viewport or toolbar cache.
     """
     fl, ft, fw, fh = frame_rect
     cl, ct, cw, ch = client_rect
@@ -199,23 +248,30 @@ def compute_viewport_and_notch_layout(
         cl, ct, cw, ch = fl, ft, fw, fh
 
     updated_tb = toolbar_height_px
-    if ch > 120 and viewport_h > 0:
-        cand_tb = int(round(ch - viewport_h * max(0.5, viewport_dpr)))
-        if 0 <= cand_tb <= int(round(260.0 * max(1.0, viewport_dpr))):
-            updated_tb = cand_tb
-
-    default_tb = int(round(min(92.0 * scale, ch * 0.16)))
-    tb = default_tb if updated_tb is None else max(0, min(int(updated_tb), max(0, ch - 120)))
-    vl = max(0, cl - fl)
-    vt = max(0, (ct - ft) + tb)
-    vw = max(120, min(fw - vl, cw))
-    vh = max(100, min(fh - vt, ch - tb))
+    if render_viewport_rect is not None and render_viewport_rect[2] >= 160 and render_viewport_rect[3] >= 120:
+        rl, rt, rw, rh = render_viewport_rect
+        vl = max(0, rl - fl)
+        vt = max(0, rt - ft)
+        vw = max(120, min(fw - vl, rw))
+        vh = max(100, min(fh - vt, rh))
+        updated_tb = max(0, rt - ct)
+    else:
+        if viewport_reported and ch > 120 and viewport_h > 0:
+            cand_tb = int(round(ch - viewport_h * max(0.5, viewport_dpr)))
+            if 0 <= cand_tb <= int(round(260.0 * max(1.0, viewport_dpr))):
+                updated_tb = cand_tb
+        default_tb = int(round(min(87.0 * scale, ch * 0.16)))
+        tb = default_tb if updated_tb is None else max(0, min(int(updated_tb), max(0, ch - 120)))
+        vl = max(0, cl - fl)
+        vt = max(0, (ct - ft) + tb)
+        vw = max(120, min(fw - vl, cw))
+        vh = max(100, min(fh - vt, ch - tb))
     vp_in_frame = (vl, vt, vw, vh)
 
-    body_w = 282.0 if is_paused else 274.0
-    ear_pad = 34.0  # concave ear flare + zero-clip radial glow margin on each side
+    body_w = 266.0 if is_paused else 258.0
+    ear_pad = 30.0  # concave ear flare + zero-clip radial glow margin on each side
     pw = min(max(220, int(round((body_w + ear_pad * 2.0) * scale))), max(220, vw - 16))
-    ph = int(round((34.0 + 28.0) * scale))  # 34px notch body + 28px zero-clip under-glow pad
+    ph = int(round((34.0 + 26.0) * scale))  # 34px notch body + 26px zero-clip under-glow pad
 
     vp_screen_l = fl + vl
     vp_screen_t = ft + vt

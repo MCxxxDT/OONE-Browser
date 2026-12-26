@@ -263,16 +263,24 @@ def test_double_escape_detector_and_capture_exclusion_defaults(monkeypatch: pyte
     det.reset()
     assert det.feed(True, 12.0) is False
 
-    # Overlay capture exclusion defaults True and respects explicit opt-out env.
+    # Overlay is screenshot-visible by default (CDP screenshots never see OS overlays), with explicit opt-in exclusion.
+    monkeypatch.delenv("OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE", raising=False)
     monkeypatch.delenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", raising=False)
+    assert is_overlay_capture_excluded() is False
+    monkeypatch.setenv("OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE", "1")
+    assert is_overlay_capture_excluded() is True
+    monkeypatch.setenv("OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE", "0")
+    assert is_overlay_capture_excluded() is False
+    monkeypatch.delenv("OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE", raising=False)
+    monkeypatch.setenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", "0")
     assert is_overlay_capture_excluded() is True
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", "1")
     assert is_overlay_capture_excluded() is False
 
     win_caps = WindowsWin32OverlayBackend().capabilities()
     mac_caps = MacOSAppKitOverlayBackend().capabilities()
-    assert win_caps["capture_excluded_default"] is True
-    assert mac_caps["capture_excluded_default"] is True
+    assert win_caps["capture_excluded_default"] is False
+    assert mac_caps["capture_excluded_default"] is False
     assert mac_caps["double_esc_takeover"] is True
     assert tuple(int(p) for p in __version__.split(".")[:2]) >= (0, 5)
 

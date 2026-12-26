@@ -35,6 +35,7 @@ DWMWA_EXTENDED_FRAME_BOUNDS = 9
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
+PIXEL_FORMAT_32BPP_PARGB = 0x000E200B
 
 WM_DESTROY = 0x0002
 WM_TIMER = 0x0113
@@ -61,6 +62,7 @@ LRESULT = ctypes.c_ssize_t
 if sys.platform == "win32" and hasattr(ctypes, "WINFUNCTYPE") and wintypes is not None:
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
     HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     class WNDCLASSEXW(ctypes.Structure):
         _fields_ = [
@@ -134,6 +136,7 @@ if sys.platform == "win32" and hasattr(ctypes, "WINFUNCTYPE") and wintypes is no
 else:  # pragma: no cover - non-Windows import safety
     WNDPROC = None
     HOOKPROC = None
+    WNDENUMPROC = None
     WNDCLASSEXW = None  # type: ignore[assignment,misc]
     BITMAPINFOHEADER = None  # type: ignore[assignment,misc]
     BITMAPINFO = None  # type: ignore[assignment,misc]
@@ -208,6 +211,10 @@ class Win32GdiPlusApi:
         u.SetWindowPos.restype = wintypes.BOOL
         u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
         u.GetWindow.restype = wintypes.HWND
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetClassNameW.restype = ctypes.c_int
+        u.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        u.EnumChildWindows.restype = wintypes.BOOL
         u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u.GetWindowRect.restype = wintypes.BOOL
         u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -307,6 +314,13 @@ class Win32GdiPlusApi:
         gp.GdiplusShutdown.restype = None
         gp.GdipCreateFromHDC.argtypes = [wintypes.HDC, ctypes.POINTER(ctypes.c_void_p)]
         gp.GdipCreateFromHDC.restype = ctypes.c_int
+        gp.GdipCreateBitmapFromScan0.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        gp.GdipCreateBitmapFromScan0.restype = ctypes.c_int
+        gp.GdipGetImageGraphicsContext.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipGetImageGraphicsContext.restype = ctypes.c_int
         gp.GdipDeleteGraphics.argtypes = [ctypes.c_void_p]
         gp.GdipDeleteGraphics.restype = ctypes.c_int
         gp.GdipGraphicsClear.argtypes = [ctypes.c_void_p, wintypes.DWORD]
@@ -509,18 +523,35 @@ class Win32GdiPlusApi:
             self.user32.ReleaseDC(0, screen_dc)
             return
         old_bmp = self.gdi32.SelectObject(mem_dc, hbmp)
+        pargb_bmp = ctypes.c_void_p()
         gfx = ctypes.c_void_p()
         try:
-            if self.gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(gfx)) == 0 and gfx.value:
+            # Wrap DIB bits as true PixelFormat32bppPARGB so UpdateLayeredWindow gets exact premultiplied alpha
+            # with zero RGB>Alpha overflow, and use CompositingQualityDefault (0) to avoid gamma-2.2 washout.
+            created = (
+                bool(bits_ptr.value)
+                and self.gdiplus.GdipCreateBitmapFromScan0(
+                    int(w), int(h), int(w) * 4, PIXEL_FORMAT_32BPP_PARGB, bits_ptr.value, ctypes.byref(pargb_bmp)
+                ) == 0
+                and bool(pargb_bmp.value)
+                and self.gdiplus.GdipGetImageGraphicsContext(pargb_bmp, ctypes.byref(gfx)) == 0
+                and bool(gfx.value)
+            )
+            if not created:
+                created = self.gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(gfx)) == 0 and bool(gfx.value)
+            if created:
                 self.gdiplus.GdipSetSmoothingMode(gfx, 4)  # SmoothingModeAntiAlias
                 self.gdiplus.GdipSetPixelOffsetMode(gfx, 4)  # PixelOffsetModeHighQuality
-                self.gdiplus.GdipSetCompositingQuality(gfx, 2)  # CompositingQualityHighQuality
+                self.gdiplus.GdipSetCompositingQuality(gfx, 0)  # CompositingQualityDefault (true sRGB alpha)
                 self.gdiplus.GdipSetInterpolationMode(gfx, 7)  # InterpolationModeHighQualityBicubic
                 self.gdiplus.GdipSetTextRenderingHint(gfx, 4)  # AntiAliasGridFit
                 self.gdiplus.GdipGraphicsClear(gfx, 0x00000000)
                 draw_fn(gfx, w, h)
                 self.gdiplus.GdipDeleteGraphics(gfx)
                 gfx = ctypes.c_void_p()
+            if pargb_bmp.value:
+                self.gdiplus.GdipDisposeImage(pargb_bmp)
+                pargb_bmp = ctypes.c_void_p()
 
             pt_dst = wintypes.POINT(int(x), int(y))
             sz = wintypes.SIZE(int(w), int(h))
@@ -540,6 +571,8 @@ class Win32GdiPlusApi:
         finally:
             if gfx.value:
                 self.gdiplus.GdipDeleteGraphics(gfx)
+            if pargb_bmp.value:
+                self.gdiplus.GdipDisposeImage(pargb_bmp)
             self.gdi32.SelectObject(mem_dc, old_bmp)
             self.gdi32.DeleteObject(hbmp)
             self.gdi32.DeleteDC(mem_dc)

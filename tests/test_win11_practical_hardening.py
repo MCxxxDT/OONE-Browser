@@ -595,3 +595,45 @@ async def test_agent_control_auto_revives_overlay_on_already_open_browser_and_re
     with patch("oone_browser.platform.windows.enum_win32_primary_browser_hwnds", return_value=(True, [101, 202])):
         assert pick_active_browser_hwnd(_MultiWinUser32(), {24012}, 101) == 202
 
+
+def test_viewport_and_notch_layout_locks_to_native_render_rect_and_ignores_fake_placeholder() -> None:
+    from oone_browser.overlay.win32_window import compute_viewport_and_notch_layout
+
+    frame = (159, 165, 1935, 1416)
+    client = (161, 165, 1931, 1414)
+    # Chrome window without bookmarks bar: native render child starts 97px below client top.
+    render_vp = (161, 262, 1931, 1317)
+    vp_in_frame, pill_rect, _ox, _oy, tb = compute_viewport_and_notch_layout(
+        frame_rect=frame,
+        client_rect=client,
+        scale=1.5,
+        toolbar_height_px=138,
+        render_viewport_rect=render_vp,
+        viewport_h=720.0,
+        viewport_dpr=1.0,
+        viewport_reported=False,
+        is_paused=False,
+        offset_x=0,
+        offset_y=0,
+    )
+    assert vp_in_frame == (2, 97, 1931, 1317)
+    assert tb == 97
+    assert pill_rect[1] == 262  # Notch flush to exact bottom of Chrome address bar.
+
+    # Without render_viewport_rect and before real UDP viewport arrives, fake 720.0 must NOT poison toolbar_height_px.
+    vp2, _pill2, _ox2, _oy2, tb2 = compute_viewport_and_notch_layout(
+        frame_rect=(0, 0, 1400, 960),
+        client_rect=(0, 0, 1400, 960),
+        scale=1.0,
+        toolbar_height_px=None,
+        render_viewport_rect=None,
+        viewport_h=720.0,
+        viewport_dpr=1.0,
+        viewport_reported=False,
+        is_paused=False,
+        offset_x=0,
+        offset_y=0,
+    )
+    assert tb2 is None
+    assert vp2[1] == 87  # Clean default toolbar height, NOT 960 - 720 = 240!
+

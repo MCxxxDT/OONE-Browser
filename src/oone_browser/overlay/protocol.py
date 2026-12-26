@@ -43,12 +43,20 @@ class OverlayViewportRect:
 
 
 def is_overlay_capture_excluded() -> bool:
-    """Default True so OS screen-capture tools never feed OONE's own overlay back into vision models."""
-    return os.getenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", "").strip().lower() not in {
-        "1",
-        "true",
-        "yes",
-    }
+    """Default False so users can screenshot/record the overlay; CDP screenshots never see OS overlays.
+
+    Set `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` (or `OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE=0`)
+    when running an external desktop-level computer-use agent that needs the overlay hidden.
+    """
+    opt_in = os.getenv("OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE", "").strip().lower()
+    if opt_in in {"1", "true", "yes"}:
+        return True
+    if opt_in in {"0", "false", "no"}:
+        return False
+    legacy = os.getenv("OONE_BROWSER_OVERLAY_CAPTURE_VISIBLE", "").strip().lower()
+    if legacy in {"0", "false", "no"}:
+        return True
+    return False
 
 
 def resolve_overlay_hold_seconds(default: float = 60.0) -> float:

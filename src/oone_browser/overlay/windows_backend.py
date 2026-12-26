@@ -27,7 +27,7 @@ class WindowsWin32OverlayBackend:
             "zero_dom_injection": True,
             "click_to_takeover": os.name == "nt",
             "double_esc_takeover": os.name == "nt",
-            "capture_excluded_default": True,
+            "capture_excluded_default": False,
             "zero_permission_pill_buttons": True,
         }
 
@@ -59,8 +59,8 @@ class WindowsWin32OverlayBackend:
         ]
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")
-        if not is_overlay_capture_excluded():
-            cmd.append("--allow-capture")
+        if is_overlay_capture_excluded():
+            cmd.append("--exclude-capture")
 
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,

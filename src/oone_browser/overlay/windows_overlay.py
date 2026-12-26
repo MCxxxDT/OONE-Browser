@@ -1,17 +1,8 @@
 """Native Windows Win32 + GDI+ zero-DOM-injection dual-window transparent overlay.
 
-Architecture:
-- Window 1 (`glow_hwnd`): `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
-  Click-through layered frame flush with Chrome (`DWMWA_EXTENDED_FRAME_BOUNDS`), drawing smooth
-  anti-aliased GDI+ luminous cyan-blue edge glow + crisp vector Agent cursor + frosted action pill.
-- Window 2 (`pill_hwnd`): `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
-  Interactive bottom-center dark frosted control capsule (`OONE Agent`, `[接管 / 交回 Agent]`,
-  `[终止任务]`), returning `MA_NOACTIVATE` on click so Chrome focus is never stolen.
-- Z-order docking: Walk `GW_HWNDPREV` above the target Chrome HWND so the overlay floats strictly
-  above Chrome and strictly behind any unrelated app covering Chrome (never global `HWND_TOPMOST`).
-- Instant physical click-to-takeover: Decoupled `WH_MOUSE_LL` hook checks `WindowFromPoint` ->
-  `GA_ROOT == chrome_hwnd` and posts `WM_APP_CLICK_PAUSE` (<0.2ms hook time, zero mouse lag),
-  writing `paused` directly to `state.db` to halt in-flight actions and enter zero-token wait.
+- `glow_hwnd`: click-through layered frame flush with Chrome viewport, drawing GDI+ ambient glow & cursor.
+- `pill_hwnd`: non-activating top-center concave control notch (`OONE`, `[接管 / ▶ 交回]`, `×`).
+- Z-order docking walks `GW_HWNDPREV` above Chrome (never global `HWND_TOPMOST`); `WH_MOUSE_LL` posts `WM_APP_CLICK_PAUSE`.
 """
 
 from __future__ import annotations
@@ -73,6 +64,7 @@ from .win32_window import (
     find_insert_after_above_chrome as _find_insert_after_above_chrome_win32,
     is_window_chrome_click as _is_window_chrome_click_win32,
     pick_active_browser_hwnd as _pick_active_browser_hwnd_win32,
+    read_chrome_render_viewport_rect as _read_chrome_render_viewport_rect_win32,
     read_chrome_window_geometry as _read_chrome_window_geometry_win32,
     request_mouse_leave_tracking as _request_mouse_leave_tracking_win32,
     z_order_is_aligned as _z_order_is_aligned_win32,
@@ -98,7 +90,7 @@ class WindowsOverlayApp:
         target_pids: list[int],
         token: str,
         auto_takeover_on_click: bool = True,
-        exclude_from_capture: bool = True,
+        exclude_from_capture: bool = False,
     ) -> None:
         self._paths = paths
         self._profile = profile
@@ -131,11 +123,13 @@ class WindowsOverlayApp:
         self._viewport_w: float = 1280.0
         self._viewport_h: float = 720.0
         self._viewport_dpr: float = 1.0
+        self._viewport_reported: bool = False
         self._target_hwnd: int = 0
         self._target_visible: bool = False
         self._overlay_shown: bool = False
         self._frame_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._client_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._render_viewport_rect: tuple[int, int, int, int] | None = None
         self._viewport_rect_in_frame: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._toolbar_height_px: int | None = None
         self._pill_rect_screen: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -478,6 +472,7 @@ class WindowsOverlayApp:
             self._viewport_w = float(msg["width"])
         if float(msg.get("height") or 0) > 0:
             self._viewport_h = float(msg["height"])
+            self._viewport_reported = True
         if float(msg.get("device_scale_factor") or 0) > 0:
             self._viewport_dpr = float(msg["device_scale_factor"])
 
@@ -532,7 +527,8 @@ class WindowsOverlayApp:
         scale = self._get_scale_for_hwnd(hwnd)
         vp_in_frame, (pl, pt, pw, ph), ox, oy, self._toolbar_height_px = _compute_viewport_and_notch_win32(
             frame_rect=self._frame_rect, client_rect=self._client_rect, scale=scale,
-            toolbar_height_px=self._toolbar_height_px, viewport_h=self._viewport_h, viewport_dpr=self._viewport_dpr,
+            toolbar_height_px=self._toolbar_height_px, render_viewport_rect=self._render_viewport_rect,
+            viewport_h=self._viewport_h, viewport_dpr=self._viewport_dpr, viewport_reported=self._viewport_reported,
             is_paused=(self._control_status == "paused"), offset_x=self._pill_offset_x, offset_y=self._pill_offset_y,
         )
         self._viewport_rect_in_frame = vp_in_frame
@@ -624,13 +620,15 @@ class WindowsOverlayApp:
         if geom is not None:
             self._missing_ticks = 0
             frame_rect, client_rect = geom
+            render_vp = _read_chrome_render_viewport_rect_win32(self._api, chrome_hwnd, client_rect)
             geom_changed = (
                 (chrome_hwnd != prev_hwnd)
                 or (frame_rect != self._frame_rect)
                 or (client_rect != self._client_rect)
+                or (render_vp != self._render_viewport_rect)
                 or (not self._overlay_shown)
             )
-            self._frame_rect, self._client_rect = frame_rect, client_rect
+            self._frame_rect, self._client_rect, self._render_viewport_rect = frame_rect, client_rect, render_vp
             self._target_visible = True
             self._overlay_shown = True
             self._position_pill_for_frame(
@@ -773,6 +771,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-pids", default="")
     parser.add_argument("--token", default=None)
     parser.add_argument("--no-click-takeover", action="store_true")
+    parser.add_argument("--exclude-capture", action="store_true")
     parser.add_argument("--allow-capture", action="store_true")
     args = parser.parse_args(argv)
 
@@ -785,7 +784,7 @@ def _main(argv: list[str] | None = None) -> int:
         target_pids=pids,
         token=str(args.token or secrets.token_hex(24)),
         auto_takeover_on_click=not bool(args.no_click_takeover),
-        exclude_from_capture=not bool(args.allow_capture),
+        exclude_from_capture=bool(args.exclude_capture) and not bool(args.allow_capture),
     )
     return app.run()
 

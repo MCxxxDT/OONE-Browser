@@ -21,7 +21,7 @@ struct OverlayConfig {
     var infoPath: String = ""
     var token: String = ""
     var autoTakeoverOnClick: Bool = true
-    var excludeFromCapture: Bool = true
+    var excludeFromCapture: Bool = false
 }
 
 func parseArgs() -> OverlayConfig {
@@ -53,6 +53,8 @@ func parseArgs() -> OverlayConfig {
             cfg.token = next; i += 2
         case "--no-click-takeover":
             cfg.autoTakeoverOnClick = false; i += 1
+        case "--exclude-capture":
+            cfg.excludeFromCapture = true; i += 1
         case "--allow-capture":
             cfg.excludeFromCapture = false; i += 1
         default:
