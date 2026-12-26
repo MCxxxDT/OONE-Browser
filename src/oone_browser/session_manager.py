@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from .core.cdp_http import assert_loopback_cdp_url
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_text, redact_url
 from .core.transport import (
@@ -77,6 +78,7 @@ def _normalize_cdp_http(cdp_http: str | None, port: int | None) -> tuple[str | N
         clean = cdp_http.strip().rstrip("/")
         if not clean.startswith(("http://", "https://")):
             raise InvalidArgsError(f"Invalid --cdp-http URL: {cdp_http!r}")
+        assert_loopback_cdp_url(clean)
         return clean, parse_cdp_port(clean, 9222)
     if port is not None:
         p = int(port)
@@ -127,8 +129,16 @@ class SessionManager:
         self._profile_processes_fn = profile_processes_fn
         self._keep_warm_sessions = bool(keep_warm_sessions)
         self._warm_sessions: dict[str, _WarmSessionEntry] = {}
+        self._warm_locks: dict[str, asyncio.Lock] = {}
         self._probe_ports: tuple[int, ...] = tuple(int(p) for p in probe_ports if int(p) > 0)
         self._command_timeout = float(command_timeout)
+
+    def _get_warm_lock(self, profile: str) -> asyncio.Lock:
+        lock = self._warm_locks.get(profile)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._warm_locks[profile] = lock
+        return lock
 
     def make_store(self, profile: str) -> ProfileStateStore:
         self._paths.ensure_profile_dirs(profile)
@@ -359,7 +369,7 @@ class SessionManager:
                     ownership=ownership,
                     active_target_id=session.tab_id,
                 )
-        except Exception:
+        except BaseException:
             await session.close()
             raise
         return store, state, host, session, ownership
@@ -399,32 +409,33 @@ class SessionManager:
             async with self.make_session(cdp_http) as session:
                 yield session
             return
-        entry = self._warm_sessions.get(profile)
-        if (
-            entry is not None
-            and entry.cdp_http == cdp_http
-            and entry.cdp_port == cdp_port
-            and self._is_warm_transport_alive(entry.session)
-        ):
-            session = entry.session
-        else:
-            if entry is not None:
-                await self.invalidate_warm_session(profile)
-            session = self.make_session(cdp_http)
-            await session.connect()
-            self._warm_sessions[profile] = _WarmSessionEntry(cdp_http, cdp_port, session, time.monotonic())
-        try:
-            yield session
-        except Exception as exc:
-            if isinstance(exc, BrowserConnectionError) or not self._is_warm_transport_alive(session):
-                await self.invalidate_warm_session(profile)
-            raise
-        else:
-            cur = self._warm_sessions.get(profile)
-            if cur is not None and cur.session is session and self._is_warm_transport_alive(session):
-                cur.last_used_mono = time.monotonic()
-            elif not self._is_warm_transport_alive(session):
-                await self.invalidate_warm_session(profile)
+        async with self._get_warm_lock(profile):
+            entry = self._warm_sessions.get(profile)
+            if (
+                entry is not None
+                and entry.cdp_http == cdp_http
+                and entry.cdp_port == cdp_port
+                and self._is_warm_transport_alive(entry.session)
+            ):
+                session = entry.session
+            else:
+                if entry is not None:
+                    await self.invalidate_warm_session(profile)
+                session = self.make_session(cdp_http)
+                await session.connect()
+                self._warm_sessions[profile] = _WarmSessionEntry(cdp_http, cdp_port, session, time.monotonic())
+            try:
+                yield session
+            except BaseException as exc:
+                if isinstance(exc, BrowserConnectionError) or not self._is_warm_transport_alive(session):
+                    await self.invalidate_warm_session(profile)
+                raise
+            else:
+                cur = self._warm_sessions.get(profile)
+                if cur is not None and cur.session is session and self._is_warm_transport_alive(session):
+                    cur.last_used_mono = time.monotonic()
+                elif not self._is_warm_transport_alive(session):
+                    await self.invalidate_warm_session(profile)
 
     async def _try_acquire_warm_session(
         self,
@@ -463,9 +474,7 @@ class SessionManager:
             return None
 
         ownership: OwnershipMode = (
-            state.ownership
-            if state.cdp_port == desired_port and state.ownership != "none"
-            else "external"
+            state.ownership if state.cdp_port == desired_port and state.ownership != "none" else "external"
         )
         host = self.make_window_host(
             profile=profile,
@@ -492,10 +501,10 @@ class SessionManager:
                 await session.retain_page_domain()
         try:
             yield bundle
-        except Exception as exc:
+        except BaseException as exc:
             if (
                 isinstance(exc, BrowserConnectionError)
-                or is_stale_target_session_error(exc)
+                or (isinstance(exc, Exception) and is_stale_target_session_error(exc))
                 or not self._is_warm_session_healthy(session)
             ):
                 await self.invalidate_warm_session(profile)
@@ -535,17 +544,18 @@ class SessionManager:
                 await session.close()
             return
 
-        bundle = await self._try_acquire_warm_session(profile=profile, cdp_http=cdp_http, port=port)
-        if bundle is None:
-            bundle = await self.open_attached_session(profile=profile, cdp_http=cdp_http, port=port)
-            self._warm_sessions[profile] = _WarmSessionEntry(
-                cdp_http=bundle[3].cdp_http,
-                cdp_port=bundle[2].cdp_port,
-                session=bundle[3],
-                last_used_mono=time.monotonic(),
-            )
-        async with self._lease_warm_session(profile, bundle, dialog_policy) as leased:
-            yield leased
+        async with self._get_warm_lock(profile):
+            bundle = await self._try_acquire_warm_session(profile=profile, cdp_http=cdp_http, port=port)
+            if bundle is None:
+                bundle = await self.open_attached_session(profile=profile, cdp_http=cdp_http, port=port)
+                self._warm_sessions[profile] = _WarmSessionEntry(
+                    cdp_http=bundle[3].cdp_http,
+                    cdp_port=bundle[2].cdp_port,
+                    session=bundle[3],
+                    last_used_mono=time.monotonic(),
+                )
+            async with self._lease_warm_session(profile, bundle, dialog_policy) as leased:
+                yield leased
 
     async def status(
         self,

@@ -40,6 +40,10 @@ jobs:
       - name: Architecture boundaries & complexity budget check
         run: uv run python scripts/check_architecture.py
 
+      - name: Type-check native macOS Swift overlay
+        if: runner.os == 'macOS'
+        run: swiftc -typecheck -framework AppKit -framework CoreGraphics src/oone_browser/overlay/macos_overlay.swift
+
       - name: Verify CLI startup & help smoke test
         run: uv run --extra mcp oone-browser --help
 

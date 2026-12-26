@@ -101,15 +101,28 @@ async def _read_web_storage(
 
 
 def _write_0600_json(target_file: Path, bundle: dict[str, Any]) -> None:
-    tmp = target_file.with_suffix(target_file.suffix + ".tmp")
-    tmp.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
-    if os.name != "nt":
+    import secrets
+
+    payload = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = target_file.with_name(f".{target_file.name}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(payload)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+        tmp.replace(target_file)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(target_file, 0o600)
+    except BaseException:
         with suppress(OSError):
-            os.chmod(tmp, 0o600)
-    tmp.replace(target_file)
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(target_file, 0o600)
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 async def export_session_state(

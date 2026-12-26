@@ -209,6 +209,29 @@ def cleanup_orphan_singletons(
     return removed
 
 
+_ALLOWED_LAUNCH_URL_PREFIXES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "about:",
+    "file://",
+    "data:",
+)
+
+
+def validate_chrome_start_url(start_url: str) -> str:
+    """Validate Chrome startup URL to prevent CLI flag injection (e.g. `--gpu-launcher=...`)."""
+    from ..errors import InvalidArgsError
+
+    clean = str(start_url or "").strip() or "about:blank"
+    if clean.startswith("-") or any(ch in clean for ch in ("\x00", "\r", "\n")):
+        raise InvalidArgsError(f"Unsafe Chrome start URL rejected: {clean!r}")
+    if not clean.lower().startswith(_ALLOWED_LAUNCH_URL_PREFIXES):
+        raise InvalidArgsError(
+            f"Unsupported Chrome start URL scheme (expected http/https/about/file/data): {clean!r}"
+        )
+    return clean
+
+
 def build_chrome_launch_args(
     chrome_exe: Path | str,
     *,
@@ -224,6 +247,7 @@ def build_chrome_launch_args(
     Omitting both `--enable-automation` and `--disable-blink-features=AutomationControlled` keeps
     `navigator.webdriver === false` natively while avoiding Chrome 130+'s unsupported-flag infobar.
     """
+    safe_url = validate_chrome_start_url(start_url)
     args = [
         str(chrome_exe),
         "--remote-debugging-address=127.0.0.1",
@@ -236,7 +260,7 @@ def build_chrome_launch_args(
     ]
     if keep_background_alive:
         args.extend(BACKGROUND_KEEPALIVE_CHROME_ARGS)
-    args.append(start_url)
+    args.extend(["--", safe_url])
     return args
 
 

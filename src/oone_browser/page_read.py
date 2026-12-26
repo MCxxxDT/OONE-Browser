@@ -8,6 +8,7 @@ from contextlib import suppress
 import json
 from typing import Any
 
+from .core.cdp_http import clear_session_isolated_worlds
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
@@ -258,7 +259,7 @@ async def read_page_text(
                 obj = json.loads(raw)
                 if isinstance(obj, dict):
                     if obj.get("is_top") is False and attempt == 0:
-                        session._isolated_world_ids.clear()
+                        clear_session_isolated_worlds(session)
                         continue
                     parsed = obj
         break

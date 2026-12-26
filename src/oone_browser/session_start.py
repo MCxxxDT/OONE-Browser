@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError
+from .errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, InvalidArgsError
 from .models import OwnershipMode, ProfileState, WindowVisibilityState
 from .page_meta import (
     is_blank_url,
@@ -488,7 +488,19 @@ async def execute_session_navigate(
                 store.update_session(active_target_id=new_tid)
             else:
                 previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-                await session.navigate(clean_url)
+                nav_reply = await session.navigate(clean_url)
+                nav_err = str(nav_reply.get("errorText") or "").strip() if isinstance(nav_reply, dict) else ""
+                if nav_err and nav_err != "net::ERR_ABORTED":
+                    raise ActionTimeoutError(
+                        f"Navigation to {redact_url(clean_url)} failed: {nav_err}",
+                        code=ErrorCode.ACTION_TIMEOUT,
+                        details={
+                            "requested_url": redact_url(clean_url),
+                            "error_text": nav_err,
+                            "error_page": True,
+                            "timed_out": False,
+                        },
+                    )
             store.clear_snapshot()
             commit_info = await wait_for_navigation_commit(
                 session,
@@ -501,9 +513,11 @@ async def execute_session_navigate(
             _raise_if_nav_commit_failed(clean_url, commit_info, wait_timeout)
             if wait_seconds > 0:
                 await asyncio.sleep(float(wait_seconds))
-            page_info = await read_sanitized_page_info(session)
-            visibility = await host.async_get_window_visibility_state(session=session)
-            page_tab_count, window_count = await mgr.collect_runtime_counts(session, host)
+            page_info, visibility, (page_tab_count, window_count) = await asyncio.gather(
+                read_sanitized_page_info(session),
+                host.async_get_window_visibility_state(session=session),
+                mgr.collect_runtime_counts(session, host),
+            )
             dialogs_handled = session.consume_handled_dialogs()
             mw_fallback = session.consume_main_world_fallback_flag()
             is_partial = bool(commit_info.get("partial"))
@@ -606,8 +620,9 @@ async def execute_session_status(
                     break
 
         if chosen_id is not None:
-            with suppress(Exception):
-                await session.attach_target_id(chosen_id)
+            if session.tab_id != chosen_id or not session.sid:
+                with suppress(Exception):
+                    await session.attach_target_id(chosen_id)
             page_info = await read_sanitized_page_info(session)
         else:
             page_info = {"url": "", "title": "", "viewport": ViewportMetrics().model_dump()}

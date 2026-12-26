@@ -168,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser("mcp", parents=[sub_common], help="Run reserved MCP Server over stdio")
     p_mcp.add_argument("--transport", choices=["stdio"], default="stdio")
+    p_mcp.add_argument(
+        "--toolsets",
+        default="all",
+        help="Comma-separated MCP toolset groups to expose (all, core, files, control, overlay, recipes, state)",
+    )
 
     return parser
 
@@ -401,6 +406,8 @@ async def _execute_cli_only_command(
     paths: BrowserPaths,
     get_service: Any,
     ndjson_writer: Any,
+    *,
+    injected_service: BrowserService | None = None,
 ) -> tuple[CommandResponse, int]:
     if cmd == "daemon":
         from .daemon import ensure_daemon_running, ping_daemon, stop_daemon
@@ -453,12 +460,21 @@ async def _execute_cli_only_command(
         from .mcp_server import run_mcp_stdio_async
         from .models import CommandResponse
 
+        owns_svc = injected_service is None
+        mcp_svc = injected_service
+        if mcp_svc is None:
+            from .service import BrowserService
+
+            mcp_svc = BrowserService(paths=paths, keep_warm_sessions=True)
         try:
-            await run_mcp_stdio_async(get_service())
+            await run_mcp_stdio_async(mcp_svc, toolsets=str(getattr(args, "toolsets", "all")))
             resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
             return resp, _exit_code_for_response(resp)
         except OoneBrowserError as exc:
             return _error_response("mcp", args.profile, exc)
+        finally:
+            if owns_svc:
+                await mcp_svc.close()
 
     from .models import CommandResponse, ErrorPayload
 
@@ -516,7 +532,14 @@ async def _execute_parsed_args(
         resp = await fn(**params)
         return resp, _exit_code_for_response(resp)
 
-    return await _execute_cli_only_command(cmd, args, paths, _get_service, ndjson_writer)
+    return await _execute_cli_only_command(
+        cmd,
+        args,
+        paths,
+        _get_service,
+        ndjson_writer,
+        injected_service=service,
+    )
 
 
 async def execute_cli_args(
@@ -618,7 +641,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _write_json_dict(err_dict)
         return 130
-    if not (resp.command == "mcp" and resp.ok):
+    if resp.command == "mcp":
+        if not resp.ok:
+            sys.stderr.write(resp.model_dump_json() + "\n")
+            sys.stderr.flush()
+    else:
         sys.stdout.write(resp.model_dump_json() + "\n")
         sys.stdout.flush()
     return code

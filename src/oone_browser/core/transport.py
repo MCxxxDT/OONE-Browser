@@ -24,6 +24,8 @@ from .cdp_http import (
     FORBIDDEN_METHODS_LOWER as _FORBIDDEN_METHODS_LOWER,
     STALE_TARGET_SESSION_TOKENS,
     CdpWebSocket,
+    assert_loopback_cdp_url as _assert_loopback_cdp_url,
+    clear_session_isolated_worlds as _clear_session_isolated_worlds,
     default_ws_connect as _default_ws_connect,
     discover_cdp_version,
     ensure_session_isolated_context as _ensure_session_isolated_context,
@@ -78,6 +80,7 @@ class RawCdpSession:
         self._network_lock = asyncio.Lock()
         self._page_lock = asyncio.Lock()
         self._dialog_lock = asyncio.Lock()
+        self._isolated_world_lock = asyncio.Lock()
         self._network_refcount = 0
         self._page_refcount = 0
 
@@ -93,6 +96,7 @@ class RawCdpSession:
         self._attach_seq = 0
         self._cursor_pos: tuple[float, float] | None = None
         self._focus_emulation_depth: int = 0
+        self._main_frame_id: str | None = None
         self._isolated_world_ids: dict[tuple[str, str], int] = {}
         self._dialog_policy: DialogPolicy = "dismiss"
         self._active_dialog: dict[str, Any] | None = None
@@ -120,6 +124,16 @@ class RawCdpSession:
     def is_focus_emulation_active(self) -> bool:
         return self._focus_emulation_depth > 0
 
+    def enter_focus_emulation(self) -> None:
+        self._focus_emulation_depth += 1
+
+    def exit_focus_emulation(self) -> int:
+        self._focus_emulation_depth = max(0, self._focus_emulation_depth - 1)
+        return self._focus_emulation_depth
+
+    def clear_isolated_worlds(self) -> None:
+        _clear_session_isolated_worlds(self)
+
     @property
     def dialog_policy(self) -> DialogPolicy:
         return self._dialog_policy
@@ -130,7 +144,9 @@ class RawCdpSession:
 
     @property
     def active_dialog(self) -> dict[str, Any] | None:
-        return dict(self._active_dialog) if self._active_dialog is not None else None
+        if self._active_dialog is None:
+            return None
+        return {k: v for k, v in self._active_dialog.items() if not k.startswith("_")}
 
     def consume_handled_dialogs(self) -> list[dict[str, Any]]:
         out = [dict(item) for item in self._handled_dialogs]
@@ -202,7 +218,7 @@ class RawCdpSession:
         self._focus_emulation_depth = 0
         self._network_refcount = 0
         self._page_refcount = 0
-        self._isolated_world_ids.clear()
+        self.clear_isolated_worlds()
         self._active_dialog = None
         for cb in list(self._invalidation_listeners.values()):
             with suppress(Exception):
@@ -268,6 +284,7 @@ class RawCdpSession:
                     # open until the user clicks Allow in the browser prompt.
                     from_active_port = True
                     ws_timeout = max(timeout, 60.0)
+            _assert_loopback_cdp_url(target_ws_url, allow_pipe=True)
 
             try:
                 self._ws = await self._ws_factory(target_ws_url, ws_timeout)
@@ -289,7 +306,7 @@ class RawCdpSession:
     def _build_dialog_error(self, dialog: dict[str, Any]) -> OoneBrowserError:
         dtype = str(dialog.get("type") or "alert")
         msg = str(dialog.get("message") or "")
-        safe_dialog = {k: v for k, v in dialog.items() if k != "session_id"}
+        safe_dialog = {k: v for k, v in dialog.items() if k != "session_id" and not k.startswith("_")}
         return OoneBrowserError(
             ErrorCode.JS_DIALOG_OPEN,
             f"Page is blocked by an unhandled JavaScript {dtype} dialog: {msg!r}. "
@@ -330,8 +347,9 @@ class RawCdpSession:
 
         # Auto dismiss/accept so blocked Input/Accessibility calls unblock immediately (<50ms).
         accept = policy == "accept"
+        dialog_info["_recorded"] = True
         record = {
-            **{k: v for k, v in dialog_info.items() if k != "session_id"},
+            **{k: v for k, v in dialog_info.items() if k != "session_id" and not k.startswith("_")},
             "policy_applied": policy,
             "handled": True,
         }
@@ -347,12 +365,7 @@ class RawCdpSession:
                 if accept and dialog_info["type"] == "prompt" and dialog_info["default_prompt"]:
                     handle_params["promptText"] = dialog_info["default_prompt"]
                 try:
-                    await self.send(
-                        "Page.handleJavaScriptDialog",
-                        handle_params,
-                        session_id=ev_sid,
-                        timeout=3.0,
-                    )
+                    await self.send("Page.handleJavaScriptDialog", handle_params, session_id=ev_sid, timeout=3.0)
                 except Exception:
                     record["handled"] = False
                 else:
@@ -375,10 +388,18 @@ class RawCdpSession:
 
     def _dispatch_cdp_event(self, data: dict[str, Any]) -> None:
         ev_method = str(data.get("method") or "")
+        ev_sid = data.get("sessionId")
         if ev_method == "Page.javascriptDialogOpening":
             self._on_js_dialog_opening(data)
         elif ev_method == "Page.javascriptDialogClosed":
-            self._active_dialog = None
+            if self._active_dialog is None or ev_sid in (None, self._active_dialog.get("session_id")):
+                self._active_dialog = None
+        elif ev_method == "Page.frameNavigated" and ev_sid in (None, self.sid):
+            params = data.get("params")
+            frame = params.get("frame") if isinstance(params, dict) else None
+            if isinstance(frame, dict) and not frame.get("parentId"):
+                self._isolated_world_ids.clear()
+                self._main_frame_id = str(frame["id"]) if frame.get("id") else None
         self._events.append(data)
         if len(self._events) > self._max_events:
             del self._events[: self._trim_events]
@@ -427,6 +448,9 @@ class RawCdpSession:
         async with self._dialog_lock:
             if self._active_dialog is None:
                 return
+            active_sid = self._active_dialog.get("session_id")
+            if active_sid and active_sid != session_id:
+                return
             if self._dialog_policy == "manual":
                 raise self._build_dialog_error(self._active_dialog)
             active_snap = self._active_dialog
@@ -439,17 +463,19 @@ class RawCdpSession:
                 await self.send(
                     "Page.handleJavaScriptDialog",
                     handle_params,
-                    session_id=str(active_snap.get("session_id") or session_id),
+                    session_id=str(active_sid or session_id),
                     timeout=3.0,
                 )
                 handled_ok = True
-                self._handled_dialogs.append(
-                    {
-                        **{k: v for k, v in active_snap.items() if k != "session_id"},
-                        "policy_applied": self._dialog_policy,
-                        "handled": True,
-                    }
-                )
+                if not active_snap.get("_recorded"):
+                    active_snap["_recorded"] = True
+                    self._handled_dialogs.append(
+                        {
+                            **{k: v for k, v in active_snap.items() if k != "session_id" and not k.startswith("_")},
+                            "policy_applied": self._dialog_policy,
+                            "handled": True,
+                        }
+                    )
             except OoneBrowserError as exc:
                 if "no dialog is showing" in str(exc).lower():
                     handled_ok = True
@@ -542,6 +568,17 @@ class RawCdpSession:
             return []
         return [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
 
+    def _bind_attached_tab(self, target_id: str, attached: dict[str, Any], *, reused: bool) -> None:
+        self.tab_id = target_id
+        self.sid = str(attached.get("sessionId") or "") or None
+        self.is_reused_tab = reused
+        self._focus_emulation_depth = 0
+        self._network_refcount = 0
+        self._page_refcount = 0
+        self._active_dialog = None
+        self.clear_isolated_worlds()
+        self._notify_attached(self.sid)
+
     async def attach_target_id(self, target_id: str) -> str:
         """Attach directly to a specific open page target by ID."""
         clean_id = str(target_id or "").strip()
@@ -549,33 +586,14 @@ class RawCdpSession:
             raise TargetNotFoundError("Empty target_id")
         pages = await self.get_page_targets()
         if not any(str(t.get("targetId") or "") == clean_id for t in pages):
-            raise TargetNotFoundError(
-                f"Page target not found: {clean_id}",
-                details={"target_id": clean_id},
-            )
-        attached = await self.send(
-            "Target.attachToTarget",
-            {"targetId": clean_id, "flatten": True},
-        )
-        self.tab_id = clean_id
-        self.sid = str(attached.get("sessionId") or "") or None
-        self.is_reused_tab = True
-        self._network_refcount = 0
-        self._page_refcount = 0
-        self._isolated_world_ids.clear()
-        self._notify_attached(self.sid)
+            raise TargetNotFoundError(f"Page target not found: {clean_id}", details={"target_id": clean_id})
+        attached = await self.send("Target.attachToTarget", {"targetId": clean_id, "flatten": True})
+        self._bind_attached_tab(clean_id, attached, reused=True)
         return clean_id
 
-    async def attach_existing_tab(
-        self,
-        url_matcher: str | Callable[[str], bool],
-    ) -> str | None:
+    async def attach_existing_tab(self, url_matcher: str | Callable[[str], bool]) -> str | None:
         """Attach to an existing matching page target so resident tabs are reused."""
-        matcher = (
-            (lambda url: bool(url_matcher) and url_matcher in url)
-            if isinstance(url_matcher, str)
-            else url_matcher
-        )
+        matcher = (lambda url: bool(url_matcher) and url_matcher in url) if isinstance(url_matcher, str) else url_matcher
         for target in await self.get_page_targets():
             url = str(target.get("url") or "")
             if not matcher(url):
@@ -584,19 +602,10 @@ class RawCdpSession:
             if not target_id:
                 continue
             try:
-                attached = await self.send(
-                    "Target.attachToTarget",
-                    {"targetId": target_id, "flatten": True},
-                )
+                attached = await self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
             except OoneBrowserError:
                 continue
-            self.tab_id = target_id
-            self.sid = str(attached.get("sessionId") or "") or None
-            self.is_reused_tab = True
-            self._network_refcount = 0
-            self._page_refcount = 0
-            self._isolated_world_ids.clear()
-            self._notify_attached(self.sid)
+            self._bind_attached_tab(target_id, attached, reused=True)
             return self.tab_id
         return None
 
@@ -607,16 +616,8 @@ class RawCdpSession:
             params["background"] = True
         created = await self.send("Target.createTarget", params)
         target_id = str(created["targetId"])
-        attached = await self.send(
-            "Target.attachToTarget",
-            {"targetId": target_id, "flatten": True},
-        )
-        self.tab_id = target_id
-        self.sid = str(attached.get("sessionId") or "") or None
-        self.is_reused_tab = False
-        self._network_refcount = 0
-        self._page_refcount = 0
-        self._notify_attached(self.sid)
+        attached = await self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        self._bind_attached_tab(target_id, attached, reused=False)
         if not background:
             with suppress(Exception):
                 await self.activate_tab()
@@ -629,7 +630,7 @@ class RawCdpSession:
         return await self.send("Target.activateTarget", {"targetId": self.tab_id})
 
     async def navigate(self, url: str) -> dict[str, Any]:
-        self._isolated_world_ids.clear()
+        self.clear_isolated_worlds()
         return await self.send("Page.navigate", {"url": url}, session_id=self.sid)
 
     async def get_target_info(

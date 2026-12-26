@@ -510,31 +510,21 @@ class ActionExecutor:
 
         async def _do_type(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
             clicked_coords: tuple[float, float] | None = None
-            if rx is not None and ry is not None:
-                clicked_coords = await hi.click(
-                    rx,
-                    ry,
-                    width=width,
-                    height=height,
-                    focus=True,
-                )
-            before_input = await probe_active_input_state(session)
-            if not force and before_input.get("probed") and before_input.get("disabled"):
-                raise TargetNotFoundError(
-                    "Focused input element is disabled in live DOM; refusing type (pass --force to override).",
-                    code=ErrorCode.ELEMENT_DISABLED,
-                    details={
-                        "ref": resolved_ref,
-                        "reason": "live_dom_disabled",
-                        "active_tag": str(before_input.get("tag") or ""),
-                    },
-                )
-            typed = await hi.type_text(
-                text,
-                clear_first=clear_first,
-                newline_mode=newline_mode,
-                focus=True,
-            )
+            async with hi.ensure_input_focus():
+                if rx is not None and ry is not None:
+                    clicked_coords = await hi.click(rx, ry, width=width, height=height, focus=False)
+                before_input = await probe_active_input_state(session)
+                if not force and before_input.get("probed") and before_input.get("disabled"):
+                    raise TargetNotFoundError(
+                        "Focused input element is disabled in live DOM; refusing type (pass --force to override).",
+                        code=ErrorCode.ELEMENT_DISABLED,
+                        details={
+                            "ref": resolved_ref,
+                            "reason": "live_dom_disabled",
+                            "active_tag": str(before_input.get("tag") or ""),
+                        },
+                    )
+                typed = await hi.type_text(text, clear_first=clear_first, newline_mode=newline_mode, focus=False)
             after_input = await probe_active_input_state(session)
             # Never echo typed text back in JSON output or logs (protects secrets/PII).
             data: dict[str, Any] = {
@@ -573,27 +563,13 @@ class ActionExecutor:
                     data["verification_warning"] = (
                         "active_element_not_editable" if not editable else "value_length_unchanged"
                     )
-            return (
-                data,
-                clicked_coords[0] if clicked_coords else None,
-                clicked_coords[1] if clicked_coords else None,
-            )
+            return (data, clicked_coords[0] if clicked_coords else None, clicked_coords[1] if clicked_coords else None)
 
         return await self._execute_guarded_action(
-            session,
-            store,
-            profile=profile,
-            command="type",
+            session, store, profile=profile, command="type",
             overlay_label=f"正在输入到 {resolved_ref}" if resolved_ref else "正在输入文本",
-            pace=pace,
-            fast=fast,
-            visibility=visibility,
-            ownership=ownership,
-            lease_ttl=120.0,
-            track_tabs=True,
-            before_x=rx,
-            before_y=ry,
-            run_fn=_do_type,
+            pace=pace, fast=fast, visibility=visibility, ownership=ownership,
+            lease_ttl=120.0, track_tabs=True, before_x=rx, before_y=ry, run_fn=_do_type,
         )
 
     async def press_key(
@@ -619,18 +595,10 @@ class ActionExecutor:
             return {"key": clean_key, "modifiers": mod_mask}, None, None
 
         return await self._execute_guarded_action(
-            session,
-            store,
-            profile=profile,
-            command="key",
+            session, store, profile=profile, command="key",
             overlay_label=f"正在按键 {clean_key}",
-            pace=pace,
-            fast=fast,
-            visibility=visibility,
-            ownership=ownership,
-            lease_ttl=60.0,
-            track_tabs=True,
-            run_fn=_do_key,
+            pace=pace, fast=fast, visibility=visibility, ownership=ownership,
+            lease_ttl=60.0, track_tabs=True, run_fn=_do_key,
         )
 
     async def scroll(
@@ -652,33 +620,25 @@ class ActionExecutor:
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
         rx, ry, width, height, resolved_ref, _resolved_elem = await self._resolve_target_box(
-            session,
-            store,
-            x=x,
-            y=y,
-            ref=ref,
-            width=width,
-            height=height,
-            required=False,
+            session, store, x=x, y=y, ref=ref, width=width, height=height, required=False,
             partial_coords_msg="Both --x and --y must be provided together when targeting a scroll box.",
             negative_coords_msg="Scroll coordinates and box dimensions must be non-negative.",
         )
 
         async def _do_scroll(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
-            before_scroll = await probe_scroll_state(session, x=rx, y=ry)
+            probe_x, probe_y = rx, ry
+            if probe_x is None or probe_y is None:
+                cur = session.cursor_pos
+                if cur is not None and float(cur[1]) >= 85.0:
+                    probe_x, probe_y = float(cur[0]), float(cur[1])
+            before_scroll = await probe_scroll_state(session, x=probe_x, y=probe_y)
             if rx is not None and ry is not None:
-                scrolled = await hi.wheel_in_box(
-                    rx,
-                    ry,
-                    width,
-                    height,
-                    delta_y,
-                    steps=steps,
-                    focus=True,
-                )
+                scrolled = await hi.wheel_in_box(rx, ry, width, height, delta_y, steps=steps, focus=True)
             else:
-                scrolled = await hi.wheel(delta_y, steps=steps, focus=True)
-            after_scroll = await probe_scroll_state(session, x=rx, y=ry)
+                scrolled = await hi.wheel(delta_y, x=probe_x, y=probe_y, steps=steps, focus=True)
+            if probe_x is None and session.cursor_pos is not None:
+                probe_x, probe_y = float(session.cursor_pos[0]), float(session.cursor_pos[1])
+            after_scroll = await probe_scroll_state(session, x=probe_x, y=probe_y)
             data: dict[str, Any] = {
                 "delta_y": scrolled,
                 "requested_delta_y": scrolled,

@@ -18,7 +18,11 @@ from typing import Any
 
 from ..errors import BrowserConnectionError, ErrorCode
 from .transport import RawCdpSession
-from .window_host import BACKGROUND_KEEPALIVE_CHROME_ARGS, find_browser_executable_info
+from .window_host import (
+    BACKGROUND_KEEPALIVE_CHROME_ARGS,
+    find_browser_executable_info,
+    validate_chrome_start_url,
+)
 
 
 def build_chrome_pipe_launch_args(
@@ -32,6 +36,7 @@ def build_chrome_pipe_launch_args(
     headless: bool = False,
 ) -> list[str]:
     """Build stock Chromium args for zero-port `--remote-debugging-pipe` mode."""
+    safe_url = validate_chrome_start_url(start_url)
     args = [
         str(chrome_exe),
         "--remote-debugging-pipe",
@@ -45,8 +50,30 @@ def build_chrome_pipe_launch_args(
         args.extend(["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"])
     if keep_background_alive:
         args.extend(BACKGROUND_KEEPALIVE_CHROME_ARGS)
-    args.append(start_url)
+    args.extend(["--", safe_url])
     return args
+
+
+def _close_extra_fds(min_fd: int = 5) -> None:
+    """Close all open FDs >= min_fd, handling high Linux RLIMIT_NOFILE (>65536) without leaks."""
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(fd_dir):
+            try:
+                open_fds = [int(name) for name in os.listdir(fd_dir) if name.isdigit()]
+                for fd in open_fds:
+                    if fd >= min_fd:
+                        with suppress(OSError):
+                            os.close(fd)
+                return
+            except OSError:
+                break
+    try:
+        max_fd = int(os.sysconf("SC_OPEN_MAX"))
+        if max_fd <= 0 or max_fd > 65536:
+            max_fd = 4096
+    except (AttributeError, OSError, ValueError):
+        max_fd = 4096
+    os.closerange(min_fd, max_fd)
 
 
 def _make_pipe_preexec(child_read_fd: int, child_write_fd: int) -> Callable[[], None]:
@@ -63,13 +90,7 @@ def _make_pipe_preexec(child_read_fd: int, child_write_fd: int) -> Callable[[], 
             os.dup2(w_fd, 4)
         os.set_inheritable(3, True)
         os.set_inheritable(4, True)
-        try:
-            max_fd = int(os.sysconf("SC_OPEN_MAX"))
-            if max_fd <= 0 or max_fd > 65536:
-                max_fd = 4096
-        except (AttributeError, OSError, ValueError):
-            max_fd = 4096
-        os.closerange(5, max_fd)
+        _close_extra_fds(5)
 
     return _remap
 
@@ -143,7 +164,7 @@ def launch_chrome_pipe(
         raise BrowserConnectionError(
             "Managed `--remote-debugging-pipe` zero-port mode currently requires POSIX (Linux/macOS); "
             "use ephemeral loopback port mode on Windows.",
-            code=ErrorCode.BROWSER_LAUNCH_FAILED,
+            code=ErrorCode.LAUNCH_TIMEOUT,
             details={"platform": os.name},
         )
     if browser_exe:
@@ -153,7 +174,7 @@ def launch_chrome_pipe(
         if found is None:
             raise BrowserConnectionError(
                 "No supported Chrome/Chromium executable found for pipe-mode launch.",
-                code=ErrorCode.BROWSER_NOT_FOUND,
+                code=ErrorCode.BROWSER_MISSING,
             )
         browser_name, exe_path = found
 
@@ -183,7 +204,7 @@ def launch_chrome_pipe(
                 os.close(fd)
         raise BrowserConnectionError(
             f"Failed to launch Chrome in pipe mode: {exc}",
-            code=ErrorCode.BROWSER_LAUNCH_FAILED,
+            code=ErrorCode.LAUNCH_TIMEOUT,
         ) from exc
 
     for fd in (child_r, child_w):
@@ -201,8 +222,6 @@ async def open_pipe_cdp_session(
     timeout: float = 10.0,
 ) -> tuple[subprocess.Popen[bytes], RawCdpSession, str]:
     """Launch Chrome in zero-port pipe mode and return a connected `RawCdpSession`."""
-    from ..errors import OoneBrowserError
-
     proc, transport, browser_name = launch_chrome_pipe(
         profile_dir=profile_dir,
         browser_exe=browser_exe,
@@ -221,10 +240,9 @@ async def open_pipe_cdp_session(
     try:
         await session.connect(ws_url="pipe://stdio", timeout=timeout)
         return proc, session, browser_name
-    except (OoneBrowserError, OSError, TimeoutError):
+    except BaseException:
         await session.close()
-        with suppress(OSError):
-            proc.terminate()
+        terminate_pipe_process(proc, timeout=2.0)
         raise
 
 

@@ -127,6 +127,11 @@ class BrowserPaths:
             self.downloads_dir(profile),
         ):
             directory.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError:
+                    pass
         return pdir
 
     def __repr__(self) -> str:

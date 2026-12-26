@@ -223,7 +223,7 @@ def append_recorded_step(
             "key": str(key),
             "modifiers": modifiers,
             "irreversible": False,
-            "risk_level": "medium" if not high_risk else "medium",
+            "risk_level": "high" if high_risk else "medium",
         }
     elif op == "scroll":
         if delta_y is None:
@@ -264,8 +264,8 @@ def stop_recipe_recording(
     if not rec or not rec.get("active"):
         raise InvalidArgsError(f"No active recipe recording for profile '{profile}'.")
 
-    _clear_recording(paths, profile)
     if discard:
+        _clear_recording(paths, profile)
         return {
             "recording": False,
             "discarded": True,
@@ -289,6 +289,7 @@ def stop_recipe_recording(
     }
     if save:
         saved_def: RecipeDefinition = recipe_store.save(draft)
+        _clear_recording(paths, profile)
         return {
             "recording": False,
             "saved": True,
@@ -298,6 +299,7 @@ def stop_recipe_recording(
         }
 
     validated = RecipeDefinition.model_validate(draft)
+    _clear_recording(paths, profile)
     return {
         "recording": False,
         "saved": False,

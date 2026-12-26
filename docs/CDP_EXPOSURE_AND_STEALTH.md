@@ -24,7 +24,7 @@ OONE Browser enforces a hard transport-layer denylist (`FORBIDDEN_CDP_METHODS` i
 | `Network.getCookies` / `Network.setCookies` | **Allowed (Explicit `state` cmds)** | Exports/imports session cookies to `0600` files with zero stdout secret echo. |
 
 ### Why Raw JS Console Logs Are Intentionally Excluded
-In `oone-browser logs`, raw `console.log` / `console.error` hooking is intentionally **disabled** (`console_capture_disabled_for_stealth: true`) because capturing them via CDP requires `Runtime.enable` or `Console.enable` (or main-world `window.console` monkey-patching). Instead, `logs` relies purely on redacted `Network` events, isolated-world `performance` resource timings, and visible `[role="alert"]` banners.
+In `oone-browser logs`, raw `console.log` / `console.error` hooking is intentionally **disabled** (`zero_runtime_enable: true`, with an explicit `console_capture_note`) because capturing them via CDP requires `Runtime.enable` or `Console.enable` (or main-world `window.console` monkey-patching). Instead, `logs` relies purely on redacted `Network` events, isolated-world `performance` resource timings, and visible `[role="alert"]` banners.
 
 ---
 

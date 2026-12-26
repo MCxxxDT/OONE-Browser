@@ -246,6 +246,8 @@ class IoServiceMixin:
                     if argv is not None:
                         cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
                         callback_results.append({"event_id": ev.event_id, **cb_res})
+                        if len(callback_results) > 200:
+                            del callback_results[:-200]
                     if on_event is not None:
                         res = on_event(ev)
                         if inspect.isawaitable(res):

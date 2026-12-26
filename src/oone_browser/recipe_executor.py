@@ -580,20 +580,19 @@ async def execute_recipe_on_session(
             "page_tab_count": len(pre_targets),
         }
 
-        matched_el = (
-            await _resolve_step_anchor(
-                ctx,
-                step=step,
-                idx=idx,
-                page_tab_count=len(pre_targets),
-                pre_url=before_page["url"],
-                outcomes=outcomes,
-            )
-            if step.anchor is not None
-            else None
-        )
-
         try:
+            matched_el = (
+                await _resolve_step_anchor(
+                    ctx,
+                    step=step,
+                    idx=idx,
+                    page_tab_count=len(pre_targets),
+                    pre_url=before_page["url"],
+                    outcomes=outcomes,
+                )
+                if step.anchor is not None
+                else None
+            )
             step_data, pw, pi = await _dispatch_recipe_step(
                 ctx, step=step, idx=idx, matched_el=matched_el, outcomes=outcomes
             )

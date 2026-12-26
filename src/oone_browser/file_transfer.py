@@ -65,24 +65,27 @@ async def upload_files_on_session(
             live_fence=live_fence,
         )
         resolved_ref = elem.ref
-        # Locate node at element's center via pure CDP DOM.getNodeForLocation (zero JS!).
-        with suppress(Exception):
-            loc_res = await session.send(
-                "DOM.getNodeForLocation",
-                {
-                    "x": int(round(elem.bounds.center_x)),
-                    "y": int(round(elem.bounds.center_y)),
-                    "includeUserAgentShadowDOM": True,
-                },
-                session_id=session.sid,
-                timeout=min(3.0, timeout),
-            )
-            bnid = loc_res.get("backendNodeId")
-            nid = loc_res.get("nodeId")
-            if isinstance(bnid, int) and bnid > 0:
-                target_backend_id = bnid
-            elif isinstance(nid, int) and nid > 0:
-                target_node_id = nid
+        if elem.backend_node_id > 0:
+            target_backend_id = elem.backend_node_id
+        else:
+            # Locate node at element's center via pure CDP DOM.getNodeForLocation (zero JS!).
+            with suppress(Exception):
+                loc_res = await session.send(
+                    "DOM.getNodeForLocation",
+                    {
+                        "x": int(round(elem.bounds.center_x)),
+                        "y": int(round(elem.bounds.center_y)),
+                        "includeUserAgentShadowDOM": True,
+                    },
+                    session_id=session.sid,
+                    timeout=min(3.0, timeout),
+                )
+                bnid = loc_res.get("backendNodeId")
+                nid = loc_res.get("nodeId")
+                if isinstance(bnid, int) and bnid > 0:
+                    target_backend_id = bnid
+                elif isinstance(nid, int) and nid > 0:
+                    target_node_id = nid
 
     if target_node_id is None and target_backend_id is None:
         doc = await session.send(
@@ -174,61 +177,102 @@ def list_profile_downloads(paths: BrowserPaths, profile: str = "default") -> dic
     dl_dir = paths.downloads_dir(profile)
     if not dl_dir.is_dir():
         return {"download_dir": str(dl_dir), "count": 0, "files": []}
-    entries: list[dict[str, Any]] = []
-    for child in sorted(dl_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not child.is_file() or child.name.endswith((".crdownload", ".tmp")):
+    rows: list[tuple[float, dict[str, Any]]] = []
+    for child in dl_dir.iterdir():
+        if child.name.endswith((".crdownload", ".tmp")):
             continue
-        st = child.stat()
-        entries.append(
-            {
-                "name": child.name,
-                "path": str(child),
-                "size_bytes": int(st.st_size),
-                "modified_at": round(float(st.st_mtime), 3),
-            }
+        try:
+            if not child.is_file():
+                continue
+            st = child.stat()
+        except OSError:
+            continue
+        rows.append(
+            (
+                float(st.st_mtime),
+                {
+                    "name": child.name,
+                    "path": str(child),
+                    "size_bytes": int(st.st_size),
+                    "modified_at": round(float(st.st_mtime), 3),
+                },
+            )
         )
+    rows.sort(key=lambda item: item[0], reverse=True)
+    entries = [item[1] for item in rows]
     return {"download_dir": str(dl_dir), "count": len(entries), "files": entries}
 
 
+def _safe_download_leaf_name(raw: str) -> str:
+    """Extract a single safe leaf filename stripped of path traversal, drive/slash prefixes, and control chars."""
+    text = str(raw or "").replace("\x00", "").strip()
+    if not text:
+        return ""
+    # Split on both POSIX and Windows separators regardless of host OS.
+    leaf = text.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    leaf = "".join(ch for ch in leaf if ord(ch) >= 32 and ch not in '<>:"|?*')
+    if leaf in {"", ".", ".."}:
+        return ""
+    return leaf[:200]
+
+
+def _resolve_contained_path(dl_dir: Path, leaf_name: str) -> Path | None:
+    if not leaf_name:
+        return None
+    root = dl_dir.resolve()
+    candidate = (root / leaf_name).resolve()
+    if candidate.parent != root or not candidate.is_relative_to(root):
+        return None
+    return candidate
+
+
 def _find_new_download_file(dl_dir: Path, before_files: set[str]) -> dict[str, Any] | None:
-    current_files = [
-        p
-        for p in dl_dir.iterdir()
-        if p.is_file() and not p.name.endswith((".crdownload", ".tmp")) and p.name not in before_files
-    ]
+    current_files: list[tuple[float, int, Path]] = []
+    for p in dl_dir.iterdir():
+        if p.name.endswith((".crdownload", ".tmp")) or p.name in before_files:
+            continue
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+        except OSError:
+            continue
+        current_files.append((float(st.st_mtime), int(st.st_size), p))
     if not current_files:
         return None
-    newest = max(current_files, key=lambda p: p.stat().st_mtime)
+    _mt, size_bytes, newest = max(current_files, key=lambda item: item[0])
     return {
         "completed": True,
         "download_dir": str(dl_dir),
         "path": str(newest),
         "suggested_filename": newest.name,
-        "size_bytes": int(newest.stat().st_size),
+        "size_bytes": size_bytes,
         "source": "filesystem",
     }
 
 
 def _finalize_cdp_download(dl_dir: Path, guid: str, meta: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
-    suggested = str(meta.get("suggested_filename") or "")
-    final_path = dl_dir / suggested if suggested and (dl_dir / suggested).is_file() else None
-    if final_path is None and guid and (dl_dir / guid).is_file():
-        guid_path = dl_dir / guid
-        if suggested:
-            renamed = dl_dir / Path(suggested).name
+    safe_suggested = _safe_download_leaf_name(str(meta.get("suggested_filename") or ""))
+    safe_guid = _safe_download_leaf_name(str(guid or ""))
+    suggested_path = _resolve_contained_path(dl_dir, safe_suggested)
+    guid_path = _resolve_contained_path(dl_dir, safe_guid)
+
+    final_path = suggested_path if (suggested_path is not None and suggested_path.is_file()) else None
+    if final_path is None and guid_path is not None and guid_path.is_file():
+        if suggested_path is not None and suggested_path != guid_path:
             with suppress(OSError):
-                guid_path.replace(renamed)
-                final_path = renamed
+                guid_path.replace(suggested_path)
+                final_path = suggested_path
         if final_path is None:
             final_path = guid_path
     if final_path is None:
-        final_path = dl_dir / (suggested or guid or "download")
+        final_path = suggested_path or guid_path or (dl_dir.resolve() / "download")
     size = int(final_path.stat().st_size) if final_path.is_file() else int(params.get("receivedBytes") or 0)
     return {
         "completed": True,
         "download_dir": str(dl_dir),
         "path": str(final_path),
-        "suggested_filename": suggested or final_path.name,
+        "suggested_filename": safe_suggested or final_path.name,
         "url": meta.get("url", ""),
         "size_bytes": size,
         "source": "cdp_event",

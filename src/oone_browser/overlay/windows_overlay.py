@@ -37,15 +37,11 @@ from .protocol import (
     write_overlay_info,
 )
 from .win32_gdiplus import (
-    DWMWA_EXTENDED_FRAME_BOUNDS as _DWMWA_EXTENDED_FRAME_BOUNDS,
     GA_ROOT as _GA_ROOT,
-    GW_HWNDPREV as _GW_HWNDPREV,
     GdiplusStartupInput as _GdiplusStartupInput,
     HOOKPROC as _HOOKPROC,
     MA_NOACTIVATE as _MA_NOACTIVATE,
     MSLLHOOKSTRUCT as _MSLLHOOKSTRUCT,
-    NON_CLIENT_TAKEOVER_IGNORE_CODES as _NC_IGNORE_CODES,
-    SMTO_ABORTIFHUNG as _SMTO_ABORTIFHUNG,
     SW_HIDE as _SW_HIDE,
     SWP_NOACTIVATE as _SWP_NOACTIVATE,
     SWP_SHOWWINDOW as _SWP_SHOWWINDOW,
@@ -59,7 +55,6 @@ from .win32_gdiplus import (
     WM_MOUSEACTIVATE as _WM_MOUSEACTIVATE,
     WM_MOUSELEAVE as _WM_MOUSELEAVE,
     WM_MOUSEMOVE as _WM_MOUSEMOVE,
-    WM_NCHITTEST as _WM_NCHITTEST,
     WM_RBUTTONDOWN as _WM_RBUTTONDOWN,
     WM_TIMER as _WM_TIMER,
     WNDCLASSEXW as _WNDCLASSEXW,
@@ -72,6 +67,13 @@ from .win32_gdiplus import (
     Win32GdiPlusApi as _Win32GdiPlusApi,
     is_pid_alive_win32 as _is_pid_alive_win32,
     wintypes,
+)
+from .win32_window import (
+    find_insert_after_above_chrome as _find_insert_after_above_chrome_win32,
+    is_window_chrome_click as _is_window_chrome_click_win32,
+    read_chrome_window_geometry as _read_chrome_window_geometry_win32,
+    request_mouse_leave_tracking as _request_mouse_leave_tracking_win32,
+    z_order_is_aligned as _z_order_is_aligned_win32,
 )
 from .windows_backend import WindowsWin32OverlayBackend as WindowsWin32OverlayBackend
 from .windows_render import draw_glow_surface, draw_pill_surface
@@ -193,43 +195,16 @@ class WindowsOverlayApp:
         return 0
 
     def _read_chrome_geometry(self, hwnd: int) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
-        rect = wintypes.RECT()
-        dwm_ok = (
-            self._api.dwmapi.DwmGetWindowAttribute(
-                hwnd, _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)
-            )
-            == 0
-        )
-        if not dwm_ok and not self._api.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return None
-        fw, fh = rect.right - rect.left, rect.bottom - rect.top
-        if fw < 160 or fh < 120:
-            return None
-
-        crect = wintypes.RECT()
-        if not self._api.user32.GetClientRect(hwnd, ctypes.byref(crect)):
-            client_tuple = (rect.left, rect.top, fw, fh)
-        else:
-            origin = wintypes.POINT(0, 0)
-            self._api.user32.ClientToScreen(hwnd, ctypes.byref(origin))
-            client_tuple = (origin.x, origin.y, max(1, crect.right - crect.left), max(1, crect.bottom - crect.top))
-        return (rect.left, rect.top, fw, fh), client_tuple
+        return _read_chrome_window_geometry_win32(self._api, hwnd)
 
     def _find_insert_after_above_chrome(self, chrome_hwnd: int) -> int:
-        prev = int(self._api.user32.GetWindow(chrome_hwnd, _GW_HWNDPREV) or 0)
-        hops = 0
-        while prev and prev in (self._glow_hwnd, self._pill_hwnd) and hops < 8:
-            prev = int(self._api.user32.GetWindow(prev, _GW_HWNDPREV) or 0)
-            hops += 1
-        return prev  # 0 == HWND_TOP
+        return _find_insert_after_above_chrome_win32(
+            self._api.user32, chrome_hwnd, glow_hwnd=self._glow_hwnd, pill_hwnd=self._pill_hwnd
+        )
 
     def _z_order_is_aligned(self, chrome_hwnd: int) -> bool:
-        u = self._api.user32
-        return (
-            int(u.GetWindow(chrome_hwnd, _GW_HWNDPREV) or 0) == self._glow_hwnd
-            and int(u.GetWindow(self._glow_hwnd, _GW_HWNDPREV) or 0) == self._pill_hwnd
-            and bool(u.IsWindowVisible(self._glow_hwnd))
-            and bool(u.IsWindowVisible(self._pill_hwnd))
+        return _z_order_is_aligned_win32(
+            self._api.user32, chrome_hwnd, glow_hwnd=self._glow_hwnd, pill_hwnd=self._pill_hwnd
         )
 
     def _draw_glow_surface(self, gfx: ctypes.c_void_p, w: int, h: int) -> None:
@@ -300,25 +275,14 @@ class WindowsOverlayApp:
 
     def _is_window_chrome_click(self, screen_x: int, screen_y: int) -> bool:
         """Return True for min/max/close/caption/border clicks so backgrounding never pauses the Agent."""
-        hwnd = self._target_hwnd
-        if not hwnd:
-            return False
-        fl, ft, fw, fh = self._frame_rect
-        scale = self._get_scale_for_hwnd(hwnd)
-        if fw > 0 and fh > 0:
-            if (fl + fw - int(round(148.0 * scale))) <= screen_x <= (fl + fw) and ft <= screen_y <= (ft + int(round(44.0 * scale))):
-                return True
-        if hasattr(self._api.user32, "SendMessageTimeoutW"):
-            hit_res = ctypes.c_size_t(0)
-            lp = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
-            ok = self._api.user32.SendMessageTimeoutW(
-                hwnd, _WM_NCHITTEST, 0, lp, _SMTO_ABORTIFHUNG, 50, ctypes.byref(hit_res)
-            )
-            if ok:
-                hit_code = ctypes.c_ssize_t(hit_res.value).value
-                if hit_code in _NC_IGNORE_CODES:
-                    return True
-        return False
+        return _is_window_chrome_click_win32(
+            self._api.user32,
+            self._target_hwnd,
+            frame_rect=self._frame_rect,
+            scale=self._get_scale_for_hwnd(self._target_hwnd),
+            screen_x=screen_x,
+            screen_y=screen_y,
+        )
 
     def _handle_user_clicked_browser(self, screen_x: int | None = None, screen_y: int | None = None) -> None:
         now = time.monotonic()
@@ -373,7 +337,7 @@ class WindowsOverlayApp:
             return 0
         return int(self._api.user32.DefWindowProcW(hwnd, msg, w_param, l_param))
 
-    def _on_pill_mousemove(self, l_param: int) -> None:
+    def _on_pill_mousemove(self, hwnd: int, l_param: int) -> None:
         if self._dragging_pill:
             pt = wintypes.POINT()
             if self._api.user32.GetCursorPos(ctypes.byref(pt)):
@@ -381,6 +345,7 @@ class WindowsOverlayApp:
                 self._pill_offset_y = self._drag_start_offset[1] + (int(pt.y) - self._drag_start_screen[1])
                 self._position_pill_for_frame()
             return
+        _request_mouse_leave_tracking_win32(self._api.user32, hwnd)
         lx = ctypes.c_short(l_param & 0xFFFF).value
         ly = ctypes.c_short((l_param >> 16) & 0xFFFF).value
         hit = self._hit_test_pill(lx, ly)
@@ -413,7 +378,7 @@ class WindowsOverlayApp:
             self._handle_user_clicked_browser(int(sx), int(sy))
             return 0
         if msg == _WM_MOUSEMOVE:
-            self._on_pill_mousemove(l_param)
+            self._on_pill_mousemove(hwnd, l_param)
             return 0
         if msg == _WM_LBUTTONUP:
             if self._dragging_pill:
@@ -622,8 +587,9 @@ class WindowsOverlayApp:
             self._sync_control_from_db()
 
         now = time.monotonic()
-        lease_visible = self._lease.is_visible(now)
-        if self._lease.should_auto_exit(now):
+        paused = self._control_status == "paused"
+        lease_visible = self._lease.is_visible(now) or paused
+        if not paused and self._lease.should_auto_exit(now):
             self._request_exit()
             return
 

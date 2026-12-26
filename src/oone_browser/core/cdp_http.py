@@ -68,6 +68,30 @@ async def default_ws_connect(ws_url: str, timeout: float) -> CdpWebSocket:
     return await websockets.connect(ws_url, **kwargs)
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_remote_cdp_allowed() -> bool:
+    """Opt-in escape hatch (`OONE_BROWSER_ALLOW_REMOTE_CDP=1`) for intentional remote CDP tunnels."""
+    return os.environ.get("OONE_BROWSER_ALLOW_REMOTE_CDP", "").strip().lower() in {"1", "true", "yes"}
+
+
+def assert_loopback_cdp_url(raw_url: str, *, allow_pipe: bool = False) -> None:
+    """Reject non-loopback CDP HTTP/WS URLs by default to prevent SSRF and remote WS hijacking."""
+    clean = str(raw_url or "").strip()
+    if allow_pipe and clean.startswith("pipe://"):
+        return
+    if is_remote_cdp_allowed():
+        return
+    parsed = urlsplit(clean)
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise BrowserConnectionError(
+            f"Refusing non-loopback CDP endpoint {clean!r} (set OONE_BROWSER_ALLOW_REMOTE_CDP=1 to override).",
+            code=ErrorCode.CDP_CONNECTION_FAILED,
+        )
+
+
 def _default_devtools_active_port_paths() -> list[Path]:
     """Return standard Chromium user-data `DevToolsActivePort` paths for the current OS."""
     if sys.platform == "win32":
@@ -91,6 +115,7 @@ def _default_devtools_active_port_paths() -> list[Path]:
             base / "Google" / "Chrome Canary" / "DevToolsActivePort",
             base / "Microsoft Edge" / "DevToolsActivePort",
             base / "BraveSoftware" / "Brave-Browser" / "DevToolsActivePort",
+            base / "Arc" / "User Data" / "DevToolsActivePort",
         ]
     cfg = home / ".config"
     return [
@@ -121,6 +146,7 @@ def discover_devtools_active_port_ws_url(
     if port <= 0:
         return None
     paths = list(candidate_paths) if candidate_paths is not None else _default_devtools_active_port_paths()
+    ws_host = "[::1]" if host == "::1" else "127.0.0.1"
     for path in paths:
         try:
             if not path.is_file():
@@ -133,17 +159,22 @@ def discover_devtools_active_port_ws_url(
         with suppress(ValueError):
             file_port = int(lines[0])
             ws_path = lines[1]
-            if file_port == port and ws_path.startswith("/devtools/browser/"):
+            if (
+                file_port == port
+                and ws_path.startswith("/devtools/browser/")
+                and ".." not in ws_path
+                and not any(ch.isspace() for ch in ws_path)
+            ):
                 if check_socket and not _is_loopback_port_listening(host, port):
                     return None
-                return f"ws://127.0.0.1:{port}{ws_path}"
+                return f"ws://{ws_host}:{port}{ws_path}"
     return None
 
 
 def _try_active_port_fallback(cdp_http: str) -> dict[str, Any] | None:
     parsed = urlsplit(cdp_http)
     host = (parsed.hostname or "").lower()
-    if host not in {"127.0.0.1", "localhost", "::1"}:
+    if host not in _LOOPBACK_HOSTS:
         return None
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -162,6 +193,7 @@ async def discover_cdp_version(
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Query `/json/version` (bypassing proxies), falling back to `DevToolsActivePort` on HTTP 404."""
+    assert_loopback_cdp_url(cdp_http)
     version_url = f"{cdp_http.rstrip('/')}/json/version"
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(trust_env=False, timeout=timeout)
@@ -178,6 +210,7 @@ async def discover_cdp_version(
                 f"Invalid /json/version payload from {version_url}",
                 code=ErrorCode.CDP_CONNECTION_FAILED,
             )
+        assert_loopback_cdp_url(str(payload["webSocketDebuggerUrl"]))
         return payload
     except BrowserConnectionError:
         raise
@@ -249,19 +282,34 @@ async def restore_browser_window(session: Any) -> bool:
     return True
 
 
+def clear_session_isolated_worlds(session: Any) -> None:
+    """Clear cached main frame ID and isolated-world execution contexts on a CDP session."""
+    if hasattr(session, "_main_frame_id"):
+        session._main_frame_id = None
+    world_ids = getattr(session, "_isolated_world_ids", None)
+    if isinstance(world_ids, dict):
+        world_ids.clear()
+
+
 async def get_session_main_frame_id(session: Any, *, timeout: float = 3.0) -> str | None:
-    """Read the main frame ID via Page.getFrameTree without enabling Page or Runtime domains."""
+    """Read and cache the main frame ID via Page.getFrameTree without enabling Page/Runtime."""
     from ..errors import OoneBrowserError
 
     if not session.sid:
         return None
+    cached = getattr(session, "_main_frame_id", None)
+    if isinstance(cached, str) and cached:
+        return cached
     try:
         res = await session.send("Page.getFrameTree", session_id=session.sid, timeout=timeout)
         frame_tree = res.get("frameTree")
         if isinstance(frame_tree, dict):
             frame = frame_tree.get("frame")
             if isinstance(frame, dict) and frame.get("id"):
-                return str(frame["id"])
+                fid = str(frame["id"])
+                if hasattr(session, "_main_frame_id"):
+                    session._main_frame_id = fid
+                return fid
     except (OoneBrowserError, OSError, TimeoutError):
         return None
     return None
@@ -289,16 +337,17 @@ async def get_session_all_frame_ids(session: Any, *, timeout: float = 3.0) -> li
             _walk(child)
 
     _walk(res.get("frameTree"))
+    if frame_ids and hasattr(session, "_main_frame_id"):
+        session._main_frame_id = frame_ids[0]
     return frame_ids
 
 
-async def ensure_session_isolated_context(
+async def _create_isolated_context_locked(
     session: Any,
     *,
-    frame_id: str | None = None,
-    timeout: float = 3.0,
+    frame_id: str | None,
+    timeout: float,
 ) -> int | None:
-    """Create or reuse a cached Page.createIsolatedWorld execution context for `frame_id`."""
     from ..errors import OoneBrowserError
 
     if not session.sid:
@@ -326,6 +375,27 @@ async def ensure_session_isolated_context(
     return None
 
 
+async def ensure_session_isolated_context(
+    session: Any,
+    *,
+    frame_id: str | None = None,
+    timeout: float = 3.0,
+) -> int | None:
+    """Create or reuse a cached Page.createIsolatedWorld execution context for `frame_id`."""
+    if not session.sid:
+        return None
+    fast_fid = frame_id or getattr(session, "_main_frame_id", None)
+    if isinstance(fast_fid, str) and fast_fid:
+        cached = session._isolated_world_ids.get((session.sid, fast_fid))
+        if cached is not None:
+            return cached
+    lock = getattr(session, "_isolated_world_lock", None)
+    if lock is not None:
+        async with lock:
+            return await _create_isolated_context_locked(session, frame_id=frame_id, timeout=timeout)
+    return await _create_isolated_context_locked(session, frame_id=frame_id, timeout=timeout)
+
+
 async def evaluate_session_isolated(
     session: Any,
     expression: str,
@@ -337,7 +407,7 @@ async def evaluate_session_isolated(
     allow_main_world_fallback: bool = False,
 ) -> Any:
     """Evaluate JS strictly inside a Page.createIsolatedWorld context (zero main-world footprint)."""
-    from ..errors import OoneBrowserError
+    from ..errors import ActionTimeoutError, OoneBrowserError, TargetNotFoundError
 
     eff_timeout = timeout if timeout is not None else 4.0
     for attempt in range(2):
@@ -361,9 +431,11 @@ async def evaluate_session_isolated(
                 timeout=timeout,
             )
         except OoneBrowserError as exc:
-            if exc.code == ErrorCode.JS_DIALOG_OPEN:
+            if exc.code == ErrorCode.JS_DIALOG_OPEN or isinstance(
+                exc, (ActionTimeoutError, TargetNotFoundError, BrowserConnectionError)
+            ):
                 raise
-            session._isolated_world_ids.clear()
+            clear_session_isolated_worlds(session)
             if attempt == 0:
                 continue
             break
@@ -373,7 +445,7 @@ async def evaluate_session_isolated(
         if result_obj.get("subtype") == "error" or "exceptionDetails" in reply:
             exc_text = str(reply.get("exceptionDetails") or "").lower()
             if attempt == 0 and any(tok in exc_text for tok in ("cannot find context", "execution context")):
-                session._isolated_world_ids.clear()
+                clear_session_isolated_worlds(session)
                 continue
             return None
         return result_obj.get("value")

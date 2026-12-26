@@ -10,6 +10,7 @@ from contextlib import suppress
 import json
 from typing import Any
 
+from .core.cdp_http import clear_session_isolated_worlds
 from .core.redaction import redact_text
 from .core.transport import RawCdpSession
 from .models import ElementBounds
@@ -109,8 +110,10 @@ _CLICK_HIT_TEST_JS_TEMPLATE = r"""
     // 1. Fullscreen / large non-interactive mask or backdrop sitting on top of a smaller target control.
     const st = window.getComputedStyle(el);
     const cls = String(el.className || '').toLowerCase();
+    const isIframeHit = String(el.tagName || '').toUpperCase() === 'IFRAME';
     const isBackdropLike =
       !interactiveAncestor &&
+      !isIframeHit &&
       (
         /\b(modal|backdrop|overlay|mask|curtain|dimmer|scrim|blocker|loading)\b/.test(cls) ||
         el.getAttribute('aria-modal') === 'true' ||
@@ -319,7 +322,7 @@ async def probe_scroll_state(
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict) and parsed.get("kind") == "oone_scroll_state" and parsed.get("probed"):
                     if parsed.get("is_top") is False and attempt == 0:
-                        session._isolated_world_ids.clear()
+                        clear_session_isolated_worlds(session)
                         continue
                     return parsed
         break

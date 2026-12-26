@@ -6,7 +6,7 @@ description: >-
   跨平台常驻轻守护、Windows/macOS 零 DOM 注入原生可视化覆盖层（蓝光边/实时光标/一键接管/一碰即停）、
   零 Token 人工接管等待续跑、高频固定流程 0 Token 配方回放与自愈，以及通用页面变化监听。
 metadata:
-  version: "0.10.0"
+  version: "0.11.1"
   owner: OONE
 ---
 
@@ -14,33 +14,34 @@ metadata:
 
 面向多模态 Coding Agent 的通用跨平台原生 CDP 浏览器交互与安全护栏规范：坚持**原厂 Chrome/Edge/Brave/Arc**、**零 `Runtime.enable` 与隔离世界执行**、**高保真拟人键鼠与自然节拍**、**低 Token 语义快照 + 按需局部截屏**与**零 LLM 通用变化监听**。
 
-## 适用边界（与 `oone-humanize` 区分）
+## 配套 Skill 分工
 
-- **选用 `oone-browser`**：需要端到端管理本机 Chrome/Edge/Brave/Arc 连接、通过 `snapshot` 省 Token 定位或 `screenshot` 视觉识图执行拟人操作、单进程 `batch` 批执行、显式置前移交与无缝等待恢复，或使用通用 `watch` 监听唤醒单轮 Agent。
-- **选用 `oone-humanize`**：已经在 `ego-browser`（TaskSpace）或自定义 Node.js CDP 脚本中运行，只需要引入纯 JS 拟人键鼠算法库时使用。
+- **`skills/oone-browser/`（本手册）**：端到端管理本机 Chrome/Edge/Brave/Arc 连接、零 `Runtime.enable` `snapshot --since` / `read` / `batch` / `recipe`、显式置前移交与零 Token 人工接管等待、以及 `watch` 变化监听。
+- **[`skills/human-browser-input/`](../human-browser-input/SKILL.md)**：通道无关的独立拟人输入纪律与轨迹节拍规范（可用于任意底层浏览器控制脚本或工具）。
 
 ## 核心操作纪律（必须遵守）
 
 1. **先复用、单实例、不乱开窗**：
    - 优先调用纯只读 `oone-browser status` 确认连接与当前 `page_tab_count` / `window_count`；未连接时再调用 `oone-browser start`（工具会自动按配置目录查活防止重复拉起多窗口）。
-   - 多步连续任务推荐先启动本机轻量守护进程 `oone-browser daemon start`，大幅降低冷启延迟并减少 Windows 终端窗口闪现。
+   - 多步连续任务推荐先启动本机轻量守护进程 `oone-browser daemon start`，大幅降低冷启延迟并减少 Windows 终端窗口闪现；MCP 客户端按需使用 `oone-browser mcp --toolsets core` 可将工具 Schema 词元降低约 47%。
    - 日常操作通过原生焦点模拟执行，**不要无故调用 `show` 抢占用户前台焦点**。
 2. **严禁站内“非点击式 URL 新开标签页”**：
    - 进入目标网站后，**严禁使用 `navigate --new-tab` 或直接 URL 瞬移方式凭空新开第 2 个标签页**（无点击手势、无来源页 `Referer`，极易触发强风控异常检测；工具默认已硬拦截 `NEW_TAB_BLOCKED`）。
+   - 页面跳转支持 `--wait-until auto|complete|interactive|domcontentloaded|snapshot-ready`（默认 `auto` 遇到广告长连接仍可在已渲染时 `partial` 返回可用页面）。
    - 站内切换页面一律像真人一样点击页面里的导航、按钮或链接；每次交互后留意返回元数据中的 `page_tab_count` 与 `new_tabs_opened`。
 3. **单轮高效闭环纪律（增量快照 `--since` + `read` 优先于截屏 + `batch` 一次打包编排）**：
    - **同页多步优先增量快照（`snapshot --since <snapshot_id|last>`）**：首次全量 `snapshot` 获取页面基线后，同一页面（含 SPA 弹窗、抽屉、局部刷新）的后续观察一律传 `--since last` 或上一次的 `snapshot_id`，工具会**保持既有 `@eN` 编号稳定**，只回传新增（`+`）、变更（`~`）和消失（`-`）控件，未变化控件不重复占用上下文，典型多步场景可再省 80%–90% 词元；若网址或标签切换会自动退回全量快照。
    - **能用 `read` 和 `snapshot` 读清的文字，绝不截屏看图！** 遇到需要阅读右侧详情栏、弹窗正文、表格数据或核对发送结果时，直接调用 `oone-browser read --region x,y,w,h`（约 30ms、极省 Token、零视觉往返），仅在 Canvas、验证码或需要确认视觉排版时才调用 `screenshot`。
-   - **优先多步 `batch` 编排，减少一步一问的 LLM 往返**：凡可在同一页面连续规划的动作（如填写多格表单、点开弹窗后等待文案并断言、末尾附带 `{"op": "snapshot", "since": "last"}` 或 `read`），一律打包成一次 `oone-browser batch`；Agent 自身思考已天然承担宏观节奏，工具侧在 `--pace auto`（间隔 >= 1.5s）或 `--pace brisk` 下不会在步间叠加工人 sleep，仅保留动作内微观拟人，既像真人突发操作又极速省往返。
+   - **优先多步 `batch` 编排，减少一步一问的 LLM 往返**：凡可在同一页面连续规划的动作（如填写多格表单、点开弹窗后等待文案并断言、末尾附带 `{"op": "snapshot", "since": "last"}` 或 `read`），一律打包成一次 `oone-browser batch`；Agent 自身思考已天然承担宏观节奏，工具侧在 `--pace auto`（间隔 >= 1.5s）或 `--pace brisk` 下不会在步间叠加人工 sleep，仅保留动作内微观拟人，既像真人突发操作又极速省往返。
    - 常规控件定位优先 `snapshot` + `--ref eN`（PowerShell 下写 `--ref e3` 或 `'@e3'`）；Windows PowerShell 传递含中文的多步 `batch` 或长文本时，优先用文件工具写 UTF-8 文件并传 `--steps-file` / `--text-file`，避免 PowerShell 管道编码截断。
    - 遇到 Canvas、验证码或排版核验再用 `screenshot`（二次核验优先 `--clip x,y,width,height --format jpeg --quality 85`，已滚动页面自动按当前视口坐标裁剪）。
-   - 多步重复实机操作推荐派发**轻量执行档位子代理**（如 `Gemini Helium Medium` / `flash`）调用 `batch`，避免重思考模型在机械步骤上空耗等待时间。
+   - 多步重复实机操作推荐派发**轻量执行档位子代理**（如 `flash` 档位）调用 `batch`，避免重思考模型在机械步骤上空耗等待时间。
 4. **遵守自然人机节拍、文件/状态安全与结果复核**：
    - 保持默认 `--pace auto`（需快速交互可选 `--pace brisk` 跳过步间人为停顿而保留动作内拟人微轨迹；强风控场景可选 `--pace stealth` 启用完整节拍与阅读停留），尊重 `meta.next_recommended_cooldown_seconds` 建议；输入长文本或敏感内容时优先使用 `--stdin` 或 `--text-file`。
    - **文件、登录态与只读诊断**：文件上传使用 `upload`（纯 CDP 零注入），下载使用 `downloads`（隔离目录），登录态迁移使用 `state export/import`（本地 `0600` 落盘且绝不在 stdout 回显明文凭证），排查接口/报错使用 `logs`（零 `Runtime.enable`/`Console.enable` 脱敏诊断）。
    - **动作后必复核**：关键点击或提交后，通过 `snapshot` / `status` 或局部 `--clip` 截图确认结果已生效；结果不确定时**严禁对有状态提交盲目重试**。
 5. **零 DOM 注入原生覆盖层、一碰即停与零 Token 等待（绝不轻易断对话）**：
-   - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；默认系统级排除出屏幕采集防止视觉模型自看误认；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制）。
+   - 在 Windows / macOS 桌面环境下，`oone-browser start` 默认自动贴合原生零 DOM 注入覆盖层（发光蓝边、随拟人曲线移动的 Agent 光标与状态标签、底部可拖动 `接管 / 交回 Agent / 终止任务` 控制胶囊；默认系统级排除出屏幕采集防止视觉模型自看误认；可用 `--no-overlay` 关闭，或 `oone-browser overlay start|status|stop` 独立控制；Linux 端自动优雅降级，核心 CLI/MCP/CDP/守护完整可用）。
    - 用户直接点击浏览器页面（一碰即停）、在受控浏览器前台 0.8 秒内双击 `Esc` 急停或点底部 `接管` 按钮时，工具平滑停手并进入零 Token 静默挂起等待；点底部 `交回 Agent` 按钮即可唤醒原对话继续执行。
    - 遇到**登录、扫码、二次认证、人机校验、支付/资金确认或高风险提交**时，立即停手，调用 `oone-browser show` 置前、执行 `oone-browser pause --reason "manual_step"`，告知用户需完成的操作并执行 `oone-browser await-resume` 静默等待（零 Token 消耗、不断对话）。
    - **一旦命令返回 `paused_and_resumed: true`（`action_skipped_for_recheck: true`），必须先重新执行 `snapshot` 或 `screenshot` 核对最新页面状态，严禁按暂停前的旧坐标/旧 `@eN` 盲目重试！**

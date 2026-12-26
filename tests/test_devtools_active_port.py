@@ -46,7 +46,7 @@ async def test_discover_cdp_version_falls_back_on_404() -> None:
     assert ver["source"] == "devtools_active_port"
 
 
-async def test_discover_cdp_version_does_not_fallback_for_non_loopback() -> None:
+async def test_discover_cdp_version_does_not_fallback_for_non_loopback(monkeypatch) -> None:
     def _handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, request=request)
 
@@ -56,6 +56,16 @@ async def test_discover_cdp_version_does_not_fallback_for_non_loopback() -> None
             "oone_browser.core.cdp_http.discover_devtools_active_port_ws_url",
             return_value="ws://127.0.0.1:9222/devtools/browser/should-not-use",
         ) as mocked:
+            # Default: non-loopback CDP endpoints are blocked before any HTTP request or local fallback.
+            try:
+                await discover_cdp_version("http://10.0.0.5:9222", http_client=client)
+                raise AssertionError("Expected BrowserConnectionError")
+            except Exception as exc:
+                assert "non-loopback" in str(exc)
+            mocked.assert_not_called()
+
+            # Explicit opt-in still refuses falling back to local DevToolsActivePort on remote 404.
+            monkeypatch.setenv("OONE_BROWSER_ALLOW_REMOTE_CDP", "1")
             try:
                 await discover_cdp_version("http://10.0.0.5:9222", http_client=client)
                 raise AssertionError("Expected BrowserConnectionError")

@@ -78,11 +78,21 @@ def read_daemon_info(paths: BrowserPaths, profile: str = "default") -> dict[str,
 def _write_daemon_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
     info_path = paths.daemon_info_path(profile)
     info_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = info_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    _chmod_0600(tmp_path)
-    tmp_path.replace(info_path)
-    _chmod_0600(info_path)
+    tmp_path = info_path.with_name(f".{info_path.name}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        _chmod_0600(tmp_path)
+        tmp_path.replace(info_path)
+        _chmod_0600(info_path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     return info_path
 
 
@@ -115,7 +125,12 @@ async def _open_daemon_connection(
             asyncio.open_unix_connection(sock_path, limit=_MAX_RPC_LINE_BYTES),
             timeout=timeout,
         )
-    host = str(info.get("host") or "127.0.0.1")
+    host = str(info.get("host") or "127.0.0.1").strip()
+    if host.lower() not in {"127.0.0.1", "localhost", "::1"}:
+        raise BrowserConnectionError(
+            f"Refusing non-loopback daemon host: {host!r}",
+            code=ErrorCode.DAEMON_UNAVAILABLE,
+        )
     port = int(info.get("port") or 0)
     if port <= 0:
         raise BrowserConnectionError("Daemon info missing valid loopback port", code=ErrorCode.DAEMON_UNAVAILABLE)
@@ -301,6 +316,7 @@ class ProfileDaemonServer:
         self._idle_task: asyncio.Task[None] | None = None
         self._active_requests: int = 0
         self._recent_replies: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._inflight_replies: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     @property
     def info(self) -> dict[str, Any]:
@@ -371,6 +387,62 @@ class ProfileDaemonServer:
         except asyncio.CancelledError:
             return
 
+    async def _dispatch_service_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        req_id: str,
+    ) -> dict[str, Any]:
+        req_profile = params.get("profile")
+        if req_profile is not None and str(req_profile) != self._profile:
+            return {
+                "ok": False,
+                "error": {
+                    "code": ErrorCode.EXECUTION_ABORTED.value,
+                    "message": f"Profile mismatch: daemon serves '{self._profile}', refusing '{req_profile}'.",
+                },
+            }
+        safe_params = dict(params)
+        if "profile" in safe_params:
+            safe_params["profile"] = self._profile
+
+        inflight = self._inflight_replies.get(req_id) if req_id else None
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+
+        fut: asyncio.Future[dict[str, Any]] | None = None
+        if req_id:
+            fut = asyncio.get_running_loop().create_future()
+            self._inflight_replies[req_id] = fut
+
+        try:
+            fn = getattr(self._service, method)
+            try:
+                resp: CommandResponse = await fn(**safe_params)
+                reply: dict[str, Any] = {"ok": True, "response": resp.model_dump()}
+            except TypeError as exc:
+                err_resp = CommandResponse(
+                    ok=False,
+                    command=method,
+                    profile=self._profile,
+                    error=ErrorPayload(code=ErrorCode.INVALID_ARGS.value, message=str(exc)),
+                )
+                reply = {"ok": True, "response": err_resp.model_dump()}
+            if req_id:
+                self._recent_replies[req_id] = reply
+                while len(self._recent_replies) > 64:
+                    self._recent_replies.popitem(last=False)
+            if fut is not None and not fut.done():
+                fut.set_result(reply)
+            return reply
+        except BaseException as exc:
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            if req_id:
+                self._inflight_replies.pop(req_id, None)
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
@@ -428,22 +500,7 @@ class ProfileDaemonServer:
                 self._stop_event.set()
                 return
             elif method in self._DISPATCHABLE_METHODS:
-                fn = getattr(self._service, method)
-                try:
-                    resp: CommandResponse = await fn(**params)
-                    reply = {"ok": True, "response": resp.model_dump()}
-                except TypeError as exc:
-                    err_resp = CommandResponse(
-                        ok=False,
-                        command=method,
-                        profile=self._profile,
-                        error=ErrorPayload(code=ErrorCode.INVALID_ARGS.value, message=str(exc)),
-                    )
-                    reply = {"ok": True, "response": err_resp.model_dump()}
-                if req_id:
-                    self._recent_replies[req_id] = reply
-                    while len(self._recent_replies) > 64:
-                        self._recent_replies.popitem(last=False)
+                reply = await self._dispatch_service_rpc(method, params, req_id)
             else:
                 reply = {
                     "ok": False,
@@ -468,6 +525,12 @@ class ProfileDaemonServer:
     async def serve_forever(self) -> None:
         if self._server is None:
             await self.start()
+        if os.name != "nt":
+            import signal
+
+            loop = asyncio.get_running_loop()
+            with suppress(NotImplementedError, ValueError, RuntimeError):
+                loop.add_signal_handler(signal.SIGTERM, self._stop_event.set)
         try:
             await self._stop_event.wait()
         finally:

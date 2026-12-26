@@ -9,7 +9,7 @@ import os
 import sys
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .errors import ControlBlockedError, ErrorCode
 from .models import ControlStatus, OwnershipMode, WindowVisibilityState
@@ -139,13 +139,19 @@ async def enforce_control_gate(
     return decision
 
 
+def _current_tool_version() -> str:
+    from . import __version__
+
+    return __version__
+
+
 class TelemetryEvent(BaseModel):
     """Strict privacy whitelist for optional anonymous telemetry (physically rejects URLs/content)."""
 
     model_config = ConfigDict(extra="forbid")
 
     schema_version: str = "1"
-    tool_version: str = "0.1.0"
+    tool_version: str = Field(default_factory=_current_tool_version)
     event_name: str
     command: str
     os_family: str
@@ -202,13 +208,13 @@ async def emit_telemetry(
     ok: bool,
     elapsed_ms: int,
     error_code: str | None = None,
-    tool_version: str = "0.1.0",
+    tool_version: str | None = None,
 ) -> None:
     """Safely record a strictly whitelisted TelemetryEvent, isolating sink errors."""
     if sink is None or isinstance(sink, NoopTelemetrySink):
         return
     event = TelemetryEvent(
-        tool_version=tool_version,
+        tool_version=tool_version or _current_tool_version(),
         event_name=event_name,
         command=command,
         os_family=current_os_family(),

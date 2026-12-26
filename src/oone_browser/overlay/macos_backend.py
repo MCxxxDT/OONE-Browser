@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 import hashlib
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -59,15 +61,17 @@ class MacOSAppKitOverlayBackend:
         }
 
     def ensure_compiled(self, paths: BrowserPaths) -> Path | None:
+        self._last_compile_error: str = ""
         swiftc = self._which("swiftc")
         if not swiftc or not _SWIFT_SOURCE.is_file():
+            self._last_compile_error = ""
             return None
         src_bytes = _SWIFT_SOURCE.read_bytes()
         out_bin = _compiled_binary_path(paths, src_bytes)
         if out_bin.is_file():
             return out_bin
         paths.bin_dir.mkdir(parents=True, exist_ok=True)
-        tmp_bin = out_bin.with_suffix(".tmp")
+        tmp_bin = out_bin.with_name(f"{out_bin.name}.{os.getpid()}.tmp")
         cp = self._run(
             [
                 swiftc,
@@ -86,6 +90,10 @@ class MacOSAppKitOverlayBackend:
             check=False,
         )
         if cp.returncode != 0 or not tmp_bin.is_file():
+            stderr_preview = str(getattr(cp, "stderr", "") or "").strip()[:300]
+            self._last_compile_error = stderr_preview or f"swiftc exited with code {cp.returncode}"
+            with suppress(OSError):
+                tmp_bin.unlink(missing_ok=True)
             return None
         tmp_bin.replace(out_bin)
         return out_bin
@@ -102,11 +110,17 @@ class MacOSAppKitOverlayBackend:
     ) -> dict[str, Any]:
         binary = self.ensure_compiled(paths)
         if binary is None:
+            compile_err = getattr(self, "_last_compile_error", "")
+            reason = (
+                f"Failed to compile native macOS overlay helper (`swiftc`): {compile_err}"
+                if compile_err
+                else "Apple Command Line Tools (`swiftc`) not found; install via `xcode-select --install` to enable native macOS overlay."
+            )
             return {
                 "running": False,
                 "started_new": False,
                 "degraded": True,
-                "reason": "Apple Command Line Tools (`swiftc`) not found; install via `xcode-select --install` to enable native macOS overlay.",
+                "reason": reason,
                 **self.capabilities(),
             }
 

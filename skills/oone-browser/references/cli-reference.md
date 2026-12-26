@@ -1,4 +1,4 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.10.0）
+# oone-browser CLI 与 MCP 全量参考手册（v0.11.1）
 
 > 本手册与统一命令注册表（`src/oone_browser/command_registry.py`）保持同步，覆盖全部 **37 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
@@ -121,7 +121,7 @@
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser overlay start [--no-click-takeover]` | `browser_overlay_start` | 启动 Windows / macOS 原生发丝微光边、拟人光标与 38px 灵动岛接管胶囊（空闲 4 秒自动隐身） |
+| `oone-browser overlay start [--no-click-takeover]` | `browser_overlay_start` | 启动 Windows / macOS 原生发丝微光边、拟人光标与 38px 灵动岛接管胶囊（空闲默认 60 秒自动隐身，支持 `OONE_BROWSER_OVERLAY_HOLD_SECONDS` 自定义；暂停待交回期间常驻不隐身） |
 | `oone-browser overlay status` | `browser_overlay_status` | 查看覆盖层运行状态、平台能力及探活诊断信息（`probe_error`） |
 | `oone-browser overlay stop` | `browser_overlay_stop` | 停止原生覆盖层（不关闭浏览器，强杀前校验进程身份） |
 
@@ -145,23 +145,23 @@
 | :--- | :--- | :--- |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS 且自动处理超长路径，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
 | `oone-browser watch [--modes nav,title,dom_digest] [--url-contains <str>] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗页面变化监听器，支持持续输出 NDJSON 或触发外部回调脚本 | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
-| `oone-browser mcp [--transport stdio]` | 启动 stdio MCP Server（需先安装 `uv sync --extra mcp`，用 `uv run --extra mcp oone-browser mcp` 启动） | 本身即 MCP 服务宿主入口 |
+| `oone-browser mcp [--transport stdio] [--toolsets all\|core\|files,control,...]` | 启动常驻热连接 stdio MCP Server（默认 `all` 暴露全部 37 个工具；`--toolsets core` 仅暴露 15 个高频核心工具可省约 47% Schema 词元） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议
 
 | 退出码 | 错误码 | 含义与推荐恢复动作 |
 | :--- | :--- | :--- |
 | `2` | `INVALID_ARGS` | 参数、坐标、裁剪区或 `--ref` 编号不合法，修正后重试（如重新 `snapshot`） |
-| `10` | `BROWSER_NOT_RUNNING` / `CDP_CONNECTION_FAILED` / `DAEMON_UNAVAILABLE` | 浏览器或守护未启动/已断连（若报错含 `retry_suppressed: true` 说明请求已发出但未收到回包，先 `status`/`read`/`snapshot` 核实切勿盲目重跑） |
+| `10` | `BROWSER_NOT_RUNNING` / `CDP_CONNECTION_FAILED` / `DAEMON_UNAVAILABLE` / `LAUNCH_TIMEOUT` | 浏览器或守护未启动/启动超时/已断连（若报错含 `retry_suppressed: true` 说明请求已发出但未收到回包，先 `status`/`read`/`snapshot` 核实切勿盲目重跑） |
 | `10` | `BROWSER_MISSING` | 未找到本机 Chrome/Edge/Brave/Chromium/Arc，传入 `--browser-exe <path>` |
 | `10` | `PORT_CONFLICT` | 端口被占用，或同 `profile` 已有存活 Chrome 锁定配置目录（请省略 `--port` 直接复用，或先 `stop`） |
-| `10` | `MCP_DEPENDENCY_MISSING` / `MCP_DEPENDENCY_INCOMPATIBLE` | 未安装 `[mcp]` 扩展或版本不兼容，请执行 `uv sync --extra mcp` 并用 `uv run --extra mcp oone-browser mcp` 启动 |
-| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `ELEMENT_DISABLED` / `ELEMENT_OCCLUDED` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期、目标控件处于禁用态或被弹窗/蒙层遮挡（可先关弹窗或确认后 `--force`），或配方某步锚点缺失/歧义 |
+| `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `ELEMENT_DISABLED` / `ELEMENT_OCCLUDED` / `ASSERTION_FAILED` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期、控件禁用或被遮挡（确认后可 `--force`）、批内 `assert_text` 断言未满足，或配方步骤锚点失效/歧义 |
 | `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `read`/`snapshot` 核实现状 |
-| `13` | `NEW_TAB_BLOCKED` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
+| `13` | `NEW_TAB_BLOCKED` / `FORBIDDEN_CDP_METHOD` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签、物理拦截禁用 CDP 域，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
 | `13` | `JS_DIALOG_OPEN` | 在 `--dialog-policy manual` 下检测到未处理的浏览器原生弹窗（`alert`/`confirm`/`prompt`），可切回 `dismiss`/`accept` 或交由人工处理 |
 | `13` | `EXECUTION_PAUSED` / `EXECUTION_ABORTED` | 人工已暂停或中止执行；`paused` 时可执行 `await-resume` 等待交还，`aborted` 时彻底停止 |
 | `14` | `LOCK_TIMEOUT` | 同 profile 正有其他命令执行中（默认 60s 超时），等待片刻后再试 |
+| `20` | `MCP_DEPENDENCY_MISSING` / `MCP_DEPENDENCY_INCOMPATIBLE` / `WATCH_CALLBACK_FAILED` / `INTERNAL_ERROR` | 未安装 `[mcp]` 扩展或版本不兼容（请运行 `uv tool install "oone-browser[mcp] @ ..."` 或 `uv sync --extra mcp`）、`watch` 回调执行失败/超时，或未分类内部错误 |
 
 ## Stage 3 `recipe save` JSON 结构规范
 

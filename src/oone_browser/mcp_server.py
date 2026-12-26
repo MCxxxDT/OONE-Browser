@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections.abc import Sequence
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
 
-from .command_registry import COMMAND_SPECS, CommandSpec, MCP_TOOL_CATALOG
-from .errors import ErrorCode, OoneBrowserError
+from .command_registry import COMMAND_BY_MCP_NAME, COMMAND_SPECS, CommandSpec
+from .errors import ErrorCode, InvalidArgsError, OoneBrowserError
 
 if TYPE_CHECKING:
     from .service import BrowserService
@@ -28,10 +30,108 @@ _MCP_TYPE_OVERRIDE_MAP: dict[str, Any] = {
     "dict_or_none": dict[str, Any] | None,
 }
 
+MCP_TOOLSET_GROUPS: dict[str, frozenset[str]] = {
+    "core": frozenset({
+        "browser_start",
+        "browser_status",
+        "browser_stop",
+        "browser_tabs",
+        "browser_select_tab",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_read",
+        "browser_screenshot",
+        "browser_click",
+        "browser_type",
+        "browser_key",
+        "browser_scroll",
+        "browser_batch",
+        "browser_wait",
+    }),
+    "files": frozenset({"browser_upload", "browser_downloads", "browser_logs"}),
+    "control": frozenset({"browser_show", "browser_pause", "browser_resume", "browser_abort", "browser_await_resume"}),
+    "overlay": frozenset({"browser_overlay_start", "browser_overlay_status", "browser_overlay_stop"}),
+    "recipes": frozenset({
+        "browser_recipe_save",
+        "browser_recipe_list",
+        "browser_recipe_show",
+        "browser_recipe_delete",
+        "browser_recipe_patch_step",
+        "browser_recipe_run",
+        "browser_recipe_record_start",
+        "browser_recipe_record_status",
+        "browser_recipe_record_stop",
+    }),
+    "state": frozenset({"browser_state_export", "browser_state_import"}),
+}
 
-def get_tool_definitions() -> list[dict[str, str]]:
+_COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
+    "profile": "Profile name (default: 'default').",
+    "port": "Local CDP port (e.g. 9222).",
+    "on_pause": "On user takeover: 'wait' (quietly block until resumed) or 'fail'.",
+    "dialog_policy": "JS dialog policy: 'dismiss', 'accept', or 'manual'.",
+    "pace": "Input cadence: 'auto', 'brisk', 'stealth', or 'none'.",
+    "include_image": "Return inline MCP ImageContent alongside JSON metadata.",
+    "text": "UTF-8 text to type.",
+    "steps": "Ordered step dicts, e.g. [{'op':'click','ref':'@e1'}].",
+    "recipe": "Stage 3 recipe JSON object (name, start_url_pattern, steps).",
+    "variables": "Template variable mapping ({'key': 'value'}).",
+    "anchor": "AX anchor dict ({'role', 'name', 'name_contains', 'nth'}).",
+    "button": "Mouse button: 'left', 'right', or 'middle'.",
+    "newline_mode": "Newline key: 'shift-enter' or 'enter'.",
+    "image_format": "Image format: 'png' or 'jpeg'.",
+    "width": "Target box width (CSS px).",
+    "height": "Target box height (CSS px).",
+    "seconds": "Explicit wait seconds.",
+    "reading_chars": "Estimated chars for reading delay.",
+    "cooldown": "Wait remaining pacing cooldown.",
+    "dry_run": "Validate/plan without executing.",
+    "clip": "CSS crop 'x,y,width,height' or {x,y,width,height}.",
+    "region": "CSS region 'x,y,width,height' or {x,y,width,height}.",
+    "overlay": "Enable (true) or disable (false) OS-native overlay.",
+}
+
+
+def resolve_mcp_toolset_specs(toolsets: str | Sequence[str] = "all") -> tuple[CommandSpec, ...]:
+    """Resolve `toolsets` ('all', 'core', comma-separated groups, or exact mcp_names) to ordered CommandSpecs."""
+    tokens = (
+        [t.strip().lower() for t in toolsets.split(",") if t.strip()]
+        if isinstance(toolsets, str)
+        else [str(t).strip().lower() for t in toolsets if str(t).strip()]
+    )
+    if not tokens or "all" in tokens:
+        return COMMAND_SPECS
+
+    selected: set[str] = set()
+    unknown: list[str] = []
+    for tok in tokens:
+        if tok in MCP_TOOLSET_GROUPS:
+            selected.update(MCP_TOOLSET_GROUPS[tok])
+        elif tok in COMMAND_BY_MCP_NAME:
+            selected.add(tok)
+        else:
+            unknown.append(tok)
+    if unknown:
+        valid = ", ".join(["all", *sorted(MCP_TOOLSET_GROUPS)])
+        raise InvalidArgsError(
+            f"Unknown MCP toolset(s): {', '.join(unknown)}. Valid groups: {valid} (or exact browser_* tool names).",
+            details={"unknown_toolsets": unknown, "valid_groups": ["all", *sorted(MCP_TOOLSET_GROUPS)]},
+        )
+    return tuple(spec for spec in COMMAND_SPECS if spec.mcp_name in selected)
+
+
+def get_tool_definitions(toolsets: str | Sequence[str] = "all") -> list[dict[str, str]]:
     """Return static MCP tool metadata derived from the single-source command registry."""
-    return [dict(item) for item in MCP_TOOL_CATALOG]
+    return [{"name": spec.mcp_name, "description": spec.description} for spec in resolve_mcp_toolset_specs(toolsets)]
+
+
+def _resolve_param_description(spec: CommandSpec, pname: str) -> str:
+    for arg in spec.cli_args:
+        if arg.param == pname and arg.help:
+            return arg.help.replace("%%", "%")
+    if pname in _COMMON_PARAM_DESCRIPTIONS:
+        return _COMMON_PARAM_DESCRIPTIONS[pname]
+    return ""
 
 
 def _load_mcp_server_class() -> tuple[Any, Any, Any]:
@@ -39,7 +139,9 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
     if importlib.util.find_spec("mcp") is None:
         raise OoneBrowserError(
             ErrorCode.MCP_DEPENDENCY_MISSING,
-            "Optional MCP dependency is not installed. Run `uv sync --extra mcp` and launch with `uv run --extra mcp oone-browser mcp`.",
+            "Optional MCP dependency is not installed. "
+            "Global install: `uv tool install --upgrade \"oone-browser[mcp] @ git+https://github.com/MCxxxDT/OONE-Browser.git\"`. "
+            "Repo checkout: `uv sync --extra mcp` and launch with `uv run --extra mcp oone-browser mcp`.",
             recoverable=False,
         )
 
@@ -68,7 +170,7 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
         raise OoneBrowserError(
             ErrorCode.MCP_DEPENDENCY_INCOMPATIBLE,
             f"Installed `mcp` package (version {installed_ver}) is incompatible with OONE Browser's MCP bridge. "
-            "Install a supported version (`mcp>=1.0,<2`) via `uv sync --extra mcp`.",
+            "Install a supported version (`mcp>=1.0,<2`) via `uv sync --extra mcp` or `uv tool install \"oone-browser[mcp] @ ...\"`.",
             details={
                 "installed_version": installed_ver,
                 "error": f"{type(last_err).__name__}: {last_err}" if last_err else "server class not found",
@@ -87,7 +189,7 @@ def _load_mcp_server_class() -> tuple[Any, Any, Any]:
     return server_cls, text_content_cls, image_content_cls
 
 
-def _format_screenshot_mcp_result(
+async def _format_screenshot_mcp_result(
     resp: Any,
     *,
     include_image: bool,
@@ -106,7 +208,7 @@ def _format_screenshot_mcp_result(
     ):
         img_path = Path(str(resp.data["path"]))
         if img_path.is_file():
-            raw_bytes = img_path.read_bytes()
+            raw_bytes = await asyncio.to_thread(img_path.read_bytes)
             fmt = str(resp.data.get("format") or image_format).lower()
             mime = "image/jpeg" if fmt in {"jpg", "jpeg"} else "image/png"
             return [
@@ -120,6 +222,12 @@ def _format_screenshot_mcp_result(
     return payload
 
 
+def _annotate_param(ann: Any, desc: str, field_cls: Any) -> Any:
+    if not desc or field_cls is None:
+        return ann
+    return Annotated[ann, field_cls(description=desc)]
+
+
 def _build_mcp_tool_handler(
     spec: CommandSpec,
     svc: BrowserService,
@@ -128,6 +236,8 @@ def _build_mcp_tool_handler(
     image_content_cls: Any,
 ) -> Any:
     """Synthesize a typed async MCP tool wrapper directly from `BrowserService.<method>` + `CommandSpec`."""
+    from pydantic import Field
+
     bound_method = getattr(svc, spec.service_method)
     raw_func = getattr(type(svc), spec.service_method)
     svc_sig = inspect.signature(bound_method)
@@ -138,17 +248,18 @@ def _build_mcp_tool_handler(
     is_screenshot = spec.service_method == "screenshot"
 
     # Build ordered inspect.Parameter list and resolved __annotations__ so FastMCP/MCPServer
-    # produces exact Pydantic/JSON schemas with required/optional distinction intact.
+    # produces exact Pydantic/JSON schemas with parameter descriptions and required/optional flags intact.
     parameters: list[inspect.Parameter] = []
     annotations: dict[str, Any] = {}
 
     for pname in spec.mcp_params:
         svc_param = svc_sig.parameters[pname]
-        ann = (
+        base_ann = (
             _MCP_TYPE_OVERRIDE_MAP[type_overrides[pname]]
             if pname in type_overrides
             else resolved_hints.get(pname, Any)
         )
+        ann = _annotate_param(base_ann, _resolve_param_description(spec, pname), Field)
         default = default_overrides[pname] if pname in default_overrides else svc_param.default
         parameters.append(
             inspect.Parameter(
@@ -161,7 +272,7 @@ def _build_mcp_tool_handler(
         annotations[pname] = ann
 
     for extra_name, type_key, default_val in spec.mcp_extra_params:
-        ann = _MCP_TYPE_OVERRIDE_MAP[type_key]
+        ann = _annotate_param(_MCP_TYPE_OVERRIDE_MAP[type_key], _resolve_param_description(spec, extra_name), Field)
         parameters.append(
             inspect.Parameter(
                 extra_name,
@@ -177,7 +288,6 @@ def _build_mcp_tool_handler(
     tool_sig = inspect.Signature(parameters=parameters, return_annotation=ret_ann)
 
     async def _tool_wrapper(**kwargs: Any) -> Any:
-        # Apply MCP-side default overrides when callers omit optional keys.
         bound_args = tool_sig.bind(**kwargs)
         bound_args.apply_defaults()
         call_kwargs = dict(bound_args.arguments)
@@ -188,7 +298,7 @@ def _build_mcp_tool_handler(
 
         resp = await bound_method(**call_kwargs)
         if is_screenshot:
-            return _format_screenshot_mcp_result(
+            return await _format_screenshot_mcp_result(
                 resp,
                 include_image=include_image,
                 image_format=str(call_kwargs.get("image_format") or "png"),
@@ -205,8 +315,13 @@ def _build_mcp_tool_handler(
     return _tool_wrapper
 
 
-def create_mcp_server(service: BrowserService | None = None) -> Any:
-    """Create a FastMCP/MCPServer exposing all registry commands (requires optional `[mcp]` extra)."""
+def create_mcp_server(
+    service: BrowserService | None = None,
+    *,
+    toolsets: str | Sequence[str] = "all",
+) -> Any:
+    """Create a FastMCP/MCPServer exposing selected registry toolsets (requires optional `[mcp]` extra)."""
+    specs = resolve_mcp_toolset_specs(toolsets)
     server_cls, text_content_cls, image_content_cls = _load_mcp_server_class()
 
     if service is None:
@@ -217,7 +332,7 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
         svc = service
     mcp = server_cls("oone-browser")
 
-    for spec in COMMAND_SPECS:
+    for spec in specs:
         handler = _build_mcp_tool_handler(
             spec,
             svc,
@@ -229,13 +344,21 @@ def create_mcp_server(service: BrowserService | None = None) -> Any:
     return mcp
 
 
-async def run_mcp_stdio_async(service: BrowserService | None = None) -> None:
+async def run_mcp_stdio_async(
+    service: BrowserService | None = None,
+    *,
+    toolsets: str | Sequence[str] = "all",
+) -> None:
     """Start the MCP server over stdio inside an existing asyncio event loop."""
-    server = create_mcp_server(service)
+    server = create_mcp_server(service, toolsets=toolsets)
     await server.run_stdio_async()
 
 
-def run_mcp_stdio(service: BrowserService | None = None) -> None:
+def run_mcp_stdio(
+    service: BrowserService | None = None,
+    *,
+    toolsets: str | Sequence[str] = "all",
+) -> None:
     """Start the MCP server over stdio."""
-    server = create_mcp_server(service)
+    server = create_mcp_server(service, toolsets=toolsets)
     server.run(transport="stdio")

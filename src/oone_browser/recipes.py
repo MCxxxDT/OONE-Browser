@@ -152,7 +152,7 @@ def url_matches_pattern(current_url: str, pattern: str) -> bool:
     cur_path = p_cur.path or "/"
     cur_pq = f"{cur_path}?{p_cur.query}" if p_cur.query else cur_path
 
-    if ("*" in pat) or ("?" in pat):
+    if "*" in pat:
         return _match_wildcard_url(
             pat, cur_scheme=cur_scheme, cur_netloc=cur_netloc, cur_path=cur_path, cur_pq=cur_pq
         )
@@ -355,8 +355,10 @@ class RecipeStore:
                 "version": version,
             }
         )
+        import secrets
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".json.tmp")
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
         tmp.write_text(final.model_dump_json(indent=2), encoding="utf-8")
         tmp.replace(target)
         return final
