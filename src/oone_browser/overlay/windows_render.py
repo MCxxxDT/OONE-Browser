@@ -1,4 +1,4 @@
-"""GDI+ rendering routines for Windows layered glow border, Agent cursor, and control pill."""
+"""Muse-inspired GDI+ viewport ambient blue glow + top-center concave notch renderer."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 from .protocol import css_to_physical_viewport_offset
-from .win32_gdiplus import PointF, RectF, Win32GdiPlusApi, argb
+from .win32_gdiplus import PointF, RectF, Win32GdiPlusApi, argb, wintypes
 
 
 def _fill_solid_path(api: Win32GdiPlusApi, gfx: ctypes.c_void_p, path: ctypes.c_void_p, col: int) -> None:
@@ -17,11 +17,96 @@ def _fill_solid_path(api: Win32GdiPlusApi, gfx: ctypes.c_void_p, path: ctypes.c_
         api.gdiplus.GdipDeleteBrush(brush)
 
 
+def _fill_gradient_path(
+    api: Win32GdiPlusApi,
+    gfx: ctypes.c_void_p,
+    path: ctypes.c_void_p,
+    rect: RectF,
+    col1: int,
+    col2: int,
+    *,
+    angle: float = 90.0,
+) -> None:
+    brush = ctypes.c_void_p()
+    if (
+        api.gdiplus.GdipCreateLineBrushFromRectWithAngle(
+            ctypes.byref(rect), col1, col2, float(angle), False, 3, ctypes.byref(brush)
+        )
+        == 0
+        and brush.value
+    ):
+        api.gdiplus.GdipFillPath(gfx, brush, path)
+        api.gdiplus.GdipDeleteBrush(brush)
+
+
+def _fill_radial_glow(
+    api: Win32GdiPlusApi,
+    gfx: ctypes.c_void_p,
+    *,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    center_col: int,
+    edge_col: int = 0x00000000,
+) -> None:
+    """Mathematically smooth radial gradient glow (zero concentric ring banding)."""
+    gp = api.gdiplus
+    path = ctypes.c_void_p()
+    if gp.GdipCreatePath(0, ctypes.byref(path)) != 0 or not path.value:
+        return
+    try:
+        gp.GdipAddPathEllipse(path, float(cx - rx), float(cy - ry), float(rx * 2.0), float(ry * 2.0))
+        brush = ctypes.c_void_p()
+        if gp.GdipCreatePathGradientFromPath(path, ctypes.byref(brush)) != 0 or not brush.value:
+            return
+        try:
+            gp.GdipSetPathGradientCenterColor(brush, center_col)
+            surround = (wintypes.DWORD * 1)(edge_col)
+            cnt = ctypes.c_int(1)
+            gp.GdipSetPathGradientSurroundColorsWithCount(brush, surround, ctypes.byref(cnt))
+            gp.GdipFillPath(gfx, brush, path)
+        finally:
+            gp.GdipDeleteBrush(brush)
+    finally:
+        gp.GdipDeletePath(path)
+
+
 def _stroke_path(api: Win32GdiPlusApi, gfx: ctypes.c_void_p, path: ctypes.c_void_p, col: int, width: float) -> None:
     pen = ctypes.c_void_p()
-    if api.gdiplus.GdipCreatePen1(col, width, 2, ctypes.byref(pen)) == 0 and pen.value:
+    if api.gdiplus.GdipCreatePen1(col, float(width), 2, ctypes.byref(pen)) == 0 and pen.value:
         api.gdiplus.GdipDrawPath(gfx, pen, path)
         api.gdiplus.GdipDeletePen(pen)
+
+
+def _stroke_gradient_path(
+    api: Win32GdiPlusApi,
+    gfx: ctypes.c_void_p,
+    path: ctypes.c_void_p,
+    rect: RectF,
+    col1: int,
+    col2: int,
+    width: float,
+    *,
+    angle: float = 90.0,
+) -> None:
+    gp = api.gdiplus
+    brush = ctypes.c_void_p()
+    if (
+        gp.GdipCreateLineBrushFromRectWithAngle(
+            ctypes.byref(rect), col1, col2, float(angle), False, 3, ctypes.byref(brush)
+        )
+        != 0
+        or not brush.value
+    ):
+        return
+    try:
+        pen = ctypes.c_void_p()
+        if gp.GdipCreatePen2(brush, float(width), 2, ctypes.byref(pen)) == 0 and pen.value:
+            gp.GdipDrawPath(gfx, pen, path)
+            gp.GdipDeletePen(pen)
+    finally:
+        gp.GdipDeleteBrush(brush)
 
 
 def _fill_ellipse(
@@ -35,54 +120,117 @@ def _fill_ellipse(
 ) -> None:
     brush = ctypes.c_void_p()
     if api.gdiplus.GdipCreateSolidFill(col, ctypes.byref(brush)) == 0 and brush.value:
-        api.gdiplus.GdipFillEllipse(gfx, brush, x, y, w, h)
+        api.gdiplus.GdipFillEllipse(gfx, brush, float(x), float(y), float(w), float(h))
         api.gdiplus.GdipDeleteBrush(brush)
 
 
-def _draw_edge_glow(
+def _make_concave_notch_path(
+    api: Win32GdiPlusApi,
+    *,
+    left_x: float,
+    right_x: float,
+    top_y: float,
+    notch_h: float,
+    ear_r: float,
+    bot_r: float,
+) -> ctypes.c_void_p:
+    """Build Muse-style top notch path with smooth concave shoulders flaring into top viewport edge."""
+    gp = api.gdiplus
+    path = ctypes.c_void_p()
+    gp.GdipCreatePath(0, ctypes.byref(path))
+    by = top_y + notch_h
+    er = min(ear_r, notch_h * 0.48)
+    br = min(bot_r, notch_h - er * 0.65, (right_x - left_x) * 0.25)
+
+    # Top-left concave ear shoulder flowing down into left wall
+    gp.GdipAddPathBezier(
+        path,
+        left_x - er, top_y,
+        left_x - er * 0.28, top_y,
+        left_x, top_y + er * 0.28,
+        left_x, top_y + er,
+    )
+    if by - br > top_y + er:
+        gp.GdipAddPathLine(path, left_x, top_y + er, left_x, by - br)
+    # Bottom-left rounded corner
+    gp.GdipAddPathBezier(
+        path,
+        left_x, by - br,
+        left_x, by - br * 0.36,
+        left_x + br * 0.36, by,
+        left_x + br, by,
+    )
+    # Bottom straight edge
+    gp.GdipAddPathLine(path, left_x + br, by, right_x - br, by)
+    # Bottom-right rounded corner
+    gp.GdipAddPathBezier(
+        path,
+        right_x - br, by,
+        right_x - br * 0.36, by,
+        right_x, by - br * 0.36,
+        right_x, by - br,
+    )
+    if by - br > top_y + er:
+        gp.GdipAddPathLine(path, right_x, by - br, right_x, top_y + er)
+    # Top-right concave ear shoulder flaring smoothly back to top edge
+    gp.GdipAddPathBezier(
+        path,
+        right_x, top_y + er,
+        right_x, top_y + er * 0.28,
+        right_x + er * 0.28, top_y,
+        right_x + er, top_y,
+    )
+    gp.GdipClosePathFigure(path)
+    return path
+
+
+def _draw_viewport_ambient_glow(
     api: Win32GdiPlusApi,
     gfx: ctypes.c_void_p,
     *,
-    w: int,
-    h: int,
+    vp_rect: tuple[int, int, int, int],
     scale: float,
     is_paused: bool,
-    pulse: float,
+    pulse_phase: float,
 ) -> None:
-    gp = api.gdiplus
+    """Muse-style soft atmospheric blue inner edge glow while running; 100% clean unobstructed page when paused."""
     if is_paused:
-        r, g, b = 234, 179, 8
-        depth = max(4.0, 5.5 * scale)
-        edge_a, rim_a = 20, 158
-    else:
-        r, g, b = 86, 168, 255
-        depth = max(5.0, 7.0 * scale)
-        edge_a = int(round(26 * pulse))
-        rim_a = int(round(178 * pulse))
+        return
+    gp = api.gdiplus
+    vx, vy, vw, vh = (float(vp_rect[0]), float(vp_rect[1]), float(vp_rect[2]), float(vp_rect[3]))
+    if vw < 60.0 or vh < 60.0:
+        return
+    pulse = 0.88 + 0.12 * math.sin(pulse_phase)
+    angle = 25.0 + 16.0 * math.sin(pulse_phase * 0.3)
+    corner_r = 10.5 * scale
 
-    c_edge, c_zero = argb(edge_a, r, g, b), argb(0, r, g, b)
-    edges = (
-        (RectF(0.0, 0.0, float(w), depth), c_edge, c_zero, 1),
-        (RectF(0.0, float(h) - depth, float(w), depth), c_zero, c_edge, 1),
-        (RectF(0.0, 0.0, depth, float(h)), c_edge, c_zero, 0),
-        (RectF(float(w) - depth, 0.0, depth, float(h)), c_zero, c_edge, 0),
-    )
-    for rect_f, col1, col2, mode in edges:
-        brush = ctypes.c_void_p()
-        if gp.GdipCreateLineBrushFromRect(ctypes.byref(rect_f), col1, col2, mode, 3, ctypes.byref(brush)) == 0 and brush.value:
-            gp.GdipFillRectangle(gfx, brush, rect_f.X, rect_f.Y, rect_f.Width, rect_f.Height)
-            gp.GdipDeleteBrush(brush)
-
-    rim_inset = 1.0 * scale
+    clip_path = api.make_rounded_path(vx, vy, vw, vh, corner_r)
     rim_path = api.make_rounded_path(
-        rim_inset,
-        rim_inset,
-        max(10.0, float(w) - rim_inset * 2.0),
-        max(10.0, float(h) - rim_inset * 2.0),
-        8.5 * scale,
+        vx + 0.8 * scale, vy + 0.8 * scale, vw - 1.6 * scale, vh - 1.6 * scale, max(2.0, corner_r - 0.8 * scale)
     )
-    _stroke_path(api, gfx, rim_path, argb(rim_a, r, g, b), max(1.3, 1.5 * scale))
-    gp.GdipDeletePath(rim_path)
+    grad_rect = RectF(vx, vy, vw, vh)
+
+    c1_rgb, c2_rgb = (68, 138, 255), (114, 170, 255)
+    layers = (
+        (32.0, int(round(6 * pulse))),
+        (23.0, int(round(10 * pulse))),
+        (15.5, int(round(17 * pulse))),
+        (9.8, int(round(27 * pulse))),
+        (5.4, int(round(44 * pulse))),
+        (2.5, int(round(78 * pulse))),
+        (1.25, int(round(188 * pulse))),
+    )
+
+    try:
+        gp.GdipSetClipPath(gfx, clip_path, 0)
+        for stroke_w, alpha in layers:
+            _stroke_gradient_path(
+                api, gfx, rim_path, grad_rect, argb(alpha, *c1_rgb), argb(alpha, *c2_rgb), stroke_w * scale, angle=angle
+            )
+    finally:
+        gp.GdipResetClip(gfx)
+        gp.GdipDeletePath(rim_path)
+        gp.GdipDeletePath(clip_path)
 
 
 def _draw_cursor_micro_tag(
@@ -107,32 +255,43 @@ def _draw_cursor_micro_tag(
         fmt = ctypes.c_void_p()
         try:
             gp.GdipCreateStringFormat(0, 0, ctypes.byref(fmt))
-            gp.GdipSetStringFormatAlign(fmt, 1)
+            gp.GdipSetStringFormatAlign(fmt, 0)
             gp.GdipSetStringFormatLineAlign(fmt, 1)
-            layout = RectF(0.0, 0.0, 260.0 * scale, 32.0 * scale)
+            layout = RectF(0.0, 0.0, 240.0 * scale, 30.0 * scale)
             measured = RectF()
             c_fit, l_fit = ctypes.c_int(0), ctypes.c_int(0)
             gp.GdipMeasureString(
                 gfx, label, len(label), font, ctypes.byref(layout), fmt,
                 ctypes.byref(measured), ctypes.byref(c_fit), ctypes.byref(l_fit),
             )
-            pill_w = max(68.0 * scale, measured.Width + 18.0 * scale)
-            pill_h = 22.0 * scale
-            px = cx + 14.0 * scale
-            py = cy + 10.0 * scale
-            if px + pill_w > float(w) - 12.0 * scale:
-                px = max(12.0 * scale, cx - pill_w - 8.0 * scale)
-            if py + pill_h > float(h) - 64.0 * scale:
-                py = max(12.0 * scale, cy - pill_h - 6.0 * scale)
+            pill_w = max(76.0 * scale, measured.Width + 26.0 * scale)
+            pill_h = 24.0 * scale
+            px = cx + 15.0 * scale
+            py = cy + 12.0 * scale
+            if px + pill_w > float(w) - 16.0 * scale:
+                px = max(14.0 * scale, cx - pill_w - 10.0 * scale)
+            if py + pill_h > float(h) - 24.0 * scale:
+                py = max(44.0 * scale, cy - pill_h - 8.0 * scale)
 
-            p_path = api.make_rounded_path(px, py, pill_w, pill_h, pill_h / 2.0)
-            _fill_solid_path(api, gfx, p_path, argb(232, 15, 19, 28))
-            _stroke_path(api, gfx, p_path, argb(42, 255, 255, 255), max(1.0, 1.0 * scale))
+            rad = pill_h / 2.0
+            for spread, dy, alpha in ((5.0, 3.8, 7), (3.2, 2.4, 14), (1.6, 1.2, 22)):
+                sp = spread * scale
+                sh = api.make_rounded_path(px - sp, py + dy * scale - sp * 0.4, pill_w + sp * 2.0, pill_h + sp * 1.4, rad + sp * 0.8)
+                _fill_solid_path(api, gfx, sh, argb(alpha, 10, 20, 48))
+                gp.GdipDeletePath(sh)
+
+            p_path = api.make_rounded_path(px, py, pill_w, pill_h, rad)
+            p_rect = RectF(px, py, pill_w, pill_h)
+            _fill_gradient_path(api, gfx, p_path, p_rect, argb(244, 18, 22, 32), argb(252, 9, 12, 18), angle=90.0)
+            _stroke_path(api, gfx, p_path, argb(70, 120, 175, 255), max(1.0, 1.0 * scale))
             gp.GdipDeletePath(p_path)
 
+            dot_d = 5.2 * scale
+            _fill_ellipse(api, gfx, argb(255, 96, 165, 250), px + 9.0 * scale, py + (pill_h - dot_d) / 2.0, dot_d, dot_d)
+
             tb = ctypes.c_void_p()
-            if gp.GdipCreateSolidFill(argb(245, 241, 245, 249), ctypes.byref(tb)) == 0 and tb.value:
-                trect = RectF(px, py, pill_w, pill_h)
+            if gp.GdipCreateSolidFill(argb(248, 244, 248, 255), ctypes.byref(tb)) == 0 and tb.value:
+                trect = RectF(px + 18.0 * scale, py - 0.3 * scale, pill_w - 22.0 * scale, pill_h)
                 gp.GdipDrawString(gfx, label, len(label), font, ctypes.byref(trect), fmt, tb)
                 gp.GdipDeleteBrush(tb)
         finally:
@@ -169,30 +328,40 @@ def _draw_agent_cursor(
     cx = max(4.0, min(float(w) - 4.0, sx - float(fl)))
     cy = max(4.0, min(float(h) - 4.0, sy - float(ft)))
 
-    for rad_mul, alpha in ((14.0, 20), (8.0, 40)):
-        rad = rad_mul * scale
-        _fill_ellipse(api, gfx, argb(alpha, 86, 168, 255), cx + 2.5 * scale - rad, cy + 3.0 * scale - rad, rad * 2.0, rad * 2.0)
-
-    pts_arr = (PointF * 7)(
-        PointF(cx, cy),
-        PointF(cx, cy + 16.5 * scale),
-        PointF(cx + 4.3 * scale, cy + 12.6 * scale),
-        PointF(cx + 7.2 * scale, cy + 18.4 * scale),
-        PointF(cx + 9.4 * scale, cy + 17.3 * scale),
-        PointF(cx + 6.4 * scale, cy + 11.5 * scale),
-        PointF(cx + 12.0 * scale, cy + 11.5 * scale),
+    _fill_radial_glow(
+        api, gfx, cx=cx + 2.0 * scale, cy=cy + 3.0 * scale, rx=19.0 * scale, ry=19.0 * scale,
+        center_col=argb(72, 96, 165, 250), edge_col=argb(0, 96, 165, 250),
     )
+
+    def _cursor_pts(ox: float, oy: float) -> Any:
+        return (PointF * 7)(
+            PointF(cx + ox, cy + oy),
+            PointF(cx + ox, cy + oy + 17.0 * scale),
+            PointF(cx + ox + 4.3 * scale, cy + oy + 13.0 * scale),
+            PointF(cx + ox + 7.2 * scale, cy + oy + 18.8 * scale),
+            PointF(cx + ox + 9.5 * scale, cy + oy + 17.6 * scale),
+            PointF(cx + ox + 6.6 * scale, cy + oy + 11.8 * scale),
+            PointF(cx + ox + 12.5 * scale, cy + oy + 11.7 * scale),
+        )
+
+    for ox, oy, a in ((1.8 * scale, 2.8 * scale, 24), (0.9 * scale, 1.5 * scale, 40)):
+        sb = ctypes.c_void_p()
+        if gp.GdipCreateSolidFill(argb(a, 6, 12, 26), ctypes.byref(sb)) == 0 and sb.value:
+            gp.GdipFillPolygon(gfx, sb, _cursor_pts(ox, oy), 7, 0)
+            gp.GdipDeleteBrush(sb)
+
+    pts = _cursor_pts(0.0, 0.0)
     fill_b = ctypes.c_void_p()
-    if gp.GdipCreateSolidFill(argb(242, 15, 19, 28), ctypes.byref(fill_b)) == 0 and fill_b.value:
-        gp.GdipFillPolygon(gfx, fill_b, pts_arr, 7, 0)
+    if gp.GdipCreateSolidFill(argb(248, 12, 16, 26), ctypes.byref(fill_b)) == 0 and fill_b.value:
+        gp.GdipFillPolygon(gfx, fill_b, pts, 7, 0)
         gp.GdipDeleteBrush(fill_b)
     out_p = ctypes.c_void_p()
-    if gp.GdipCreatePen1(argb(255, 255, 255, 255), max(1.2, 1.4 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
-        gp.GdipDrawPolygon(gfx, out_p, pts_arr, 7)
+    if gp.GdipCreatePen1(argb(255, 255, 255, 255), max(1.3, 1.5 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
+        gp.GdipDrawPolygon(gfx, out_p, pts, 7)
         gp.GdipDeletePen(out_p)
 
     _draw_cursor_micro_tag(
-        api, gfx, cx=cx, cy=cy, w=w, h=h, scale=scale, label=str(state.get("action_label") or "控制中")
+        api, gfx, cx=cx, cy=cy, w=w, h=h, scale=scale, label=str(state.get("action_label") or "工作中...")
     )
 
 
@@ -205,71 +374,133 @@ def draw_glow_surface(
     scale: float,
     state: dict[str, Any],
 ) -> None:
-    """Render minimalist hairline edge glow plus floating vector cursor & micro-tag."""
+    """Render Muse-style viewport-fitted ambient blue glow + floating Agent cursor."""
     is_paused = state["control_status"] == "paused"
-    pulse = 0.88 + 0.12 * math.sin(float(state["pulse_phase"]))
-    _draw_edge_glow(api, gfx, w=w, h=h, scale=scale, is_paused=is_paused, pulse=pulse)
+    vp_rect = state.get("viewport_rect_in_frame") or (0, 0, w, h)
+    _draw_viewport_ambient_glow(
+        api, gfx, vp_rect=vp_rect, scale=scale, is_paused=is_paused, pulse_phase=float(state["pulse_phase"])
+    )
     if not is_paused and state["cursor_visible"]:
         _draw_agent_cursor(api, gfx, w=w, h=h, scale=scale, state=state)
 
 
-def _draw_pill_controls(
+def _format_notch_status(is_paused: bool, action_label: str, *, has_logo: bool) -> str:
+    if is_paused:
+        return "已接管" if has_logo else "OONE · 已接管"
+    raw = str(action_label or "").strip()
+    if raw.startswith("Agent "):
+        raw = raw[6:].strip()
+    if not raw or raw in {"控制中", "正在控制", "已连接", "正在恢复", "工作中"}:
+        return "工作中..." if has_logo else "OONE 工作中..."
+    short = raw.replace("正在", "").strip()
+    if len(short) > 6:
+        short = short[:6]
+    return f"{short}..." if has_logo else f"OONE {short}..."
+
+
+def _draw_oone_brand_mark(
     api: Win32GdiPlusApi,
     gfx: ctypes.c_void_p,
     *,
-    w: int,
-    h: int,
+    body_l: float,
+    top_y: float,
+    notch_h: float,
+    scale: float,
+    is_paused: bool,
+    pulse: float,
+) -> tuple[bool, float]:
+    """Draw tiny luminous status pulse dot + crisp official Gothic OONE logo PNG; return `(has_logo, text_x)`."""
+    dot_d = 5.6 * scale
+    dot_cx = body_l + 17.0 * scale
+    dot_cy = top_y + notch_h / 2.0
+    if is_paused:
+        _fill_ellipse(api, gfx, argb(190, 148, 163, 184), dot_cx - dot_d / 2.0, dot_cy - dot_d / 2.0, dot_d, dot_d)
+    else:
+        dot_rgb = (96, 165, 250)
+        _fill_radial_glow(
+            api, gfx, cx=dot_cx, cy=dot_cy, rx=10.5 * scale, ry=10.5 * scale,
+            center_col=argb(int(round(115 * pulse)), *dot_rgb), edge_col=argb(0, *dot_rgb),
+        )
+        _fill_ellipse(api, gfx, argb(255, *dot_rgb), dot_cx - dot_d / 2.0, dot_cy - dot_d / 2.0, dot_d, dot_d)
+
+    logo_img = api.get_oone_logo_image()
+    if logo_img is not None:
+        logo_h = 15.2 * scale
+        logo_w = logo_h * 3.61  # exact 256x71 wordmark aspect ratio
+        lx = body_l + 26.5 * scale
+        ly = top_y + (notch_h - logo_h) / 2.0 + 0.4 * scale
+        api.gdiplus.GdipDrawImageRect(gfx, logo_img, float(lx), float(ly), float(logo_w), float(logo_h))
+        return True, lx + logo_w + 8.5 * scale
+    return False, body_l + 28.0 * scale
+
+
+def _draw_notch_controls(
+    api: Win32GdiPlusApi,
+    gfx: ctypes.c_void_p,
+    *,
+    body_l: float,
+    body_r: float,
+    top_y: float,
+    notch_h: float,
     scale: float,
     is_paused: bool,
     hover_btn: str,
-) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float], float]:
+) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
     gp = api.gdiplus
-    btn_h = 24.0 * scale
-    btn_y = (float(h) - btn_h) / 2.0
-    abort_d = 24.0 * scale
-    prim_w = (76.0 if is_paused else 48.0) * scale
-    ax = float(w) - 8.0 * scale - abort_d
-    px = ax - 6.0 * scale - prim_w
-    div_x = px - 9.0 * scale
+    btn_h = 22.0 * scale
+    btn_y = top_y + (notch_h - btn_h) / 2.0
+    abort_d = 22.0 * scale
+    prim_w = (64.0 if is_paused else 44.0) * scale
+    ax = body_r - 12.0 * scale - abort_d
+    px = ax - 5.0 * scale - prim_w
 
-    div_b = ctypes.c_void_p()
-    if gp.GdipCreateSolidFill(argb(32, 255, 255, 255), ctypes.byref(div_b)) == 0 and div_b.value:
-        gp.GdipFillRectangle(gfx, div_b, div_x, (float(h) - 14.0 * scale) / 2.0, max(1.0, 1.0 * scale), 14.0 * scale)
-        gp.GdipDeleteBrush(div_b)
-
+    p_rect = RectF(px, btn_y, prim_w, btn_h)
     p_path = api.make_rounded_path(px, btn_y, prim_w, btn_h, btn_h / 2.0)
     if is_paused:
-        p_bg = argb(245, 79, 146, 255) if hover_btn == "primary" else argb(228, 59, 130, 246)
+        # Monochrome luxury crisp white pill button with obsidian ink (Apple / Linear / Vercel aesthetic)
+        c1 = argb(255, 255, 255, 255) if hover_btn == "primary" else argb(248, 244, 246, 250)
+        c2 = argb(255, 242, 245, 250) if hover_btn == "primary" else argb(246, 228, 233, 242)
+        _fill_gradient_path(api, gfx, p_path, p_rect, c1, c2, angle=90.0)
+        ix, iy = px + 11.5 * scale, btn_y + btn_h / 2.0
+        tri = (PointF * 3)(PointF(ix, iy - 3.2 * scale), PointF(ix, iy + 3.2 * scale), PointF(ix + 5.0 * scale, iy))
+        tb = ctypes.c_void_p()
+        if gp.GdipCreateSolidFill(argb(245, 11, 15, 24), ctypes.byref(tb)) == 0 and tb.value:
+            gp.GdipFillPolygon(gfx, tb, tri, 3, 0)
+            gp.GdipDeleteBrush(tb)
     else:
-        p_bg = argb(54, 255, 255, 255) if hover_btn == "primary" else argb(26, 255, 255, 255)
-    _fill_solid_path(api, gfx, p_path, p_bg)
-    if not is_paused:
-        _stroke_path(api, gfx, p_path, argb(38, 255, 255, 255), max(1.0, 1.0 * scale))
+        bg = argb(44, 255, 255, 255) if hover_btn == "primary" else argb(14, 255, 255, 255)
+        _fill_solid_path(api, gfx, p_path, bg)
+        _stroke_path(
+            api, gfx, p_path, argb(62 if hover_btn == "primary" else 24, 255, 255, 255), max(0.9, 0.9 * scale)
+        )
     gp.GdipDeletePath(p_path)
 
-    a_bg = argb(76, 239, 68, 68) if hover_btn == "abort" else argb(14, 255, 255, 255)
-    _fill_ellipse(api, gfx, a_bg, ax, btn_y, abort_d, abort_d)
-    x_col = argb(250, 254, 202, 202) if hover_btn == "abort" else argb(185, 203, 213, 225)
+    if hover_btn == "abort":
+        _fill_ellipse(api, gfx, argb(190, 239, 68, 68), ax, btn_y, abort_d, abort_d)
+    x_col = argb(255, 255, 255, 255) if hover_btn == "abort" else argb(165, 203, 213, 225)
     xp = ctypes.c_void_p()
-    if gp.GdipCreatePen1(x_col, max(1.3, 1.5 * scale), 2, ctypes.byref(xp)) == 0 and xp.value:
+    if gp.GdipCreatePen1(x_col, max(1.2, 1.35 * scale), 2, ctypes.byref(xp)) == 0 and xp.value:
         gp.GdipSetPenStartCap(xp, 2)
         gp.GdipSetPenEndCap(xp, 2)
-        cx_a, cy_a, arm = ax + abort_d / 2.0, btn_y + abort_d / 2.0, 3.8 * scale
+        cx_a, cy_a, arm = ax + abort_d / 2.0, btn_y + abort_d / 2.0, 3.2 * scale
         gp.GdipDrawLine(gfx, xp, cx_a - arm, cy_a - arm, cx_a + arm, cy_a + arm)
         gp.GdipDrawLine(gfx, xp, cx_a + arm, cy_a - arm, cx_a - arm, cy_a + arm)
         gp.GdipDeletePen(xp)
 
-    return (px, btn_y, prim_w, btn_h), (ax, btn_y, abort_d, abort_d), div_x
+    return (px, btn_y, prim_w, btn_h), (ax, btn_y, abort_d, abort_d)
 
 
-def _draw_pill_typography(
+def _draw_notch_typography(
     api: Win32GdiPlusApi,
     gfx: ctypes.c_void_p,
     *,
-    h: int,
+    text_x: float,
+    has_logo: bool,
+    top_y: float,
+    notch_h: float,
     scale: float,
     is_paused: bool,
-    div_x: float,
+    action_label: str,
     primary_rect: tuple[float, float, float, float],
 ) -> None:
     gp = api.gdiplus
@@ -294,15 +525,24 @@ def _draw_pill_typography(
                     gp.GdipDeleteBrush(b)
                 gp.GdipDeleteFont(f)
 
-        text_x = 27.0 * scale
-        text_w = max(72.0 * scale, div_x - text_x - 6.0 * scale)
-        status_txt = "已接管 · 待交回" if is_paused else "OONE · 控制中"
-        status_col = argb(255, 253, 230, 138) if is_paused else argb(245, 241, 245, 249)
-        _draw_text(status_txt, RectF(text_x, 0.0, text_w, float(h)), 11.2, False, status_col, fmt_left)
-
         px, btn_y, prim_w, btn_h = primary_rect
-        p_label = "交回 Agent" if is_paused else "接管"
-        _draw_text(p_label, RectF(px, btn_y, prim_w, btn_h), 10.8, is_paused, argb(255, 255, 255, 255), fmt_center)
+        text_w = max(48.0 * scale, px - text_x - 6.0 * scale)
+        status_txt = _format_notch_status(is_paused, action_label, has_logo=has_logo)
+        status_col = argb(205, 198, 208, 224) if is_paused else argb(226, 218, 228, 244)
+        _draw_text(status_txt, RectF(text_x, top_y - 0.4 * scale, text_w, notch_h), 11.1, False, status_col, fmt_left)
+
+        if is_paused:
+            _draw_text(
+                "交回",
+                RectF(px + 16.5 * scale, btn_y - 0.3 * scale, prim_w - 20.5 * scale, btn_h),
+                10.5, True, argb(250, 11, 15, 24), fmt_center,
+            )
+        else:
+            _draw_text(
+                "接管",
+                RectF(px, btn_y - 0.3 * scale, prim_w, btn_h),
+                10.3, False, argb(228, 226, 234, 246), fmt_center,
+            )
     finally:
         if fmt_left.value:
             gp.GdipDeleteStringFormat(fmt_left)
@@ -321,29 +561,69 @@ def draw_pill_surface(
     is_paused: bool,
     pulse_phase: float,
     hover_btn: str,
+    action_label: str = "",
 ) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
-    """Render 38px liquid-glass stadium control pill and return `(primary_rect, abort_rect)`."""
-    pulse = 0.82 + 0.18 * math.sin(pulse_phase)
-    radius = (float(h) - 2.0) / 2.0
-    bg_path = api.make_rounded_path(1.0, 1.0, float(w) - 2.0, float(h) - 2.0, radius)
-    _fill_solid_path(api, gfx, bg_path, argb(232, 15, 19, 28))
-    rim_col = argb(66, 234, 179, 8) if is_paused else argb(38, 255, 255, 255)
-    _stroke_path(api, gfx, bg_path, rim_col, max(1.0, 1.0 * scale))
-    api.gdiplus.GdipDeletePath(bg_path)
+    """Render Muse-style obsidian top-center concave notch with soft cobalt-blue under-glow."""
+    gp = api.gdiplus
+    pulse = 0.84 + 0.16 * math.sin(pulse_phase)
+    notch_h = max(28.0 * scale, float(h) - 28.0 * scale)
+    ear_r = 13.0 * scale
+    side_margin = 34.0 * scale
+    body_l = side_margin
+    body_r = max(body_l + 140.0 * scale, float(w) - side_margin)
+    body_w = body_r - body_l
+    top_y = 0.0
 
-    dot_size = 7.0 * scale
-    dot_x, dot_y = 14.0 * scale, (float(h) - dot_size) / 2.0
-    if is_paused:
-        dot_col, halo_col = argb(255, 251, 191, 36), argb(44, 251, 191, 36)
-    else:
-        dot_col, halo_col = argb(255, 56, 189, 248), argb(int(round(52 * pulse)), 56, 189, 248)
-    _fill_ellipse(api, gfx, halo_col, dot_x - 3.5 * scale, dot_y - 3.5 * scale, dot_size + 7.0 * scale, dot_size + 7.0 * scale)
-    _fill_ellipse(api, gfx, dot_col, dot_x, dot_y, dot_size, dot_size)
+    # 1. Soft cobalt-blue halo ONLY while Agent is actively working; paused mode stays ultra-clean neutral shadow
+    if not is_paused:
+        glow_rgb = (78, 148, 255)
+        glow_cy = notch_h * 0.56
+        glow_rx = min(body_w * 0.54 + 14.0 * scale, float(w) * 0.5 - 2.0)
+        glow_ry = min(notch_h * 0.65 + 14.0 * scale, float(h) - glow_cy - 2.0)
+        _fill_radial_glow(
+            api, gfx, cx=(body_l + body_r) / 2.0, cy=glow_cy,
+            rx=max(10.0, glow_rx), ry=max(10.0, glow_ry),
+            center_col=argb(int(round(96 * pulse)), *glow_rgb), edge_col=argb(0, *glow_rgb),
+        )
+    # Soft ambient grounding shadow directly beneath the obsidian curve
+    shadow_passes = ((7.0, 5.5, 6), (4.5, 3.6, 12), (2.4, 2.0, 20), (1.1, 0.9, 28)) if is_paused else ((5.5, 4.5, 10), (3.0, 2.5, 18), (1.3, 1.1, 28))
+    for dy, spread, alpha in shadow_passes:
+        sh_path = _make_concave_notch_path(
+            api,
+            left_x=body_l - spread * scale,
+            right_x=body_r + spread * scale,
+            top_y=top_y,
+            notch_h=notch_h + dy * scale,
+            ear_r=ear_r,
+            bot_r=17.0 * scale,
+        )
+        _fill_solid_path(api, gfx, sh_path, argb(alpha, 8, 12, 22))
+        gp.GdipDeletePath(sh_path)
 
-    primary_rect, abort_rect, div_x = _draw_pill_controls(
-        api, gfx, w=w, h=h, scale=scale, is_paused=is_paused, hover_btn=hover_btn
+    # 2. Pure obsidian-black concave notch body (uniform luxury monochrome in both states)
+    notch_path = _make_concave_notch_path(
+        api, left_x=body_l, right_x=body_r, top_y=top_y, notch_h=notch_h, ear_r=ear_r, bot_r=16.5 * scale
     )
-    _draw_pill_typography(
-        api, gfx, h=h, scale=scale, is_paused=is_paused, div_x=div_x, primary_rect=primary_rect
+    notch_rect = RectF(body_l - ear_r, top_y, body_w + ear_r * 2.0, notch_h)
+    try:
+        _fill_gradient_path(api, gfx, notch_path, notch_rect, argb(248, 13, 16, 23), argb(252, 7, 9, 14), angle=90.0)
+        rim_col = argb(42, 255, 255, 255) if is_paused else argb(64, 138, 188, 255)
+        _stroke_gradient_path(
+            api, gfx, notch_path, notch_rect, argb(0, 0, 0, 0), rim_col, max(0.9, 1.0 * scale), angle=90.0
+        )
+    finally:
+        gp.GdipDeletePath(notch_path)
+
+    # 3. Real Gothic OONE brand mark + minimalist controls + crisp typography
+    has_logo, text_x = _draw_oone_brand_mark(
+        api, gfx, body_l=body_l, top_y=top_y, notch_h=notch_h, scale=scale, is_paused=is_paused, pulse=pulse
+    )
+    primary_rect, abort_rect = _draw_notch_controls(
+        api, gfx, body_l=body_l, body_r=body_r, top_y=top_y, notch_h=notch_h,
+        scale=scale, is_paused=is_paused, hover_btn=hover_btn,
+    )
+    _draw_notch_typography(
+        api, gfx, text_x=text_x, has_logo=has_logo, top_y=top_y, notch_h=notch_h,
+        scale=scale, is_paused=is_paused, action_label=action_label, primary_rect=primary_rect,
     )
     return primary_rect, abort_rect

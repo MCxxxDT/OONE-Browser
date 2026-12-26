@@ -69,6 +69,7 @@ from .win32_gdiplus import (
     wintypes,
 )
 from .win32_window import (
+    compute_viewport_and_notch_layout as _compute_viewport_and_notch_win32,
     find_insert_after_above_chrome as _find_insert_after_above_chrome_win32,
     is_window_chrome_click as _is_window_chrome_click_win32,
     pick_active_browser_hwnd as _pick_active_browser_hwnd_win32,
@@ -135,6 +136,8 @@ class WindowsOverlayApp:
         self._overlay_shown: bool = False
         self._frame_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._client_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._viewport_rect_in_frame: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._toolbar_height_px: int | None = None
         self._pill_rect_screen: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._primary_btn_local: tuple[float, float, float, float] = (0, 0, 0, 0)
         self._abort_btn_local: tuple[float, float, float, float] = (0, 0, 0, 0)
@@ -230,6 +233,7 @@ class WindowsOverlayApp:
                 "cursor_css_y": self._cursor_css_y,
                 "frame_rect": self._frame_rect,
                 "client_rect": self._client_rect,
+                "viewport_rect_in_frame": self._viewport_rect_in_frame,
                 "viewport_w": self._viewport_w,
                 "viewport_h": self._viewport_h,
                 "viewport_dpr": self._viewport_dpr,
@@ -239,14 +243,9 @@ class WindowsOverlayApp:
 
     def _draw_pill_surface(self, gfx: ctypes.c_void_p, w: int, h: int) -> None:
         self._primary_btn_local, self._abort_btn_local = draw_pill_surface(
-            self._api,
-            gfx,
-            w=w,
-            h=h,
-            scale=self._get_scale_for_hwnd(self._target_hwnd),
-            is_paused=(self._control_status == "paused"),
-            pulse_phase=self._pulse_phase,
-            hover_btn=self._hover_btn,
+            self._api, gfx, w=w, h=h, scale=self._get_scale_for_hwnd(self._target_hwnd),
+            is_paused=(self._control_status == "paused"), pulse_phase=self._pulse_phase,
+            hover_btn=self._hover_btn, action_label=self._action_label,
         )
 
     def _redraw_glow(self) -> None:
@@ -531,16 +530,13 @@ class WindowsOverlayApp:
             return
         fl, ft, fw, fh = self._frame_rect
         scale = self._get_scale_for_hwnd(hwnd)
-        base_w = 282.0 if self._control_status == "paused" else 244.0
-        pw = min(max(210, int(round(base_w * scale))), max(210, fw - 24))
-        ph = int(round(38.0 * scale))
-        base_pl = fl + max(0, (fw - pw) // 2)
-        base_pt = ft + max(12, fh - ph - int(round(14.0 * scale)))
-        min_pl, max_pl = fl + 12, max(fl + 12, fl + fw - pw - 12)
-        min_pt, max_pt = ft + 12, max(ft + 12, ft + fh - ph - 12)
-        pl = max(min_pl, min(max_pl, base_pl + self._pill_offset_x))
-        pt = max(min_pt, min(max_pt, base_pt + self._pill_offset_y))
-        self._pill_offset_x, self._pill_offset_y = pl - base_pl, pt - base_pt
+        vp_in_frame, (pl, pt, pw, ph), ox, oy, self._toolbar_height_px = _compute_viewport_and_notch_win32(
+            frame_rect=self._frame_rect, client_rect=self._client_rect, scale=scale,
+            toolbar_height_px=self._toolbar_height_px, viewport_h=self._viewport_h, viewport_dpr=self._viewport_dpr,
+            is_paused=(self._control_status == "paused"), offset_x=self._pill_offset_x, offset_y=self._pill_offset_y,
+        )
+        self._viewport_rect_in_frame = vp_in_frame
+        self._pill_offset_x, self._pill_offset_y = ox, oy
         pill_rect_changed = (pl, pt, pw, ph) != self._pill_rect_screen
         pill_size_changed = (pw, ph) != (self._pill_rect_screen[2], self._pill_rect_screen[3])
         self._pill_rect_screen = (pl, pt, pw, ph)
@@ -712,6 +708,7 @@ class WindowsOverlayApp:
         remove_overlay_info(self._paths, self._profile, expected_token=self._token)
         if self._gdip_token.value:
             with suppress(Exception):
+                self._api.dispose_cached_images()
                 self._api.gdiplus.GdiplusShutdown(self._gdip_token)
 
     def run(self) -> int:

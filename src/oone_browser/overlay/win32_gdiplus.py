@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -178,6 +179,7 @@ class Win32GdiPlusApi:
         self.kernel32 = ctypes.windll.kernel32
         self.dwmapi = ctypes.windll.dwmapi
         self.gdiplus = ctypes.windll.gdiplus
+        self._logo_image: ctypes.c_void_p | None = None
         self._bind_user32_and_gdi32()
         self._bind_gdiplus()
 
@@ -311,8 +313,26 @@ class Win32GdiPlusApi:
         gp.GdipGraphicsClear.restype = ctypes.c_int
         gp.GdipSetSmoothingMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
         gp.GdipSetSmoothingMode.restype = ctypes.c_int
+        gp.GdipSetPixelOffsetMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetPixelOffsetMode.restype = ctypes.c_int
+        gp.GdipSetCompositingQuality.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetCompositingQuality.restype = ctypes.c_int
+        gp.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetInterpolationMode.restype = ctypes.c_int
+        gp.GdipLoadImageFromFile.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipLoadImageFromFile.restype = ctypes.c_int
+        gp.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+        gp.GdipDisposeImage.restype = ctypes.c_int
+        gp.GdipDrawImageRect.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        gp.GdipDrawImageRect.restype = ctypes.c_int
         gp.GdipSetTextRenderingHint.argtypes = [ctypes.c_void_p, ctypes.c_int]
         gp.GdipSetTextRenderingHint.restype = ctypes.c_int
+        gp.GdipSetClipPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        gp.GdipSetClipPath.restype = ctypes.c_int
+        gp.GdipResetClip.argtypes = [ctypes.c_void_p]
+        gp.GdipResetClip.restype = ctypes.c_int
         gp.GdipCreateSolidFill.argtypes = [wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
         gp.GdipCreateSolidFill.restype = ctypes.c_int
         gp.GdipCreateLineBrushFromRect.argtypes = [
@@ -320,10 +340,39 @@ class Win32GdiPlusApi:
             ctypes.POINTER(ctypes.c_void_p),
         ]
         gp.GdipCreateLineBrushFromRect.restype = ctypes.c_int
+        gp.GdipCreateLineBrushFromRectWithAngle.argtypes = [
+            ctypes.POINTER(RectF), wintypes.DWORD, wintypes.DWORD, ctypes.c_float, wintypes.BOOL,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        gp.GdipCreateLineBrushFromRectWithAngle.restype = ctypes.c_int
+        gp.GdipCreatePathGradientFromPath.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipCreatePathGradientFromPath.restype = ctypes.c_int
+        gp.GdipSetPathGradientCenterColor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        gp.GdipSetPathGradientCenterColor.restype = ctypes.c_int
+        gp.GdipSetPathGradientSurroundColorsWithCount.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_int),
+        ]
+        gp.GdipSetPathGradientSurroundColorsWithCount.restype = ctypes.c_int
+        gp.GdipAddPathEllipse.argtypes = [
+            ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        gp.GdipAddPathEllipse.restype = ctypes.c_int
+        gp.GdipAddPathLine.argtypes = [
+            ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        gp.GdipAddPathLine.restype = ctypes.c_int
+        gp.GdipAddPathBezier.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        gp.GdipAddPathBezier.restype = ctypes.c_int
         gp.GdipDeleteBrush.argtypes = [ctypes.c_void_p]
         gp.GdipDeleteBrush.restype = ctypes.c_int
         gp.GdipCreatePen1.argtypes = [wintypes.DWORD, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         gp.GdipCreatePen1.restype = ctypes.c_int
+        gp.GdipCreatePen2.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        gp.GdipCreatePen2.restype = ctypes.c_int
         gp.GdipDeletePen.argtypes = [ctypes.c_void_p]
         gp.GdipDeletePen.restype = ctypes.c_int
         gp.GdipSetPenStartCap.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -416,6 +465,23 @@ class Win32GdiPlusApi:
                 return fam
         return ctypes.c_void_p()
 
+    def get_oone_logo_image(self) -> ctypes.c_void_p | None:
+        """Lazily load and cache the bundled transparent white Gothic OONE logo PNG."""
+        if self._logo_image is not None:
+            return self._logo_image if self._logo_image.value else None
+        asset = Path(__file__).resolve().parent / "assets" / "oone_logo_white.png"
+        holder = ctypes.c_void_p()
+        if asset.is_file() and self.gdiplus.GdipLoadImageFromFile(str(asset), ctypes.byref(holder)) == 0 and holder.value:
+            self._logo_image = holder
+            return holder
+        self._logo_image = ctypes.c_void_p(0)
+        return None
+
+    def dispose_cached_images(self) -> None:
+        if self._logo_image is not None and self._logo_image.value:
+            self.gdiplus.GdipDisposeImage(self._logo_image)
+        self._logo_image = None
+
     def commit_layered_surface(
         self,
         hwnd: int,
@@ -447,6 +513,9 @@ class Win32GdiPlusApi:
         try:
             if self.gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(gfx)) == 0 and gfx.value:
                 self.gdiplus.GdipSetSmoothingMode(gfx, 4)  # SmoothingModeAntiAlias
+                self.gdiplus.GdipSetPixelOffsetMode(gfx, 4)  # PixelOffsetModeHighQuality
+                self.gdiplus.GdipSetCompositingQuality(gfx, 2)  # CompositingQualityHighQuality
+                self.gdiplus.GdipSetInterpolationMode(gfx, 7)  # InterpolationModeHighQualityBicubic
                 self.gdiplus.GdipSetTextRenderingHint(gfx, 4)  # AntiAliasGridFit
                 self.gdiplus.GdipGraphicsClear(gfx, 0x00000000)
                 draw_fn(gfx, w, h)

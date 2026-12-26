@@ -174,3 +174,57 @@ def pick_active_browser_hwnd(
         if user32.IsWindowVisible(h) and not user32.IsIconic(h):
             return int(h)
     return int(hwnds[0])
+
+
+def compute_viewport_and_notch_layout(
+    *,
+    frame_rect: tuple[int, int, int, int],
+    client_rect: tuple[int, int, int, int],
+    scale: float,
+    toolbar_height_px: int | None,
+    viewport_h: float = 0.0,
+    viewport_dpr: float = 1.0,
+    is_paused: bool,
+    offset_x: int,
+    offset_y: int,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], int, int, int | None]:
+    """Compute `(viewport_rect_in_frame, notch_screen_rect, clamped_ox, clamped_oy, updated_tb)`.
+
+    Docks the glow frame cleanly onto Chrome's web viewport (right below the toolbar/bookmarks bar)
+    and attaches the Muse-style concave top notch flush to the viewport's top-center edge.
+    """
+    fl, ft, fw, fh = frame_rect
+    cl, ct, cw, ch = client_rect
+    if cw < 160 or ch < 120:
+        cl, ct, cw, ch = fl, ft, fw, fh
+
+    updated_tb = toolbar_height_px
+    if ch > 120 and viewport_h > 0:
+        cand_tb = int(round(ch - viewport_h * max(0.5, viewport_dpr)))
+        if 0 <= cand_tb <= int(round(260.0 * max(1.0, viewport_dpr))):
+            updated_tb = cand_tb
+
+    default_tb = int(round(min(92.0 * scale, ch * 0.16)))
+    tb = default_tb if updated_tb is None else max(0, min(int(updated_tb), max(0, ch - 120)))
+    vl = max(0, cl - fl)
+    vt = max(0, (ct - ft) + tb)
+    vw = max(120, min(fw - vl, cw))
+    vh = max(100, min(fh - vt, ch - tb))
+    vp_in_frame = (vl, vt, vw, vh)
+
+    body_w = 282.0 if is_paused else 274.0
+    ear_pad = 34.0  # concave ear flare + zero-clip radial glow margin on each side
+    pw = min(max(220, int(round((body_w + ear_pad * 2.0) * scale))), max(220, vw - 16))
+    ph = int(round((34.0 + 28.0) * scale))  # 34px notch body + 28px zero-clip under-glow pad
+
+    vp_screen_l = fl + vl
+    vp_screen_t = ft + vt
+    base_pl = vp_screen_l + max(0, (vw - pw) // 2)
+    base_pt = vp_screen_t
+    min_pl = vp_screen_l + 8
+    max_pl = max(min_pl, vp_screen_l + vw - pw - 8)
+    min_pt = vp_screen_t
+    max_pt = max(min_pt, vp_screen_t + vh - ph - 8)
+    pl = max(min_pl, min(max_pl, base_pl + offset_x))
+    pt = max(min_pt, min(max_pt, base_pt + offset_y))
+    return vp_in_frame, (pl, pt, pw, ph), pl - base_pl, pt - base_pt, updated_tb
