@@ -168,6 +168,85 @@ async def test_concurrent_warm_status_and_click_serialized(
             await svc.close()
 
 
+async def test_warm_watch_allows_concurrent_status_read_and_callbacks(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    """Holding watch() inside attached_session() must NOT deadlock concurrent status/read/callbacks."""
+    ws_opens = 0
+    orig_ws_factory = cdp_hub.ws_factory
+
+    async def _counting_ws(ws_url: str, timeout: float):
+        nonlocal ws_opens
+        ws_opens += 1
+        return await orig_ws_factory(ws_url, timeout)
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=_counting_ws,
+            http_client=client,
+            probe_ports=(9222,),
+            keep_warm_sessions=True,
+        )
+        try:
+            assert (await svc.start()).ok is True
+            callback_checks: list[bool] = []
+
+            async def _on_event(_ev: Any) -> None:
+                # Watch callbacks run while watch() is still inside attached_session().
+                cb_status = await svc.status()
+                cb_read = await svc.read()
+                callback_checks.append(cb_status.ok and cb_read.ok)
+
+            watch_task = asyncio.create_task(
+                svc.watch(
+                    modes=("title", "dom_digest"),
+                    poll_interval_seconds=0.05,
+                    debounce_seconds=0.02,
+                    min_interval_seconds=0.0,
+                    quiet_tail_seconds=0.0,
+                    suppress_during_callback=False,
+                    once=True,
+                    on_event=_on_event,
+                )
+            )
+            await asyncio.sleep(0.06)
+
+            # Concurrently run status (browser_session), read (attached_session), and a direct attached_session mutation.
+            st_resp, rd_resp = await asyncio.wait_for(
+                asyncio.gather(svc.status(), svc.read()),
+                timeout=3.0,
+            )
+            assert st_resp.ok is True
+            assert rd_resp.ok is True
+
+            async with svc._sessions.attached_session(profile="default") as (_store, _state, _host, sess, _own):
+                assert sess.is_connected is True
+                fake_browser.set_tab_state(
+                    title="Updated During Watch",
+                    digest="9999888877776666",
+                    text_len=888,
+                )
+
+            watch_resp = await asyncio.wait_for(watch_task, timeout=3.0)
+            assert watch_resp.ok is True
+            assert watch_resp.data["events_emitted"] == 1
+            assert callback_checks == [True]
+            assert ws_opens == 1
+
+            # Stale expected_session invalidation must not evict a newer healthy warm session.
+            current_entry = svc._sessions._warm_sessions["default"]
+            stale_session = RawCdpSession("http://127.0.0.1:9222")
+            await svc._sessions.invalidate_warm_session("default", expected_session=stale_session)
+            assert svc._sessions._warm_sessions.get("default") is current_entry
+        finally:
+            await svc.close()
+
+
 def test_state_store_lightweight_control_and_state_queries(tmp_path: Path, fake_clock) -> None:
     db_path = tmp_path / "profile" / "state.db"
     store = ProfileStateStore(db_path, profile="default", clock=fake_clock)
