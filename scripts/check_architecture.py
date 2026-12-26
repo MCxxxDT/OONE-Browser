@@ -216,11 +216,20 @@ FORBIDDEN_CDP_METHOD_LITERALS = frozenset(
 
 def _find_forbidden_cdp_calls(tree: ast.AST, rel: str) -> list[str]:
     """Static AST redline (Issue #28): forbid Runtime.enable/Console.enable/Log.enable/Debugger.enable calls."""
-    if rel == "core/cdp_http.py":
-        return []
+    denylist_nodes: set[int] = set()
+    if rel == "core/cdp_http.py" and isinstance(tree, ast.Module):
+        for stmt in tree.body:
+            target = (
+                stmt.target
+                if isinstance(stmt, ast.AnnAssign)
+                else (stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else None)
+            )
+            if isinstance(target, ast.Name) and target.id == "FORBIDDEN_CDP_METHODS":
+                denylist_nodes.update(id(n) for n in ast.walk(stmt))
+
     hits: list[str] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        if not isinstance(node, ast.Call) or id(node) in denylist_nodes:
             continue
         all_args: list[ast.AST] = list(node.args) + [kw.value for kw in node.keywords]
         for arg in all_args:
@@ -234,6 +243,7 @@ def _find_forbidden_cdp_calls(tree: ast.AST, rel: str) -> list[str]:
 def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
     violations: list[str] = []
     broad_except_total = 0
+    suppress_exception_total = 0
     file_count = 0
     total_lines = 0
     max_file_lines = 0
@@ -258,8 +268,9 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
         if line_count > cap:
             violations.append(f"FILE_SIZE: {rel} has {line_count} lines (budget <= {cap})")
 
-        # 2. Broad `except Exception` count
+        # 2. Broad `except Exception` and `suppress(Exception)` telemetry
         broad_except_total += len(re.findall(r"\bexcept\s+Exception\b", text))
+        suppress_exception_total += len(re.findall(r"\bsuppress\s*\([^)]*\bException\b", text))
 
         tree = ast.parse(text, filename=rel)
 
@@ -336,6 +347,7 @@ def run_architecture_audit(src_root: Path = SRC_ROOT) -> dict[str, Any]:
         "max_complexity": max_complexity,
         "broad_except_count": broad_except_total,
         "broad_except_budget": MAX_BROAD_EXCEPT_COUNT,
+        "suppress_exception_count": suppress_exception_total,
         "complex_functions_over_15": len(complex_functions),
         "violations": violations,
     }
@@ -348,6 +360,7 @@ def main() -> int:
         f"max_file_lines={result['max_file_lines']}/{DEFAULT_MAX_FILE_LINES}, "
         f"max_c901={result['max_complexity']}/{DEFAULT_MAX_COMPLEXITY}, "
         f"broad_except={result['broad_except_count']}/{result['broad_except_budget']}, "
+        f"suppress_except={result['suppress_exception_count']}, "
         f"complex_over_15={result['complex_functions_over_15']}, violations={len(result['violations'])}"
     )
     for v in result["violations"]:

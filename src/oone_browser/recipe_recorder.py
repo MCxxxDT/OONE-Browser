@@ -6,6 +6,7 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import secrets
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -74,15 +75,21 @@ def _read_recording(paths: BrowserPaths, profile: str) -> dict[str, Any] | None:
 def _write_recording(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
     rec_path = paths.recording_path(profile)
     rec_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = rec_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    if os.name != "nt":
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = rec_path.with_name(f".{rec_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | int(getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+        os.replace(tmp, rec_path)
+    except BaseException:
         with suppress(OSError):
-            os.chmod(tmp, 0o600)
-    tmp.replace(rec_path)
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(rec_path, 0o600)
+            tmp.unlink(missing_ok=True)
+        raise
     return rec_path
 
 
@@ -223,7 +230,7 @@ def append_recorded_step(
             "key": str(key),
             "modifiers": modifiers,
             "irreversible": False,
-            "risk_level": "medium" if not high_risk else "medium",
+            "risk_level": "high" if high_risk else "medium",
         }
     elif op == "scroll":
         if delta_y is None:
@@ -264,8 +271,8 @@ def stop_recipe_recording(
     if not rec or not rec.get("active"):
         raise InvalidArgsError(f"No active recipe recording for profile '{profile}'.")
 
-    _clear_recording(paths, profile)
     if discard:
+        _clear_recording(paths, profile)
         return {
             "recording": False,
             "discarded": True,
@@ -289,6 +296,7 @@ def stop_recipe_recording(
     }
     if save:
         saved_def: RecipeDefinition = recipe_store.save(draft)
+        _clear_recording(paths, profile)
         return {
             "recording": False,
             "saved": True,
@@ -298,6 +306,7 @@ def stop_recipe_recording(
         }
 
     validated = RecipeDefinition.model_validate(draft)
+    _clear_recording(paths, profile)
     return {
         "recording": False,
         "saved": False,

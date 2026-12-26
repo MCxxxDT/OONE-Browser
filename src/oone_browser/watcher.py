@@ -16,7 +16,7 @@ from uuid import uuid4
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
-from .errors import ErrorCode, InvalidArgsError, OoneBrowserError
+from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError
 from .hooks import (
     ActionEvent,
     CompositeEventObserver,
@@ -29,13 +29,28 @@ from .state_store import ProfileStateStore
 VALID_WATCH_MODES = frozenset({"nav", "title", "dom_digest", "network"})
 
 # Pure read-only in-page digest: returns ONLY URL, title, text length, and a 64-bit hex FNV-1a
-# fingerprint of normalized visible text. Never returns or persists raw page body text.
+# fingerprint of normalized text without triggering layout reflow (`innerText`). Never returns raw body text.
 _PAGE_DIGEST_JS = """
 (() => {
   const url = location.href || '';
   const title = document.title || '';
-  const raw = document.body ? (document.body.innerText || document.body.textContent || '') : '';
-  const norm = raw.replace(/\\s+/g, ' ').trim();
+  const parts = [];
+  let charCount = 0;
+  if (document.body) {
+    const skipTags = {SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1};
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (parent && skipTags[parent.tagName]) continue;
+      const chunk = (node.nodeValue || '').trim();
+      if (!chunk) continue;
+      parts.push(chunk);
+      charCount += chunk.length + 1;
+      if (charCount > 120000) break;
+    }
+  }
+  const norm = parts.join(' ').replace(/\\s+/g, ' ').trim();
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b1;
   const step = norm.length > 40000 ? Math.ceil(norm.length / 40000) : 1;
@@ -197,6 +212,7 @@ class PageChangeWatcher:
         self._pending_details: dict[str, Any] = {}
         self._debounce_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
+        self._dispatch_error: BaseException | None = None
         self._recheck_needed = False
 
         self._ws_urls: dict[str, str] = {}
@@ -219,7 +235,7 @@ class PageChangeWatcher:
             parsed = json.loads(raw) if isinstance(raw, str) else None
             if isinstance(parsed, dict):
                 return parsed
-        except (json.JSONDecodeError, ValueError, TypeError):
+        except (OoneBrowserError, OSError, TimeoutError, json.JSONDecodeError, ValueError, TypeError):
             return None
         return None
 
@@ -254,6 +270,15 @@ class PageChangeWatcher:
             self._debounce_task.cancel()
         self._debounce_task = asyncio.create_task(self._debounce_fire())
 
+    def _on_dispatch_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._dispatch_error = exc
+            self._running = False
+            self._stop_event.set()
+
     async def _debounce_fire(self) -> None:
         try:
             if self._debounce_seconds > 0:
@@ -264,6 +289,7 @@ class PageChangeWatcher:
                 self._recheck_needed = True
                 return
             self._dispatch_task = asyncio.create_task(self._drain_dispatch())
+            self._dispatch_task.add_done_callback(self._on_dispatch_done)
         except asyncio.CancelledError:
             return
 
@@ -356,6 +382,12 @@ class PageChangeWatcher:
                 self._stop_event.set()
                 return
 
+    @staticmethod
+    def _put_bounded(mapping: dict[str, str], key: str, value: str, *, limit: int = 1000) -> None:
+        mapping[key] = value
+        if len(mapping) > limit:
+            mapping.pop(next(iter(mapping)), None)
+
     def _handle_ws_frame_event(self, params: dict[str, Any]) -> None:
         rid = str(params.get("requestId") or "")
         url = self._ws_urls.get(rid, "")
@@ -385,7 +417,7 @@ class PageChangeWatcher:
         if method == "Network.webSocketCreated":
             rid, url = str(params.get("requestId") or ""), str(params.get("url") or "")
             if rid and url:
-                self._ws_urls[rid] = url
+                self._put_bounded(self._ws_urls, rid, url)
         elif method == "Network.webSocketClosed":
             self._ws_urls.pop(str(params.get("requestId") or ""), None)
         elif method == "Network.webSocketFrameReceived":
@@ -395,7 +427,7 @@ class PageChangeWatcher:
             req = params.get("request") if isinstance(params.get("request"), dict) else {}
             url = str(req.get("url") or "")
             if rid and url:
-                self._http_urls[rid] = url
+                self._put_bounded(self._http_urls, rid, url)
         elif method == "Network.loadingFinished":
             self._handle_http_finished_event(params)
         elif method == "Network.loadingFailed":
@@ -403,10 +435,13 @@ class PageChangeWatcher:
 
     async def process_cdp_event(self, ev: dict[str, Any]) -> None:
         """Inspect a single raw CDP event for `nav` or generic `network` changes."""
-        if not self._session.sid or ev.get("sessionId") != self._session.sid:
-            return
         method = str(ev.get("method") or "")
         params = ev.get("params") or {}
+        if method == "__oone_transport_disconnected__":
+            reason = str(params.get("reason") if isinstance(params, dict) else "") or "CDP WebSocket disconnected"
+            raise BrowserConnectionError(reason, code=ErrorCode.CDP_CONNECTION_FAILED)
+        if not self._session.sid or ev.get("sessionId") != self._session.sid:
+            return
         if not isinstance(params, dict):
             return
 
@@ -424,6 +459,11 @@ class PageChangeWatcher:
     async def poll_once(self) -> bool:
         """Run one lightweight digest/title check, auto-rebaselining right after quiet windows."""
         await enforce_control_gate(self._control_gate, profile=self._profile, command="watch")
+        if not self._session.is_connected:
+            raise BrowserConnectionError(
+                "CDP session disconnected while watching.",
+                code=ErrorCode.CDP_CONNECTION_FAILED,
+            )
         if self._is_suppressed():
             self._was_suppressed = True
             return False
@@ -517,6 +557,7 @@ class PageChangeWatcher:
         """Run watcher until stopped, max_events reached, or ControlGate aborts."""
         self._max_events = max_events
         self._running = True
+        self._dispatch_error = None
         self._stop_event.clear()
 
         queue, unsub = self._session.subscribe_events()
@@ -554,6 +595,8 @@ class PageChangeWatcher:
                     exc = t.exception()
                     if exc is not None:
                         raise exc
+            if self._dispatch_error is not None:
+                raise self._dispatch_error
         finally:
             await self._teardown_run_resources((cdp_task, poll_task, stop_wait))
         return self._events_emitted

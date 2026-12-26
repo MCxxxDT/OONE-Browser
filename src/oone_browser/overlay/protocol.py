@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import time
 from typing import Any, Literal
@@ -204,18 +205,24 @@ def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str
 
 
 def write_overlay_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:
-    """Atomically write `<profile>/overlay.json` with 0600 permissions on POSIX."""
+    """Atomically write `<profile>/overlay.json` with 0600 permissions on creation."""
     info_path = paths.overlay_info_path(profile)
     info_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = info_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    if os.name != "nt":
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    tmp_path = info_path.with_name(f".{info_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | int(getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, info_path)
+    except BaseException:
         with suppress(OSError):
-            os.chmod(tmp_path, 0o600)
-    tmp_path.replace(info_path)
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(info_path, 0o600)
+            tmp_path.unlink(missing_ok=True)
+        raise
     return info_path
 
 

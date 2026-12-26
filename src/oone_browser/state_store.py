@@ -210,6 +210,9 @@ class ProfileStateStore:
                 raise
         finally:
             conn.close()
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(self._db_path, 0o600)
         self._initialized = True
 
     @contextmanager
@@ -227,11 +230,19 @@ class ProfileStateStore:
         finally:
             conn.close()
 
+    _STATE_SELECT_SQL = (
+        "SELECT profile, cdp_http, cdp_port, ownership, active_target_id, owned_pids_json, "
+        "cursor_x, cursor_y, cursor_updated_at, consecutive_actions, total_actions, "
+        "micro_rest_count, last_action_at_utc, recent_timestamps_json, next_recommended_cooldown, "
+        "suppressed_until_utc, control_status, control_reason, updated_at_utc "
+        "FROM profile_state WHERE id = 1"
+    )
+
     def load_state(self) -> ProfileState:
         self.initialize()
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM profile_state WHERE id = 1").fetchone()
+            row = conn.execute(self._STATE_SELECT_SQL).fetchone()
         finally:
             conn.close()
         if row is None:
@@ -443,8 +454,21 @@ class ProfileStateStore:
         return ControlDecision(status=status, reason=str(reason))
 
     def get_control_status(self) -> ControlDecision:
-        state = self.load_state()
-        return ControlDecision(status=state.control_status, reason=state.control_reason)
+        self.initialize()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT control_status, control_reason FROM profile_state WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return ControlDecision(status="running", reason="")
+        ctrl_val = str(row["control_status"] or "running")
+        ctrl_status: ControlStatus = (
+            ctrl_val if ctrl_val in {"running", "paused", "aborted"} else "running"
+        )
+        return ControlDecision(status=ctrl_status, reason=str(row["control_reason"] or ""))
 
     def save_snapshot(self, snapshot: SnapshotPayload) -> None:
         now_ts = self._now_ts()

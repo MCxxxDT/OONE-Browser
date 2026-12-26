@@ -139,10 +139,10 @@ def _format_element_line(prefix: str, el: SnapshotElement) -> str:
     flags: list[str] = []
     if el.disabled:
         flags.append("disabled")
-    if el.checked is not None:
-        flags.append(f"checked={str(el.checked).lower()}")
-    if el.expanded is not None:
-        flags.append(f"expanded={str(el.expanded).lower()}")
+    if el.checked is True:
+        flags.append("checked")
+    if el.expanded is True:
+        flags.append("expanded")
     if flags:
         parts.append("[" + ",".join(flags) + "]")
     return " ".join(parts)

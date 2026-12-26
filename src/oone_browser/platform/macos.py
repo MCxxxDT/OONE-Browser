@@ -45,7 +45,7 @@ class MacOSPlatformAdapter:
         run_cmd_fn: Callable[[list[str]], tuple[int, str]] | None = None,
     ) -> None:
         self._listening_pids_fn = listening_pids_fn
-        self._run_cmd_fn = run_cmd_fn or (lambda argv: _run_cmd_text(argv))
+        self._run_cmd_fn = run_cmd_fn or _run_cmd_text
 
     @property
     def os_name(self) -> Literal["windows", "macos", "linux"]:

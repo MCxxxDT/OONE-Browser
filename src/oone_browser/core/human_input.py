@@ -40,6 +40,7 @@ _SPECIAL_KEYS: dict[str, tuple[str, int, str]] = {
     "PageDown": ("PageDown", 34, ""),
     "Space": ("Space", 32, " "),
 }
+_SPECIAL_KEYS_LOWER: dict[str, str] = {k.lower(): k for k in _SPECIAL_KEYS}
 
 _PUNCT_KEYS: dict[str, tuple[str, int]] = {
     " ": ("Space", 32),
@@ -117,9 +118,10 @@ def is_fast_mode(fast_mode: bool | None = None) -> bool:
 
 def resolve_key_spec(key: str) -> tuple[str, str, int, str, bool]:
     """Resolve a key name or single character to `(key, code, vk, text, auto_shift)`."""
-    if key in _SPECIAL_KEYS:
-        code, vk, txt = _SPECIAL_KEYS[key]
-        key_name = " " if key == "Space" else key
+    canonical = key if key in _SPECIAL_KEYS else _SPECIAL_KEYS_LOWER.get(key.lower())
+    if canonical is not None:
+        code, vk, txt = _SPECIAL_KEYS[canonical]
+        key_name = " " if canonical == "Space" else canonical
         return key_name, code, vk, txt, False
     if len(key) == 1:
         if "a" <= key <= "z":
@@ -278,6 +280,7 @@ class HumanInput:
         self._input_timeout: float | None = float(input_timeout) if input_timeout is not None else None
         self._check_control_fn = check_control_fn
         self._on_cursor_fn = on_cursor_fn
+        self._focus_scope_depth: int = 0
 
     def _emit_cursor(self, x: float, y: float, label: str = "") -> None:
         if self._on_cursor_fn is not None:
@@ -306,9 +309,12 @@ class HumanInput:
         )
 
     async def _probe_page_focus_state(self) -> str:
+        probe_timeout = min(1.5, self._input_timeout) if self._input_timeout is not None else 1.5
         try:
             raw = await self._session.evaluate_isolated(
-                "document.visibilityState + ':' + (document.hasFocus() ? '1' : '0')"
+                "document.visibilityState + ':' + (document.hasFocus() ? '1' : '0')",
+                await_promise=False,
+                timeout=probe_timeout,
             )
             return str(raw or "").strip().lower()
         except (OoneBrowserError, OSError, TimeoutError):
@@ -317,6 +323,14 @@ class HumanInput:
     @asynccontextmanager
     async def ensure_input_focus(self) -> AsyncIterator[None]:
         """Enable CDP focus emulation only when tab is unfocused/hidden (cuts 2 RTTs on foreground tabs)."""
+        if self._focus_scope_depth > 0:
+            self._focus_scope_depth += 1
+            try:
+                yield
+            finally:
+                self._focus_scope_depth -= 1
+            return
+
         already_active = self._session.is_focus_emulation_active
         emulation_enabled = False
         focus_state = ""
@@ -325,10 +339,12 @@ class HumanInput:
             if focus_state != "visible:1":
                 try:
                     await self._dispatch_input("Emulation.setFocusEmulationEnabled", {"enabled": True})
+                    self._session.enter_focus_emulation()
                     emulation_enabled = True
                 except (OoneBrowserError, OSError, TimeoutError):
                     pass
 
+        self._focus_scope_depth += 1
         try:
             if self._should_activate_hidden_tab() and self._session.tab_id:
                 vis_hidden = focus_state.startswith("hidden:") if focus_state else False
@@ -341,7 +357,8 @@ class HumanInput:
                         pass
             yield
         finally:
-            if emulation_enabled and not self._session.is_focus_emulation_active:
+            self._focus_scope_depth = max(0, self._focus_scope_depth - 1)
+            if emulation_enabled and self._session.exit_focus_emulation() == 0:
                 cleanup_timeout = (
                     min(1.5, self._input_timeout)
                     if self._input_timeout is not None

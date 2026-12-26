@@ -99,6 +99,12 @@ class BrowserPaths:
     def recording_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "recording.json"
 
+    def pending_dialog_flag_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / ".pending_js_dialog"
+
+    def downloads_configured_flag_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / ".downloads_configured"
+
     @property
     def bin_dir(self) -> Path:
         return self._root / "bin"
@@ -127,6 +133,11 @@ class BrowserPaths:
             self.downloads_dir(profile),
         ):
             directory.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError:
+                    pass
         return pdir
 
     def __repr__(self) -> str:

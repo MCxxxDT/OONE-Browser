@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import subprocess
 import sys
 import time
@@ -45,7 +44,6 @@ class WindowsWin32OverlayBackend:
         if os.name != "nt":
             return {"running": False, "started_new": False, "degraded": True, **self.capabilities()}
 
-        token = secrets.token_hex(24)
         cmd = [
             sys.executable,
             "-m",
@@ -58,8 +56,6 @@ class WindowsWin32OverlayBackend:
             str(int(cdp_port)),
             "--target-pids",
             ",".join(str(int(p)) for p in target_pids if int(p) > 0),
-            "--token",
-            token,
         ]
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")

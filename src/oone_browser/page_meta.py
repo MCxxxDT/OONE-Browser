@@ -8,6 +8,7 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
+from .core.cdp_http import clear_session_isolated_worlds
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
@@ -45,16 +46,19 @@ _DPR_JS = "(() => JSON.stringify({dpr: Number(window.devicePixelRatio || 1)}))()
 
 
 def build_url_fingerprint(url: str) -> str:
-    """Return a sanitized origin + path + fragment fingerprint for stale-snapshot detection."""
+    """Return a sanitized origin + path + query-hash + fragment fingerprint for stale-snapshot detection."""
+    import hashlib
+
     clean = redact_url(str(url or "").strip())
     if not clean:
         return ""
     try:
         sp = urlsplit(clean)
         path = (sp.path or "/").rstrip("/") or "/"
+        q_part = f"?qh={hashlib.sha256(sp.query.encode('utf-8')).hexdigest()[:12]}" if sp.query else ""
         frag = f"#{sp.fragment}" if sp.fragment else ""
         if sp.scheme and sp.netloc:
-            return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{frag}"
+            return f"{sp.scheme.lower()}://{sp.netloc.lower()}{path}{q_part}{frag}"
     except ValueError:
         pass
     return clean.rstrip("/").lower()
@@ -75,7 +79,7 @@ async def read_page_fence(
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
                     if parsed.get("is_top") is False and attempt == 0:
-                        session._isolated_world_ids.clear()
+                        clear_session_isolated_worlds(session)
                         continue
                     raw_url = str(parsed.get("url") or "")
                     return {
@@ -107,7 +111,7 @@ async def _eval_top_meta_once(session: RawCdpSession, timeout: float) -> dict[st
             candidate = json.loads(raw) if isinstance(raw, str) and raw.startswith("{") else {}
             if isinstance(candidate, dict) and candidate:
                 if candidate.get("is_top") is False and attempt == 0:
-                    session._isolated_world_ids.clear()
+                    clear_session_isolated_worlds(session)
                     continue
                 return candidate
         break
@@ -129,7 +133,7 @@ async def read_raw_page_meta(
     # Guard against stale isolated-world context IDs reused by child iframes after site-isolation swaps.
     target_url = str(tinfo.get("url") or "").strip()
     if target_url and not is_blank_url(target_url) and is_blank_url(str(parsed.get("url") or "")):
-        session._isolated_world_ids.clear()
+        clear_session_isolated_worlds(session)
         retried = await _eval_top_meta_once(session, timeout)
         if retried.get("url") and not is_blank_url(str(retried.get("url") or "")):
             parsed = retried
@@ -210,10 +214,12 @@ def _is_nav_tier_satisfied(
     evidence: dict[str, Any],
     since_commit: float,
 ) -> bool:
-    if not ready_state or ready_state == "complete":
+    if ready_state == "complete":
         return True
     if wait_until == "complete":
         return False
+    if not ready_state:
+        return since_commit >= 1.5 and evidence["has_rendered_content"]
     if wait_until in {"domcontentloaded", "interactive"}:
         return ready_state == "interactive" or (since_commit >= 1.5 and evidence["has_rendered_content"])
     if wait_until == "snapshot-ready":
@@ -279,7 +285,7 @@ async def wait_for_navigation_commit(
         last_url, last_ready_state, last_evidence = cur_url, ready_state, evidence
         elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
 
-        if cur_norm.startswith("chrome-error://"):
+        if cur_norm.startswith(("chrome-error://", "edge-error://")):
             return _nav_commit_result(
                 committed=False, timed_out=False, error_page=True, ready_state=ready_state, current_url=cur_url, elapsed_seconds=elapsed
             )
@@ -290,7 +296,7 @@ async def wait_for_navigation_commit(
             if committed_elapsed is None:
                 committed_elapsed = elapsed
             if _is_nav_tier_satisfied(mode, ready_state=ready_state, evidence=evidence, since_commit=elapsed - committed_elapsed):
-                session._isolated_world_ids.clear()
+                clear_session_isolated_worlds(session)
                 return _nav_commit_result(
                     committed=True,
                     timed_out=False,
@@ -309,7 +315,7 @@ async def wait_for_navigation_commit(
 
     elapsed = round(max(wall_elapsed, float(clk.monotonic()) - start_mono), 3)
     if mode != "complete" and last_committed and last_evidence["has_rendered_content"]:
-        session._isolated_world_ids.clear()
+        clear_session_isolated_worlds(session)
         return _nav_commit_result(
             committed=True, timed_out=True, error_page=False, partial=True, status="partial", ready_state=last_ready_state or "loading", current_url=last_url, elapsed_seconds=elapsed, rendered_evidence=last_evidence
         )

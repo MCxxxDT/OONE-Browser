@@ -37,6 +37,26 @@ uv tool install "oone-browser[mcp] @ git+https://github.com/MCxxxDT/OONE-Browser
 pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 ```
 
+### Connect as an MCP server (Claude Code / Codex / Cursor)
+
+After installing `oone-browser[mcp]`, paste this into your MCP client config (pass `--toolsets core` to expose the 15 everyday tools and cut schema token overhead by ~47%; omit `--toolsets` for all 37 tools):
+
+```json
+{
+  "mcpServers": {
+    "oone-browser": {
+      "command": "oone-browser",
+      "args": ["mcp", "--transport", "stdio", "--toolsets", "core"]
+    }
+  }
+}
+```
+
+### Attach to your daily stock browser (`--attach`, recommended)
+
+1. **Chrome 136+ one-click toggle (easiest):** open `chrome://inspect/#remote-debugging` in Chrome, enable **Allow remote debugging for this browser instance**, then run `oone-browser start --attach` and click **Allow** in Chrome's prompt.
+2. **Classic debug port:** launch Chrome / Edge / Brave with `--remote-debugging-port=9222`, then run `oone-browser start --attach --port 9222`.
+
 ### Run from source
 
 ```bash
@@ -63,41 +83,50 @@ uv run oone-browser await-resume
 uv run oone-browser resume
 
 # MCP server for your coding agent (keep --extra mcp so uv doesn't drop it)
-uv run --extra mcp oone-browser mcp
+uv run --extra mcp oone-browser mcp --toolsets core
 ```
 
-> **Three-tier stealth hierarchy:** **Tier 1 (Best)** — `--attach` to your daily stock Chrome/Edge/Brave/Arc profile (`chrome://inspect/#remote-debugging` or a dedicated `--remote-debugging-port` shortcut) for real history, cookies, and extensions; **Tier 2 (Good)** — `--managed` headed stock browser (or POSIX zero-port `--remote-debugging-pipe` via `oone_browser.core.cdp_pipe`) for isolated tasks; **Tier 3 (CI Only)** — `--headless`, strictly for unauthenticated E2E/CI and never for personal accounts. Close the remote-debugging port when finished; `stop` never closes externally attached browsers.
+> **Three-tier stealth hierarchy:** **Tier 1 (Best)** — `--attach` to your daily stock Chrome/Edge/Brave/Arc profile (`chrome://inspect/#remote-debugging` or a dedicated `--remote-debugging-port` shortcut) for real history, cookies, and extensions; **Tier 2 (Good)** — `--managed` headed stock browser (or POSIX zero-port `--remote-debugging-pipe` Python API via `oone_browser.core.cdp_pipe`) for isolated tasks; **Tier 3 (CI Only)** — `--headless`, strictly for unauthenticated E2E/CI and never for personal accounts. Close the remote-debugging port when finished; `stop` never closes externally attached browsers.
 
 Two reusable Skills ship in `skills/`: `skills/oone-browser/` (CLI/MCP playbook) and [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md) (channel-agnostic humanized input policy reusable across any browser controller) — symlink either into your coding agent's skills directory.
 
+## Cross-platform capability matrix
+
+| Capability | Windows 10/11 | macOS 13+ | Linux (X11 / Wayland / Headless) |
+| :--- | :--- | :--- | :--- |
+| Core raw CDP (zero `Runtime.enable`, isolated worlds, `snapshot --since`, `read`, `batch`, `recipe`, `watch`, `logs`, `upload`, `downloads`, `state`) | Full | Full | Full |
+| Warm daemon (`daemon`) & warm MCP stdio server | Loopback ephemeral port + Bearer token | `0600` Unix domain socket (UDS) | `0600` Unix domain socket (UDS) |
+| Native zero-DOM overlay (glow border, live cursor, takeover capsule, click-to-stop, double-`Esc`) | Full (Win32 + GDI+, `WDA_EXCLUDEFROMCAPTURE`) | Full (AppKit/CoreGraphics; requires Xcode CLT `swiftc`; Accessibility / Input Monitoring permissions for click-to-stop & double-`Esc`) | **Graceful degradation** (no OS overlay; full CLI/MCP/daemon & `pause`/`await-resume`/`resume` support) |
+| Zero-port `--remote-debugging-pipe` transport | N/A | Python API (`oone_browser.core.cdp_pipe`) | Python API (`oone_browser.core.cdp_pipe`) |
+
 ## How it compares
 
-Honest version, including where OONE loses:
+Honest architectural comparison, including where OONE loses:
 
 | | OONE Browser | agent-browser | ego(lite) | Chrome DevTools MCP | Playwright MCP |
 |---|---|---|---|---|---|
 | Browser | Your stock Chrome/Edge/Brave/Arc | Chrome for Testing / attach | Own Chromium (must switch) | Chrome | Bundled engines |
 | Login state | Daily profile, direct | Auth vault / saved state | Imported from Chrome | Attach possible | Mostly fresh profile |
-| Takeover | **Native overlay, click-to-stop, double-Esc, zero-token wait** | Dashboard viewing | Space hand-off | Headed viewing | — |
+| Takeover | **Native overlay (Win/macOS), click-to-stop, double-Esc, zero-token wait** | Dashboard viewing | Space hand-off | Headed viewing | — |
 | Replay | **Semantic recipe + irreversible-step gate, 0 tokens** | Saved flows (experimental) | Scripts | — | Test scripts |
-| Debugging (console/network/perf) | — | Partial | Partial | **Best in class** | Strong (trace/mock) |
+| Debugging (console/network/perf) | Redacted `logs` (network/resources/alerts; raw JS console intentionally off for zero `Runtime.enable`) | Partial | Partial | **Best in class** | Strong (trace/mock) |
 | Parallel tasks | Single instance per profile (`--profile` for isolated multi-profile) | Named sessions | **Spaces** | — | Grid/CI |
 | Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
 | License | AGPL-3.0 / Commercial | Apache-2.0 | MIT repo, closed browser | BSD-3-Clause | Apache-2.0 |
 
-### Five hard metrics
+### Reproducible metrics & architectural trade-offs
 
-OONE numbers are measured locally; competitor figures are vendor-reported or inferred from architecture. More stars is better.
+Rather than subjective star ratings, all OONE figures below come from our reproducible offline benchmark (`uv run python benchmarks/run_benchmark.py --offline --runs 5`, details in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
 
-| Metric | OONE | agent-browser | ego(lite) | DevTools MCP | Playwright MCP | browser-use | Stagehand |
-|---|---|---|---|---|---|---|---|
-| Anti-detection | ★★★★★ own-account scenario: stock browser, real login state, no automation flag, human pacing, zero Runtime.enable (bulk stranger-site scraping is not the target; no proxy/fingerprint rotation) | ★★★ Chrome for Testing is recognizable | ★★★★ real browser + inherited login, custom Chromium fingerprint | ★★★ Puppeteer, webdriver flag | ★★☆ bundled engines, fresh profile | ★★★★☆ cloud stealth + residential proxies + CAPTCHA | ★★★☆ cloud stealth |
-| Accuracy | ★★★★☆ visual-order snapshot, disabled/hit-test guards, result verification | ★★★★ AX refs + hints + delta | ★★★★☆ kernel snapshot + locators | ★★★☆ debugging-first | ★★★★☆ auto-wait/assert | ★★★ model-driven, variable | ★★★★ real selectors + cache |
-| Responsiveness | ★★★★☆ click-to-stop, double-Esc, zero-token wait; pacing is deliberate | ★★★ fast daemon, no takeover | ★★★★ parallel Spaces | ★★☆ heavy round trips | ★★★ CLI mode helps | ★★☆ model decision per step | ★★★ cache hits are fast |
-| Token cost | ★★★★☆ ~4.6KB compact snapshot (72 elements), **~1.4KB (~356 tokens) `--since` delta**, recipe replay 0 tokens | ★★★★☆ minimal snapshot + delta | ★★★★★ vendor: 200–400 tokens/page | ★★ ~7,900 tokens of tool context by default | ★★★ heavy AX, CLI mode lighter | ★★ decision + probing every step | ★★★ LLM per step, cache exempt |
-| Speed | ★★★ ~360ms CLI cold start (p50, v0.10.0; ~150ms import); offline CDP: ~55ms snapshot / ~162ms 3-step batch (live Chrome adds IPC/render) | ★★★★ Rust binary + daemon | ★★★★ kernel-direct scripting | ★★★ mature, many round trips | ★★★★ engine-level | ★★☆ model-bound | ★★★ native CDP |
+| Dimension | OONE Browser (measured / verified in repo) | Known trade-offs vs. alternatives |
+| :--- | :--- | :--- |
+| **Anti-detection surface** | Stock browser (`--attach`), zero `--enable-automation`, static + runtime zero `Runtime.enable`/`Console.enable`/`Log.enable`/`Debugger.enable`, isolated-world eval, human-paced input & `NEW_TAB_BLOCKED` | Designed for personal-account co-piloting, not bulk scraping (no residential proxy rotation or CAPTCHA solvers) |
+| **Action accuracy** | Visual-order AX snapshot, disabled & occlusion hit-test guards, page-generation fence, post-input value-length verification (no secret echo) | Complex canvas/WebGL UIs still require optional `--clip` screenshot inspection |
+| **Token efficiency** | ~4.6 KB compact snapshot (72 controls), **~1.4 KB (~356 tokens) `--since` delta**, `read` text extraction, **0-token** Stage 3 recipes, `--toolsets core` cuts MCP schema overhead by ~47% | Full 37-tool MCP mode exposes more schema tokens unless `--toolsets core` is selected |
+| **Latency & overhead** | Warm `daemon` / warm MCP reuses one CDP WS + cached `Page.enable` + cached `main_frame_id` & isolated world; ~55 ms offline snapshot / ~162 ms 3-step batch | Python cold CLI start (~360 ms p50 without `daemon`) is slower than native Rust binaries like `agent-browser` |
+| **Human takeover** | Click-to-stop, foreground double-`Esc`, draggable native capsule (Win/macOS), zero-token `await-resume` wait | Linux currently degrades gracefully without a native OS overlay |
 
-If you need a debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
+If you need a full DevTools debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
 
 ## Safety model
 

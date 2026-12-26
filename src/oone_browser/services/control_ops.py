@@ -92,7 +92,15 @@ class ControlServiceMixin:
                     if after_mono <= before_mono:
                         wall_elapsed += step
         finally:
-            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=3.0)
+            if store.get_control_status().status != "paused":
+                from ..overlay.protocol import resolve_overlay_hold_seconds
+
+                self._overlay.notify_lease(
+                    profile,
+                    active=False,
+                    waiting=False,
+                    hold_seconds=resolve_overlay_hold_seconds(),
+                )
 
         st_data, vis, own = await self._sessions.status(
             profile=profile, cdp_http=cdp_http, port=port
@@ -145,11 +153,18 @@ class ControlServiceMixin:
     ) -> CommandResponse:
         """Hand control back to Agent by restoring control gate to running."""
         async def _op():
+            from ..overlay.protocol import resolve_overlay_hold_seconds
+
             store = self.get_store(profile)
             state = store.load_state()
             dec = store.set_control_status("running", reason="")
             self._overlay.notify_control(profile, "running", reason="")
-            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
+            self._overlay.notify_lease(
+                profile,
+                active=False,
+                waiting=False,
+                hold_seconds=resolve_overlay_hold_seconds(),
+            )
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",

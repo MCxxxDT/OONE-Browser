@@ -327,7 +327,15 @@ async def run_recipe_workflow(
                             )
                             service._record_session_flags(data, session)
                         finally:
-                            service._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=4.0)
+                            if not service._is_profile_paused(profile):
+                                from .overlay.protocol import resolve_overlay_hold_seconds
+
+                                service._overlay.notify_lease(
+                                    profile,
+                                    active=False,
+                                    waiting=False,
+                                    hold_seconds=resolve_overlay_hold_seconds(),
+                                )
                         total_paced += pw
                         if pi is not None:
                             last_pacing = pi

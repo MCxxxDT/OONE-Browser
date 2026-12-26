@@ -141,17 +141,41 @@ def _write_bytes_sync(
         )
 
 
-async def _read_scroll_offsets(session: RawCdpSession, *, timeout: float = 2.0) -> tuple[float, float]:
-    """Read CSS layout scroll offsets `(pageX, pageY)` from `Page.getLayoutMetrics`."""
+async def _read_viewport_and_scroll(
+    session: RawCdpSession,
+    *,
+    need_scroll: bool,
+    timeout: float = 4.0,
+) -> tuple[Any, float, float]:
+    """Read viewport metrics (and optional scroll offsets) in one Page.getLayoutMetrics round-trip."""
+    from .models import ViewportMetrics
+
+    if not need_scroll:
+        return await read_viewport_metrics(session, timeout=timeout), 0.0, 0.0
+    if not session.is_connected or not session.sid:
+        return ViewportMetrics(), 0.0, 0.0
     try:
         res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
     except (OoneBrowserError, OSError, TimeoutError):
-        return (0.0, 0.0)
+        return ViewportMetrics(), 0.0, 0.0
     layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
+    content = res.get("cssContentSize") or res.get("contentSize") or {}
     visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
     sx = float(layout.get("pageX") if layout.get("pageX") is not None else visual.get("pageX") or 0.0)
     sy = float(layout.get("pageY") if layout.get("pageY") is not None else visual.get("pageY") or 0.0)
-    return (max(0.0, sx), max(0.0, sy))
+    dpr = float(visual.get("scale") or 1.0)
+    with suppress(Exception):
+        raw_dpr = await session.evaluate_isolated("window.devicePixelRatio || 1", await_promise=False, timeout=min(2.0, timeout))
+        if isinstance(raw_dpr, (int, float)) and float(raw_dpr) > 0:
+            dpr = float(raw_dpr)
+    viewport = ViewportMetrics(
+        width=float(layout.get("clientWidth") or 0.0),
+        height=float(layout.get("clientHeight") or 0.0),
+        device_scale_factor=dpr if dpr > 0 else 1.0,
+        content_width=float(content.get("width") or layout.get("clientWidth") or 0.0),
+        content_height=float(content.get("height") or layout.get("clientHeight") or 0.0),
+    )
+    return viewport, max(0.0, sx), max(0.0, sy)
 
 
 def _build_capture_params(
@@ -252,11 +276,10 @@ async def capture_screenshot(
         raise InvalidArgsError("Cannot combine --clip and --full-page in the same screenshot.")
 
     clk = clock or DEFAULT_CLOCK
-    viewport = await read_viewport_metrics(session)
-    scroll_x, scroll_y = (
-        await _read_scroll_offsets(session, timeout=min(2.0, timeout))
-        if (parsed_clip is not None and not document_coords)
-        else (0.0, 0.0)
+    viewport, scroll_x, scroll_y = await _read_viewport_and_scroll(
+        session,
+        need_scroll=(parsed_clip is not None and not document_coords),
+        timeout=min(4.0, timeout),
     )
     params, effective_clip = _build_capture_params(
         image_format=image_format,

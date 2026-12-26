@@ -2,6 +2,11 @@
 
 中文 | [English](README.en.md)
 
+[![CI](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml/badge.svg)](https://github.com/MCxxxDT/OONE-Browser/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue)
+
 面向多模态 Coding Agent（Antigravity、Claude Code、Codex 等）的**跨平台（Windows / macOS / Linux）通用原生 CDP 浏览器拟人交互工具（CLI / MCP）与配套 Skill**。
 
 ## 核心定位
@@ -41,7 +46,27 @@ uv tool install "oone-browser[mcp] @ git+https://github.com/MCxxxDT/OONE-Browser
 pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 ```
 
-> **风控最佳实践**：操作自有账号时，**优先 `attach` 接管你日常使用的原厂浏览器配置**（真实历史/Cookie/扩展环境最自然）；独立的 `--managed` 模式仅建议用于临时隔离任务。注意本机远程调试口（`127.0.0.1`）任务结束后应及时关闭，避免长期暴露本地调试端口。
+### MCP 客户端接入（Claude Code / Codex / Cursor）
+
+全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（推荐使用 `--toolsets core` 仅暴露 15 个高频核心工具，比全量 37 工具节省约 47% Schema 词元；需要配方/文件/状态等全部工具时省略 `--toolsets` 或设为 `core,files,control,recipes`）：
+
+```json
+{
+  "mcpServers": {
+    "oone-browser": {
+      "command": "oone-browser",
+      "args": ["mcp", "--transport", "stdio", "--toolsets", "core"]
+    }
+  }
+}
+```
+
+### 接管你日常正在用的浏览器（`--attach`，推荐）
+
+1. **Chrome 136+ 一键开启（最省事）**：在日常 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`，勾选 **Allow remote debugging for this browser instance**，随后运行 `oone-browser start --attach` 并在 Chrome 弹出的授权提示中点击「允许」。
+2. **传统启动参数方式**：为 Chrome / Edge / Brave 添加 `--remote-debugging-port=9222` 启动参数，再运行 `oone-browser start --attach --port 9222`。
+
+> **风控最佳实践**：操作自有账号时，**优先 `--attach` 接管你日常使用的原厂浏览器配置**（真实历史/Cookie/扩展环境最自然）；独立的 `--managed` 模式仅建议用于临时隔离任务。注意本机远程调试口（`127.0.0.1`）任务结束后应及时关闭，避免长期暴露本地调试端口。
 
 ### 从源码开发运行
 
@@ -51,7 +76,7 @@ uv sync --group dev
 
 # 可选：启用并运行 MCP Server（注意使用 `uv run --extra mcp` 避免 uv 重新同步移除 extra）
 uv sync --extra mcp --group dev
-uv run --extra mcp oone-browser mcp
+uv run --extra mcp oone-browser mcp --toolsets core
 
 # 0. 可选：启动本机轻量常驻守护（多步任务提速、减少终端闪现）
 uv run oone-browser daemon start
@@ -87,13 +112,22 @@ uv run oone-browser stop
 uv run oone-browser daemon stop
 ```
 
+## 跨平台能力矩阵
+
+| 能力 | Windows 10/11 | macOS 13+ | Linux (X11 / Wayland / Headless) |
+| :--- | :--- | :--- | :--- |
+| 核心裸 CDP（零 `Runtime.enable` / 隔离世界 / `snapshot --since` / `read` / `batch` / `recipe` / `watch` / `logs` / `upload` / `downloads` / `state`） | 完整支持 | 完整支持 | 完整支持 |
+| 轻量常驻守护（`daemon`）与热连接 MCP | 本机回环随机端口 + Bearer 令牌 | `0600` Unix 域套接字（UDS） | `0600` Unix 域套接字（UDS） |
+| 零 DOM 注入原生覆盖层（发光边 / 光标 / 接管胶囊 / 一碰即停 / 双击 `Esc`） | 完整支持（Win32 + GDI+，`WDA_EXCLUDEFROMCAPTURE`） | 完整支持（AppKit / CoreGraphics，首次需 Xcode CLT `swiftc`；点击自动接管与双击 `Esc` 需在「隐私与安全性」授予辅助功能/输入监控权限） | **优雅降级**（不渲染 OS 覆盖层；核心 CLI/MCP/守护与 `pause`/`await-resume`/`resume` 完整可用） |
+| 零端口 `--remote-debugging-pipe` 传输 | 不适用 | Python API（`oone_browser.core.cdp_pipe`） | Python API（`oone_browser.core.cdp_pipe`） |
+
 ## 常用启动模式
 
 - `oone-browser start`：自动模式（复用当前 profile → 探测 `9222` 等常见调试口 → 自动拉起独立托管窗口）。
 - `oone-browser start --attach` / `--port 9222`：显式接管已有调试端口。
 - `oone-browser start --managed`：强制拉起独立的常规窗口托管实例（不探测外部端口）。
 
-> **三档风控等级**：`--attach` 日常原厂浏览器（最佳，保留真实历史/Cookie/扩展）> `--managed` 有头原厂窗口 / POSIX 零端口 `--remote-debugging-pipe`（隔离任务适用，`start` 会输出 `fingerprint_risk_hint`）> `--headless`（仅限自动化 CI 与无账号 E2E，切勿用于自有账号）。
+> **三档风控等级**：`--attach` 日常原厂浏览器（最佳，保留真实历史/Cookie/扩展）> `--managed` 有头原厂窗口 / POSIX 零端口 `--remote-debugging-pipe`（Python API `oone_browser.core.cdp_pipe`，隔离任务适用，`start` 会输出 `fingerprint_risk_hint`）> `--headless`（仅限自动化 CI 与无账号 E2E，切勿用于自有账号）。
 
 ## 配套 Skill 挂载（`skills/oone-browser/` & `skills/human-browser-input/`）
 

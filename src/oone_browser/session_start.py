@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError
+from .core.window_host import validate_chrome_start_url
+from .errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, InvalidArgsError
 from .models import OwnershipMode, ProfileState, WindowVisibilityState
 from .page_meta import (
     is_blank_url,
@@ -291,9 +292,14 @@ async def execute_session_start(
     """Execute Scheme A start workflow cleanly on `SessionManager`."""
     if attach_only and managed_only:
         raise InvalidArgsError("Cannot specify both --attach and --managed.")
+    if url is not None and str(url).strip():
+        url = validate_chrome_start_url(url)
 
     store = mgr.make_store(profile)
     state = store.load_state()
+    if state.control_status == "aborted":
+        store.set_control_status("running", reason="")
+        state = store.load_state()
     profile_dir = mgr._paths.chrome_profile_dir(profile)
 
     if explicit_http is not None and explicit_port is not None:
@@ -472,6 +478,7 @@ async def execute_session_navigate(
     clean_url = str(url or "").strip()
     if not clean_url:
         raise InvalidArgsError("Navigation URL must be non-empty.")
+    clean_url = validate_chrome_start_url(clean_url)
 
     async with mgr.attached_session(
         profile=profile, cdp_http=cdp_http, port=port, dialog_policy=dialog_policy
@@ -488,7 +495,19 @@ async def execute_session_navigate(
                 store.update_session(active_target_id=new_tid)
             else:
                 previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-                await session.navigate(clean_url)
+                nav_reply = await session.navigate(clean_url)
+                nav_err = str(nav_reply.get("errorText") or "").strip() if isinstance(nav_reply, dict) else ""
+                if nav_err and nav_err != "net::ERR_ABORTED":
+                    raise ActionTimeoutError(
+                        f"Navigation to {redact_url(clean_url)} failed: {nav_err}",
+                        code=ErrorCode.ACTION_TIMEOUT,
+                        details={
+                            "requested_url": redact_url(clean_url),
+                            "error_text": nav_err,
+                            "error_page": True,
+                            "timed_out": False,
+                        },
+                    )
             store.clear_snapshot()
             commit_info = await wait_for_navigation_commit(
                 session,
@@ -501,9 +520,11 @@ async def execute_session_navigate(
             _raise_if_nav_commit_failed(clean_url, commit_info, wait_timeout)
             if wait_seconds > 0:
                 await asyncio.sleep(float(wait_seconds))
-            page_info = await read_sanitized_page_info(session)
-            visibility = await host.async_get_window_visibility_state(session=session)
-            page_tab_count, window_count = await mgr.collect_runtime_counts(session, host)
+            page_info, visibility, (page_tab_count, window_count) = await asyncio.gather(
+                read_sanitized_page_info(session),
+                host.async_get_window_visibility_state(session=session),
+                mgr.collect_runtime_counts(session, host),
+            )
             dialogs_handled = session.consume_handled_dialogs()
             mw_fallback = session.consume_main_world_fallback_flag()
             is_partial = bool(commit_info.get("partial"))
@@ -606,8 +627,9 @@ async def execute_session_status(
                     break
 
         if chosen_id is not None:
-            with suppress(Exception):
-                await session.attach_target_id(chosen_id)
+            if session.tab_id != chosen_id or not session.sid:
+                with suppress(Exception):
+                    await session.attach_target_id(chosen_id)
             page_info = await read_sanitized_page_info(session)
         else:
             page_info = {"url": "", "title": "", "viewport": ViewportMetrics().model_dump()}

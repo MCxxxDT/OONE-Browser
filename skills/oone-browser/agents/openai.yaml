@@ -1,4 +1,4 @@
 interface:
   display_name: "oone-browser"
   short_description: "通用原生 CDP 浏览器拟人交互与视觉操作纪律（CLI / MCP）"
-  default_prompt: "Use $oone-browser for native CDP browser screenshots, human-paced coordinate actions, explicit user handoff, and zero-LLM change watching."
+  default_prompt: "Use $oone-browser for zero-Runtime.enable CDP browser automation: compact incremental snapshots (`snapshot --since last`), fast `read`, multi-step `batch`, human-paced `@eN` actions, explicit zero-token user takeover, Stage 3 fixed-workflow recipes, and zero-LLM `watch`."

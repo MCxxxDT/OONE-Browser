@@ -88,17 +88,32 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "csrf_token",
         "xsrf",
         "nonce",
-        "x5secdata",
-        "_lgt_",
+        "code",
+        "session_id",
+        "sid",
+        "jwt",
     }
 )
 
 _RE_COOKIE_HEADER = re.compile(r"(?im)\b((?:set-)?cookie)\s*:\s*[^\r\n]+")
-_RE_BEARER = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
-_RE_API_KEY = re.compile(r"\b(?:sk|pk|rk|ak|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{12,}\b")
-_RE_INLINE_SECRET = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|ticket)\b(\s*[:=]\s*)([^\s&;,'\"\)\]\}>]+)"
+_RE_BEARER = re.compile(r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{8,}")
+_RE_API_KEY = re.compile(
+    r"\b(?:(?:sk|pk|rk|ak|xox[baprs])-[A-Za-z0-9_-]{12,}"
+    r"|(?:gh[pous]|github_pat)[_-][A-Za-z0-9_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
 )
+_RE_INLINE_SECRET = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|ticket)\b(\s*[:=]\s*)(?!\[REDACTED(?:_[A-Z]+)?\])([^\s&;,'\"\)\]\}>]+)"
+)
+_RE_SECRET_LABEL = re.compile(
+    r"(?i)(?:\b(?:password|passwd|pwd|passcode|secret|api[\s_-]?key|apikey|access[\s_-]?token|"
+    r"refresh[\s_-]?token|auth[\s_-]?token|bearer[\s_-]?token|session[\s_-]?token|id[\s_-]?token|"
+    r"private[\s_-]?key|client[\s_-]?secret|credential|credentials)\b|"
+    r"密码|口令|密钥|秘钥|访问令牌|认证令牌)"
+)
+_RE_OPAQUE_QUERY_BLOB = re.compile(r"^[A-Za-z0-9._~+/=-]{64,}$")
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
 
@@ -108,9 +123,55 @@ def _is_secret_key(key: str) -> bool:
     return low in _SECRET_KEYS or any(low.endswith(suf) for suf in _SECRET_SUFFIXES)
 
 
+def is_secret_label(label: str) -> bool:
+    """Return True when an input field's accessible label/name clearly denotes a credential or secret."""
+    clean = str(label or "").strip()
+    if not clean:
+        return False
+    norm = re.sub(r"[\s-]+", "_", clean.lower())
+    return _is_secret_key(norm) or bool(_RE_SECRET_LABEL.search(clean))
+
+
 def _is_pii_key(key: str) -> bool:
     low = str(key or "").strip().lower().replace("-", "_")
     return low in _PII_KEYS
+
+
+def _is_sensitive_query_pair(key: str, value: str) -> bool:
+    low = key.strip().lower()
+    if low in _SENSITIVE_QUERY_KEYS or _is_secret_key(key):
+        return True
+    val = str(value or "").strip()
+    if len(val) >= 64 and not val.lower().startswith(("http://", "https://")) and _RE_OPAQUE_QUERY_BLOB.match(val):
+        return True
+    return False
+
+
+def _redact_query_string(raw_query: str) -> str:
+    pairs = parse_qsl(raw_query, keep_blank_values=True)
+    encoded_pairs: list[str] = []
+    for k, v in pairs:
+        k_enc = quote_plus(k)
+        if _is_sensitive_query_pair(k, v):
+            encoded_pairs.append(f"{k_enc}={REDACTED}")
+        else:
+            v_redacted = redact_text(v)
+            if v_redacted in {REDACTED, REDACTED_EMAIL, REDACTED_PHONE}:
+                encoded_pairs.append(f"{k_enc}={v_redacted}")
+            else:
+                encoded_pairs.append(f"{k_enc}={quote_plus(v_redacted)}")
+    return "&".join(encoded_pairs)
+
+
+def _redact_url_fragment(fragment: str) -> str:
+    if not fragment:
+        return ""
+    if "?" in fragment:
+        prefix, frag_q = fragment.split("?", 1)
+        return f"{redact_text(prefix)}?{_redact_query_string(frag_q)}"
+    if "=" in fragment:
+        return _redact_query_string(fragment)
+    return redact_text(fragment)
 
 
 def redact_text(text: str) -> str:
@@ -120,8 +181,8 @@ def redact_text(text: str) -> str:
     out = str(text)
     out = _RE_COOKIE_HEADER.sub(lambda m: f"{m.group(1)}: {REDACTED}", out)
     out = _RE_BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
-    out = _RE_API_KEY.sub(REDACTED, out)
     out = _RE_INLINE_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+    out = _RE_API_KEY.sub(REDACTED, out)
     out = _RE_EMAIL.sub(REDACTED_EMAIL, out)
     out = _RE_CN_PHONE.sub(REDACTED_PHONE, out)
     return out
@@ -143,37 +204,8 @@ def redact_url(url: str) -> str:
         netloc = f"{REDACTED}@{host_part}"
 
     safe_path = redact_text(parts.path) if parts.path else ""
-
-    safe_query = ""
-    if parts.query:
-        pairs = parse_qsl(parts.query, keep_blank_values=True)
-        encoded_pairs: list[str] = []
-        for k, v in pairs:
-            k_enc = quote_plus(k)
-            if k.strip().lower() in _SENSITIVE_QUERY_KEYS or _is_secret_key(k):
-                encoded_pairs.append(f"{k_enc}={REDACTED}")
-            else:
-                v_redacted = redact_text(v)
-                if v_redacted in {REDACTED, REDACTED_EMAIL, REDACTED_PHONE}:
-                    encoded_pairs.append(f"{k_enc}={v_redacted}")
-                else:
-                    encoded_pairs.append(f"{k_enc}={quote_plus(v_redacted)}")
-        safe_query = "&".join(encoded_pairs)
-
-    safe_fragment = ""
-    if parts.fragment:
-        if "=" in parts.fragment:
-            frag_pairs = parse_qsl(parts.fragment, keep_blank_values=True)
-            frag_parts: list[str] = []
-            for k, v in frag_pairs:
-                if k.strip().lower() in _SENSITIVE_QUERY_KEYS or _is_secret_key(k):
-                    frag_parts.append(f"{quote_plus(k)}={REDACTED}")
-                else:
-                    frag_parts.append(f"{quote_plus(k)}={quote_plus(redact_text(v))}")
-            safe_fragment = "&".join(frag_parts)
-        else:
-            safe_fragment = redact_text(parts.fragment)
-
+    safe_query = _redact_query_string(parts.query) if parts.query else ""
+    safe_fragment = _redact_url_fragment(parts.fragment)
     return urlunsplit((parts.scheme, netloc, safe_path, safe_query, safe_fragment))
 
 
@@ -183,10 +215,8 @@ def redact_mapping(value: Any, *, _in_secret_subtree: bool = False) -> Any:
         out: dict[str, Any] = {}
         for k, v in value.items():
             key_str = str(k)
-            child_secret = _in_secret_subtree or _is_secret_key(key_str)
+            child_secret = _in_secret_subtree or _is_secret_key(key_str) or _is_pii_key(key_str)
             if child_secret and not isinstance(v, (Mapping, list, tuple)):
-                out[key_str] = REDACTED if v not in (None, "") else v
-            elif _is_pii_key(key_str) and not isinstance(v, (Mapping, list, tuple)):
                 out[key_str] = REDACTED if v not in (None, "") else v
             else:
                 out[key_str] = redact_mapping(v, _in_secret_subtree=child_secret)
@@ -198,7 +228,7 @@ def redact_mapping(value: Any, *, _in_secret_subtree: bool = False) -> Any:
     if isinstance(value, str):
         if _in_secret_subtree:
             return REDACTED if value else value
-        if value.startswith(("http://", "https://", "ws://", "wss://")):
+        if value.lower().startswith(("http://", "https://", "ws://", "wss://")):
             return redact_url(value)
         return redact_text(value)
     if _in_secret_subtree and value is not None:

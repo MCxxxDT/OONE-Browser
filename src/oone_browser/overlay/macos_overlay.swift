@@ -85,7 +85,33 @@ final class OverlayRuntimeState {
     var holdUntil: TimeInterval = ProcessInfo.processInfo.systemUptime + 4.0
     var lastActivityMono: TimeInterval = ProcessInfo.processInfo.systemUptime
 
+    func onLease(
+        now: TimeInterval,
+        active: Bool,
+        waiting: Bool = false,
+        ttlSeconds: TimeInterval = 90.0,
+        holdSeconds: TimeInterval = 4.0
+    ) {
+        lastActivityMono = now
+        if active {
+            activeUntil = max(activeUntil, now + max(1.0, ttlSeconds))
+            waitingUntil = 0
+            holdUntil = max(holdUntil, now + max(0.0, holdSeconds))
+        } else if waiting {
+            activeUntil = 0
+            waitingUntil = max(waitingUntil, now + max(1.0, ttlSeconds))
+            holdUntil = 0
+        } else {
+            activeUntil = 0
+            waitingUntil = 0
+            holdUntil = holdSeconds > 0 ? now + holdSeconds : 0
+        }
+    }
+
     func isLeaseVisible(_ now: TimeInterval) -> Bool {
+        if controlStatus == "paused" {
+            return true
+        }
         return now < activeUntil || now < waitingUntil || now < holdUntil
     }
 
@@ -568,7 +594,7 @@ final class MacOverlayCoordinator: NSObject {
 
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(udpFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(udpFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bindRes == 0 else { close(udpFd); udpFd = -1; return }
@@ -687,6 +713,9 @@ final class MacOverlayCoordinator: NSObject {
                 } else if st == "running" {
                     state.actionLabel = "Agent 正在控制"
                     state.lastResumeMonotonic = ProcessInfo.processInfo.systemUptime
+                } else if st == "aborted" {
+                    shutdown()
+                    return
                 }
             }
             glowView.needsDisplay = true

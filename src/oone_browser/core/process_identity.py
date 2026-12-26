@@ -136,8 +136,15 @@ def _inspect_pid_posix(pid_int: int) -> tuple[str, str] | None:
             return None
 
     try:
-        out = subprocess.check_output(
-            ["ps", "-p", str(pid_int), "-o", "comm=,command="],
+        comm_out = subprocess.check_output(
+            ["ps", "-p", str(pid_int), "-o", "comm="],
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=2,
+        ).strip()
+        cmd_out = subprocess.check_output(
+            ["ps", "-p", str(pid_int), "-o", "command="],
             text=True,
             encoding="utf-8",
             errors="ignore",
@@ -145,12 +152,26 @@ def _inspect_pid_posix(pid_int: int) -> tuple[str, str] | None:
         ).strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    if not out:
+    if not comm_out and not cmd_out:
         return None
-    parts = out.splitlines()[0].strip().split(None, 1)
-    if not parts:
-        return None
-    return Path(parts[0]).name.lower(), (parts[1] if len(parts) > 1 else parts[0])
+    first_comm = comm_out.splitlines()[0].strip() if comm_out else ""
+    first_cmd = cmd_out.splitlines()[0].strip() if cmd_out else first_comm
+    proc_name = Path(first_comm).name.lower() if first_comm else Path(first_cmd.split()[0]).name.lower()
+    return proc_name, first_cmd
+
+
+def _matches_browser_process_name(name_low: str, exe_from_cmd: str) -> bool:
+    for candidate in (name_low, exe_from_cmd):
+        if not candidate:
+            continue
+        stem = candidate[:-4] if candidate.endswith(".exe") else candidate
+        if stem == "arc" or stem.endswith(" arc"):
+            return True
+        if any(tok in candidate for tok in ("chrome", "msedge", "microsoft edge", "brave", "chromium")):
+            return True
+        if stem == "edge":
+            return True
+    return False
 
 
 def inspect_pid_identity(pid: int) -> tuple[str, str] | None:
@@ -182,7 +203,7 @@ def verify_pid_matches_browser_profile(
     name_low = str(name or "").lower()
     cmd_str = str(cmdline or "")
     exe_from_cmd = Path(cmd_str.split()[0].strip('"').strip("'")).name.lower() if cmd_str.split() else ""
-    if not any(tok in name_low or tok in exe_from_cmd for tok in _BROWSER_PROCESS_NAME_TOKENS):
+    if not _matches_browser_process_name(name_low, exe_from_cmd):
         return False
     if not cmd_str:
         return False

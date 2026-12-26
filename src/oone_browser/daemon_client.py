@@ -102,7 +102,9 @@ def _connect_daemon_socket(info: dict[str, Any], connect_timeout: float) -> sock
             sock.close()
             return None
 
-    host = str(info.get("host") or "127.0.0.1")
+    host = str(info.get("host") or "127.0.0.1").strip()
+    if host.lower() not in {"127.0.0.1", "localhost", "::1"}:
+        return None
     port = int(info.get("port") or 0)
     if port <= 0:
         return None

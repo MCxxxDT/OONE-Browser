@@ -94,6 +94,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                preserve_dialog_policy=True,
             ) as (_store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 if action == "configure":
@@ -128,6 +129,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                preserve_dialog_policy=True,
             ) as (_store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 data = await export_session_state(
@@ -158,6 +160,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                preserve_dialog_policy=True,
             ) as (_store, _state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
                 data = await import_session_state(
@@ -188,6 +191,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                preserve_dialog_policy=True,
             ) as (_store, _state, host, session, own):
                 vis, (page_count, win_count), data = await asyncio.gather(
                     host.async_get_window_visibility_state(session=session),
@@ -239,6 +243,7 @@ class IoServiceMixin:
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
+                preserve_dialog_policy=True,
             ) as (store, _state, host, session, own):
                 callback_results: list[dict[str, Any]] = []
 
@@ -246,6 +251,8 @@ class IoServiceMixin:
                     if argv is not None:
                         cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
                         callback_results.append({"event_id": ev.event_id, **cb_res})
+                        if len(callback_results) > 200:
+                            del callback_results[:-200]
                     if on_event is not None:
                         res = on_event(ev)
                         if inspect.isawaitable(res):
