@@ -12,7 +12,7 @@ from oone_browser.models import ElementBounds, SnapshotElement
 from oone_browser.page_read import _READ_TEXT_JS_TEMPLATE, read_page_text
 from oone_browser.snapshot import _format_compact_snapshot
 from oone_browser.snapshot_audit import _AX_VISIBILITY_AUDIT_JS_TEMPLATE, audit_ax_elements_visibility_detailed
-from oone_browser.snapshot_dom import _DOM_SUPPLEMENT_JS_TEMPLATE
+from oone_browser.snapshot_dom import _DOM_SUPPLEMENT_JS_TEMPLATE, merge_dom_supplement
 
 
 def test_residual_4_initiator_xhr_maps_to_xmlhttprequest_and_redacts_identity_keys() -> None:
@@ -184,3 +184,48 @@ def test_residual_2_version_and_skill_docs_synchronized() -> None:
         assert token in cli_ref
     for token in ("--url-pattern", "--selector", "--title-regex", "--ws-url-contains", "--payload-exclude", "--include-region-diff", "--overflow", "--keep-alive", "--auto-reconnect", "--on-health-exec"):
         assert token in watch_ref
+
+
+def test_issue45_modal_close_button_with_aria_label_and_inner_svg_not_duplicated() -> None:
+    # 1. DOM tryPushClose checks interactive ancestor aria-label/title/aria-labelledby/text before emitting close (icon).
+    assert "el.parentElement.closest('button, [role=\"button\"], a')" in _DOM_SUPPLEMENT_JS_TEMPLATE
+    assert "aria-labelledby" in _DOM_SUPPLEMENT_JS_TEMPLATE
+
+    # 2. Merge-layer containment dedup drops synthetic `close (icon)` nested inside AX named close button.
+    elements = [
+        SnapshotElement(
+            ref="",
+            role="button",
+            name="关闭",
+            bounds=ElementBounds(x=776.0, y=328.0, width=56.0, height=43.0, center_x=804.0, center_y=349.5),
+            focusable=True,
+        ),
+        SnapshotElement(
+            ref="",
+            role="link",
+            name="Promo Banner Card",
+            bounds=ElementBounds(x=100.0, y=100.0, width=320.0, height=200.0, center_x=260.0, center_y=200.0),
+            focusable=True,
+        ),
+    ]
+    dom_clickables = [
+        # Duplicate inner <svg> inside AX button "关闭" -> MUST be dropped.
+        {"role": "button", "x": 796.0, "y": 340.0, "w": 16.0, "h": 16.0, "text": "close (icon)", "disabled": False},
+        # Independent close icon inside a large promo card corner -> MUST be kept!
+        {"role": "button", "x": 392.0, "y": 108.0, "w": 20.0, "h": 20.0, "text": "close (icon)", "disabled": False},
+        # Standalone unlabeled modal close icon (no AX button covering it) -> MUST be kept!
+        {"role": "button", "x": 920.0, "y": 210.0, "w": 24.0, "h": 24.0, "text": "close (icon)", "disabled": False},
+    ]
+    merge_dom_supplement(
+        elements,
+        dom_clickables,
+        [],
+        include_offscreen=False,
+        vp_w=1280.0,
+        vp_h=800.0,
+    )
+    close_buttons = [(el.name, el.bounds.x, el.bounds.y) for el in elements if el.role == "button"]
+    assert ("关闭", 776.0, 328.0) in close_buttons
+    assert ("close (icon)", 796.0, 340.0) not in close_buttons
+    assert ("close (icon)", 392.0, 108.0) in close_buttons
+    assert ("close (icon)", 920.0, 210.0) in close_buttons

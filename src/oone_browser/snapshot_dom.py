@@ -335,9 +335,11 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       if (!inVp(screenR) || !isTopmostInDoc(doc, win, el, r, dvw, dvh)) return false;
       const st = win.getComputedStyle(el);
       if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
+      const hostBtn = el.parentElement && el.parentElement.closest ? el.parentElement.closest('button, [role="button"], a') : null;
+      if (hostBtn && (scannedClose.has(hostBtn) || fastText(hostBtn, win) || String(hostBtn.getAttribute('aria-label') || hostBtn.getAttribute('title') || hostBtn.getAttribute('aria-labelledby') || '').trim())) return false;
       if (el.tagName.toLowerCase() === 'svg' && el.parentElement && fastText(el.parentElement, win)) return false;
       const txt = String(el.textContent || '').trim();
-      const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('aria-labelledby') || '').trim();
       const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
       if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return false;
       if (txt && !closeGlyphRe.test(txt)) return false;
@@ -671,6 +673,27 @@ def _enrich_elements_from_cards(
     return enriched
 
 
+def _is_redundant_synthetic_icon(
+    elements: list[SnapshotElement],
+    role: str,
+    bounds: ElementBounds,
+    txt: str,
+) -> bool:
+    if not txt.endswith(" (icon)") or role not in {"button", "clickable", "link"}:
+        return False
+    if bounds.width > 64.0 or bounds.height > 64.0:
+        return False
+    for ex in elements:
+        if not ex.name or ex.role not in {"button", "link", "menuitem", "tab"}:
+            continue
+        if ex.bounds.width > 96.0 or ex.bounds.height > 72.0:
+            continue
+        dist_center = abs(ex.bounds.center_x - bounds.center_x) + abs(ex.bounds.center_y - bounds.center_y)
+        if dist_center <= 20.0 and bounds_contains_center(ex.bounds, bounds) and bounds_overlap_ratio(ex.bounds, bounds) >= 0.80:
+            return True
+    return False
+
+
 def _append_dom_clickables(
     elements: list[SnapshotElement],
     dom_clickables: list[dict[str, Any]],
@@ -690,10 +713,13 @@ def _append_dom_clickables(
         txt = redact_text(str(item.get("text") or "").strip())[:100]
         if not txt:
             continue
+        role = str(item.get("role") or "clickable").strip().lower()
         dup = _find_duplicate_existing(elements, ib, txt)
         if dup is not None:
             if not dup.name:
                 dup.name = txt
+            continue
+        if _is_redundant_synthetic_icon(elements, role, ib, txt):
             continue
         if txt.isdigit() and ib.width <= 30.0 and ib.height <= 24.0:
             if any(bounds_contains_center(ex.bounds, ib) for ex in elements if ex.name):
@@ -701,7 +727,7 @@ def _append_dom_clickables(
         elements.append(
             SnapshotElement(
                 ref="",
-                role=str(item.get("role") or "clickable").strip().lower(),
+                role=role,
                 name=txt,
                 bounds=ib,
                 focusable=True,
