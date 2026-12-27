@@ -536,6 +536,27 @@ async def capture_ax_snapshot(
     )
 
 
+def _collect_snapshot_pua_spans(elements: list[SnapshotElement]) -> list[dict[str, Any]]:
+    """Extract exact CSS viewport bboxes for snapshot elements containing Private-Use-Area glyphs."""
+    spans: list[dict[str, Any]] = []
+    for el in elements:
+        sample = next(
+            (txt for txt in (el.name, el.value, el.description) if txt and detect_pua_font_obfuscation(txt)["detected"]),
+            "",
+        )
+        if not sample:
+            continue
+        b = el.bounds
+        x1 = max(0, int(b.x))
+        y1 = max(0, int(b.y))
+        w = max(1, int(b.x + b.width + 0.999) - x1)
+        h = max(1, int(b.y + b.height + 0.999) - y1)
+        spans.append({"ref": el.ref, "raw_text": sample[:60], "bbox": [x1, y1, w, h]})
+        if len(spans) >= 30:
+            break
+    return spans
+
+
 def serialize_snapshot_output(
     payload: SnapshotPayload,
     *,
@@ -546,8 +567,9 @@ def serialize_snapshot_output(
     """Return token-efficient snapshot dict (full compact or incremental `--since` delta)."""
     out = payload.model_dump() if include_elements else payload.model_dump(exclude={"elements"})
     if payload.font_obfuscation_detected:
+        out["pua_spans"] = _collect_snapshot_pua_spans(payload.elements)
         out["font_obfuscation_hint"] = (
-            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip to read numeric values visually."
+            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip on `pua_spans[*].bbox` to read numeric values visually."
         )
     if not since_requested:
         return out

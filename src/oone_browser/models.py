@@ -355,13 +355,15 @@ class CommandResponse(BaseModel):
 
 
 class WatchEvent(BaseModel):
-    """Sanitized, zero-LLM generic page state change notification."""
+    """Sanitized, zero-LLM generic page state change or health notification."""
 
     model_config = ConfigDict(extra="forbid")
 
     event_id: str
+    event_kind: Literal["change", "health"] = "change"
     profile: str
     cdp_port: int
+    target_id: str = ""
     sources: list[str]
     url: str = ""
     title: str = ""

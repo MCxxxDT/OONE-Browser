@@ -1,8 +1,9 @@
-"""Generic zero-LLM page state change watcher with debounce, cross-process quiet leases, and callbacks."""
+"""Generic zero-LLM page state change watcher with debounce, scoping, health alerts, and callbacks."""
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 import inspect
@@ -16,7 +17,7 @@ from uuid import uuid4
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
-from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .hooks import (
     ActionEvent,
     CompositeEventObserver,
@@ -25,44 +26,19 @@ from .hooks import (
 )
 from .models import WatchEvent
 from .state_store import ProfileStateStore
+from .watcher_filters import (
+    build_watch_digest_js,
+    compile_title_regex,
+    compute_redacted_region_diff,
+    detect_generic_health_signals,
+    extract_title_match,
+    is_generic_auth_url,
+    matches_ws_frame_filters,
+    normalize_string_filters,
+    parse_overflow_mode,
+)
 
 VALID_WATCH_MODES = frozenset({"nav", "title", "dom_digest", "network"})
-
-# Pure read-only in-page digest: returns ONLY URL, title, text length, and a 64-bit hex FNV-1a
-# fingerprint of normalized text without triggering layout reflow (`innerText`). Never returns raw body text.
-_PAGE_DIGEST_JS = """
-(() => {
-  const url = location.href || '';
-  const title = document.title || '';
-  const parts = [];
-  let charCount = 0;
-  if (document.body) {
-    const skipTags = {SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1};
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      const parent = node.parentElement;
-      if (parent && skipTags[parent.tagName]) continue;
-      const chunk = (node.nodeValue || '').trim();
-      if (!chunk) continue;
-      parts.push(chunk);
-      charCount += chunk.length + 1;
-      if (charCount > 120000) break;
-    }
-  }
-  const norm = parts.join(' ').replace(/\\s+/g, ' ').trim();
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b1;
-  const step = norm.length > 40000 ? Math.ceil(norm.length / 40000) : 1;
-  for (let i = 0; i < norm.length; i += step) {
-    const c = norm.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x01000193) >>> 0;
-  }
-  const digest = h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
-  return JSON.stringify({url, title, text_len: norm.length, digest});
-})()
-"""
 
 
 def parse_watch_modes(raw: str | Collection[str] | None) -> tuple[str, ...]:
@@ -116,8 +92,10 @@ async def run_external_callback(
     """Invoke external callback command cleanly via exec argv without shell injection."""
     env = dict(os.environ)
     env["OONE_BROWSER_EVENT_ID"] = event.event_id
+    env["OONE_BROWSER_EVENT_KIND"] = event.event_kind
     env["OONE_BROWSER_PROFILE"] = event.profile
     env["OONE_BROWSER_CDP_PORT"] = str(event.cdp_port)
+    env["OONE_BROWSER_TARGET_ID"] = event.target_id
     env["OONE_BROWSER_SOURCES"] = ",".join(event.sources)
 
     exec_kwargs: dict[str, Any] = {
@@ -129,10 +107,7 @@ async def run_external_callback(
     if os.name == "nt":
         exec_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        **exec_kwargs,
-    )
+    proc = await asyncio.create_subprocess_exec(*argv, **exec_kwargs)
     payload_bytes = (event.model_dump_json() + "\n").encode("utf-8")
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(payload_bytes), timeout=timeout)
@@ -155,7 +130,7 @@ async def run_external_callback(
 
 
 class PageChangeWatcher:
-    """Generic zero-LLM page change watcher with separate debounce timer and serial dispatcher."""
+    """Generic zero-LLM page state change watcher with scoping, WS filtering, queueing, and health alerts."""
 
     def __init__(
         self,
@@ -166,13 +141,26 @@ class PageChangeWatcher:
         cdp_port: int = 0,
         modes: Collection[str] = ("nav", "title", "dom_digest"),
         url_contains: str = "",
+        ws_url_contains: str = "",
+        payload_contains: str | Collection[str] | None = None,
+        payload_exclude: str | Collection[str] | None = None,
         min_bytes: int = 64,
+        region: str | list[float] | dict[str, Any] | None = None,
+        selector: str = "",
+        title_regex: str | None = None,
+        include_region_diff: bool = False,
+        overflow: str = "coalesce",
+        max_queue_size: int = 32,
+        keep_alive: bool = False,
+        keep_alive_interval_seconds: float = 45.0,
+        detect_health: bool | None = None,
         debounce_seconds: float = 1.5,
         min_interval_seconds: float = 5.0,
         poll_interval_seconds: float = 2.0,
         quiet_tail_seconds: float = 2.0,
         suppress_during_callback: bool = True,
         on_event: Callable[[WatchEvent], Awaitable[Any] | Any] | None = None,
+        on_health_event: Callable[[WatchEvent], Awaitable[Any] | Any] | None = None,
         observer: CompositeEventObserver | None = None,
         control_gate: ControlGate | None = None,
         clock: Clock | None = None,
@@ -184,13 +172,33 @@ class PageChangeWatcher:
         self._cdp_port = int(cdp_port)
         self._modes = parse_watch_modes(modes)
         self._url_contains = str(url_contains or "")
+        self._ws_url_contains = str(ws_url_contains or "")
+        self._payload_contains = normalize_string_filters(payload_contains)
+        self._payload_exclude = normalize_string_filters(payload_exclude)
         self._min_bytes = max(0, int(min_bytes))
+        self._title_regex = compile_title_regex(title_regex)
+        self._include_region_diff = bool(include_region_diff)
+        self._overflow = parse_overflow_mode(overflow)
+        self._max_queue_size = max(1, min(500, int(max_queue_size)))
+        self._keep_alive = bool(keep_alive)
+        self._keep_alive_interval_seconds = max(0.5, float(keep_alive_interval_seconds))
+        self._detect_health = (
+            bool(detect_health) if detect_health is not None else bool(on_health_event is not None or keep_alive)
+        )
+        self._digest_js, self._region, self._selector = build_watch_digest_js(
+            region=region,
+            selector=selector,
+            include_excerpt=self._include_region_diff,
+            detect_health=self._detect_health,
+        )
+
         self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._min_interval_seconds = max(0.0, float(min_interval_seconds))
         self._poll_interval_seconds = max(0.05, float(poll_interval_seconds))
         self._quiet_tail_seconds = max(0.0, float(quiet_tail_seconds))
         self._suppress_during_callback = bool(suppress_during_callback)
         self._on_event = on_event
+        self._on_health_event = on_health_event
         self._observer = observer or CompositeEventObserver()
         self._control_gate = control_gate
         self._clock: Clock = clock or DEFAULT_CLOCK
@@ -199,17 +207,26 @@ class PageChangeWatcher:
         self._running = False
         self._stop_event = asyncio.Event()
         self._events_emitted = 0
+        self._health_events_emitted = 0
         self._last_emitted_mono: float | None = None
+        self._last_keepalive_mono: float = float(self._clock.monotonic())
         self._was_suppressed = False
 
         self._baseline_url = ""
         self._baseline_title = ""
         self._baseline_digest = ""
+        self._baseline_excerpt = ""
+        self._baseline_is_auth = False
         self._observed_title = ""
+        self._observed_title_match: str | None = None
         self._observed_digest = ""
+        self._active_health_states: set[str] = set()
+        self._disconnect_notified = False
 
         self._pending_sources: set[str] = set()
         self._pending_details: dict[str, Any] = {}
+        self._event_queue: deque[tuple[list[str], dict[str, Any]]] = deque()
+        self._dropped_queued_events = 0
         self._debounce_task: asyncio.Task[None] | None = None
         self._dispatch_task: asyncio.Task[None] | None = None
         self._dispatch_error: BaseException | None = None
@@ -227,11 +244,19 @@ class PageChangeWatcher:
     def events_emitted(self) -> int:
         return self._events_emitted
 
+    @property
+    def health_events_emitted(self) -> int:
+        return self._health_events_emitted
+
+    @property
+    def disconnect_notified(self) -> bool:
+        return self._disconnect_notified
+
     async def _sample_page_digest(self) -> dict[str, Any] | None:
         if not self._session.is_connected or not self._session.sid:
             return None
         try:
-            raw = await self._session.evaluate_isolated(_PAGE_DIGEST_JS, await_promise=False, timeout=3.0)
+            raw = await self._session.evaluate_isolated(self._digest_js, await_promise=False, timeout=3.0)
             parsed = json.loads(raw) if isinstance(raw, str) else None
             if isinstance(parsed, dict):
                 return parsed
@@ -242,16 +267,51 @@ class PageChangeWatcher:
     async def refresh_baseline(self) -> None:
         """Silently refresh URL/title/digest baseline without firing any event."""
         snap = await self._sample_page_digest()
-        if snap is not None:
-            self._baseline_url = str(snap.get("url") or "")
-            self._baseline_title = str(snap.get("title") or "")
-            self._baseline_digest = str(snap.get("digest") or "")
-            self._observed_title = self._baseline_title
-            self._observed_digest = self._baseline_digest
+        if snap is None:
+            return
+        if snap.get("selector_invalid"):
+            raise InvalidArgsError(f"Invalid CSS --selector expression: {self._selector!r}")
+        self._baseline_url = str(snap.get("url") or "")
+        self._baseline_title = str(snap.get("title") or "")
+        self._baseline_digest = str(snap.get("digest") or "")
+        self._baseline_excerpt = redact_text(str(snap.get("excerpt") or "")) if self._include_region_diff else ""
+        self._baseline_is_auth = is_generic_auth_url(self._baseline_url)
+        self._observed_title = self._baseline_title
+        self._observed_title_match = extract_title_match(self._title_regex, self._baseline_title)
+        self._observed_digest = self._baseline_digest
 
     def _is_suppressed(self) -> bool:
         suppressed, _ = self._store.is_suppressed_now()
         return suppressed
+
+    def _build_health_event(self, health_kind: str, details: dict[str, Any] | None = None) -> WatchEvent:
+        return WatchEvent(
+            event_id=uuid4().hex[:12],
+            event_kind="health",
+            profile=self._profile,
+            cdp_port=self._cdp_port,
+            target_id=str(self._session.tab_id or ""),
+            sources=[health_kind],
+            url=redact_url(self._baseline_url),
+            title=redact_text(self._baseline_title),
+            previous_title=redact_text(self._baseline_title),
+            digest_changed=False,
+            occurred_at_utc=ensure_utc(self._clock.now()).isoformat(),
+            details=dict(details or {}),
+        )
+
+    async def _emit_health_event(self, health_kind: str, details: dict[str, Any] | None = None) -> None:
+        if health_kind == "cdp_disconnected":
+            self._disconnect_notified = True
+        ev = self._build_health_event(health_kind, details)
+        self._health_events_emitted += 1
+        await self._observer.emit(
+            ActionEvent(event_type=f"watch.health.{health_kind}", profile=self._profile, command="watch", ok=True)
+        )
+        if self._on_health_event is not None:
+            res = self._on_health_event(ev)
+            if inspect.isawaitable(res):
+                await res
 
     def _schedule_signal(self, source: str, details: dict[str, Any] | None = None) -> None:
         """Queue a change source and reset the debounce timer WITHOUT cancelling active dispatch."""
@@ -265,7 +325,6 @@ class PageChangeWatcher:
         if details:
             self._pending_details.update(details)
 
-        # Separate debounce timer from in-flight callback executor (never cancel _dispatch_task).
         if self._debounce_task is not None and not self._debounce_task.done():
             self._debounce_task.cancel()
         self._debounce_task = asyncio.create_task(self._debounce_fire())
@@ -279,12 +338,25 @@ class PageChangeWatcher:
             self._running = False
             self._stop_event.set()
 
+    def _enqueue_pending_for_queue_mode(self) -> None:
+        if not self._pending_sources:
+            return
+        item = (sorted(self._pending_sources), dict(self._pending_details))
+        self._pending_sources.clear()
+        self._pending_details.clear()
+        if len(self._event_queue) >= self._max_queue_size:
+            self._event_queue.popleft()
+            self._dropped_queued_events += 1
+        self._event_queue.append(item)
+
     async def _debounce_fire(self) -> None:
         try:
             if self._debounce_seconds > 0:
                 await self._sleep_fn(self._debounce_seconds)
             if not self._running:
                 return
+            if self._overflow == "queue":
+                self._enqueue_pending_for_queue_mode()
             if self._dispatch_task is not None and not self._dispatch_task.done():
                 self._recheck_needed = True
                 return
@@ -296,6 +368,7 @@ class PageChangeWatcher:
     def _clear_pending_suppressed(self) -> None:
         self._pending_sources.clear()
         self._pending_details.clear()
+        self._event_queue.clear()
         self._was_suppressed = True
 
     async def _wait_dispatch_window(self) -> bool:
@@ -329,9 +402,66 @@ class PageChangeWatcher:
                 self._store.release_suppression_lease(lease_id, trailing_seconds=self._quiet_tail_seconds)
                 self._was_suppressed = True
 
+    def _pop_next_dispatch_item(self) -> tuple[list[str], dict[str, Any]] | None:
+        if self._overflow == "queue":
+            if self._event_queue:
+                sources, details = self._event_queue.popleft()
+                if self._dropped_queued_events > 0:
+                    details["dropped_queued_events"] = self._dropped_queued_events
+                    self._dropped_queued_events = 0
+                return sources, details
+            if self._pending_sources:
+                self._enqueue_pending_for_queue_mode()
+                return self._pop_next_dispatch_item()
+            return None
+        if not self._pending_sources:
+            return None
+        sources = sorted(self._pending_sources)
+        details = dict(self._pending_details)
+        self._pending_sources.clear()
+        self._pending_details.clear()
+        return sources, details
+
+    async def _build_change_event(self, sources: list[str], details: dict[str, Any]) -> WatchEvent:
+        prev_title, prev_digest, prev_excerpt = self._baseline_title, self._baseline_digest, self._baseline_excerpt
+        snap = await self._sample_page_digest()
+        cur_url = str(snap.get("url") or self._baseline_url) if snap else self._baseline_url
+        cur_title = str(snap.get("title") or self._baseline_title) if snap else self._baseline_title
+        cur_digest = str(snap.get("digest") or self._baseline_digest) if snap else self._baseline_digest
+        cur_excerpt = (
+            redact_text(str(snap.get("excerpt") or ""))
+            if (snap and self._include_region_diff)
+            else self._baseline_excerpt
+        )
+        if self._include_region_diff:
+            diff_summary = compute_redacted_region_diff(prev_excerpt, cur_excerpt)
+            if diff_summary is not None:
+                details["region_diff"] = diff_summary
+
+        self._baseline_url, self._baseline_title, self._baseline_digest = cur_url, cur_title, cur_digest
+        self._baseline_excerpt = cur_excerpt
+        self._observed_title, self._observed_digest = cur_title, cur_digest
+        self._observed_title_match = extract_title_match(self._title_regex, cur_title)
+
+        return WatchEvent(
+            event_id=uuid4().hex[:12],
+            event_kind="change",
+            profile=self._profile,
+            cdp_port=self._cdp_port,
+            target_id=str(self._session.tab_id or ""),
+            sources=sources,
+            url=redact_url(cur_url),
+            title=redact_text(cur_title),
+            previous_title=redact_text(prev_title),
+            digest_changed=(bool(prev_digest) and cur_digest != prev_digest) or ("dom_digest" in sources),
+            occurred_at_utc=ensure_utc(self._clock.now()).isoformat(),
+            details=details,
+        )
+
     async def _drain_dispatch(self) -> None:
         while self._running:
-            if not self._pending_sources:
+            next_item = self._pop_next_dispatch_item()
+            if next_item is None:
                 if not self._recheck_needed:
                     return
                 self._recheck_needed = False
@@ -341,34 +471,8 @@ class PageChangeWatcher:
                 return
 
             await enforce_control_gate(self._control_gate, profile=self._profile, command="watch")
-
-            sources = sorted(self._pending_sources)
-            details = dict(self._pending_details)
-            self._pending_sources.clear()
-            self._pending_details.clear()
             self._recheck_needed = False
-
-            prev_title, prev_digest = self._baseline_title, self._baseline_digest
-            snap = await self._sample_page_digest()
-            cur_url = str(snap.get("url") or self._baseline_url) if snap else self._baseline_url
-            cur_title = str(snap.get("title") or self._baseline_title) if snap else self._baseline_title
-            cur_digest = str(snap.get("digest") or self._baseline_digest) if snap else self._baseline_digest
-
-            self._baseline_url, self._baseline_title, self._baseline_digest = cur_url, cur_title, cur_digest
-            self._observed_title, self._observed_digest = cur_title, cur_digest
-
-            event = WatchEvent(
-                event_id=uuid4().hex[:12],
-                profile=self._profile,
-                cdp_port=self._cdp_port,
-                sources=sources,
-                url=redact_url(cur_url),
-                title=redact_text(cur_title),
-                previous_title=redact_text(prev_title),
-                digest_changed=(bool(prev_digest) and cur_digest != prev_digest) or ("dom_digest" in sources),
-                occurred_at_utc=ensure_utc(self._clock.now()).isoformat(),
-                details=details,
-            )
+            event = await self._build_change_event(*next_item)
 
             self._last_emitted_mono = float(self._clock.monotonic())
             self._events_emitted += 1
@@ -391,16 +495,25 @@ class PageChangeWatcher:
     def _handle_ws_frame_event(self, params: dict[str, Any]) -> None:
         rid = str(params.get("requestId") or "")
         url = self._ws_urls.get(rid, "")
-        if self._url_contains and self._url_contains not in url:
-            return
         resp = params.get("response") if isinstance(params.get("response"), dict) else {}
         opcode = resp.get("opcode")
         if opcode is not None and opcode not in {1, 2}:
             return
         payload_data = resp.get("payloadData")
-        byte_len = len(payload_data.encode("utf-8", errors="ignore")) if isinstance(payload_data, str) else 0
+        payload_text = payload_data if isinstance(payload_data, str) else ""
+        byte_len = len(payload_text.encode("utf-8", errors="ignore"))
         if self._min_bytes > 0 and byte_len < self._min_bytes:
             return
+        if not matches_ws_frame_filters(
+            url=url,
+            url_contains=self._url_contains,
+            ws_url_contains=self._ws_url_contains,
+            payload_text=payload_text,
+            payload_contains=self._payload_contains,
+            payload_exclude=self._payload_exclude,
+        ):
+            return
+        # Security invariant: NEVER emit raw WebSocket payload text into WatchEvent or logs.
         self._schedule_signal("network", {"kind": "ws_frame", "bytes": byte_len})
 
     def _handle_http_finished_event(self, params: dict[str, Any]) -> None:
@@ -434,12 +547,19 @@ class PageChangeWatcher:
             self._http_urls.pop(str(params.get("requestId") or ""), None)
 
     async def process_cdp_event(self, ev: dict[str, Any]) -> None:
-        """Inspect a single raw CDP event for `nav` or generic `network` changes."""
+        """Inspect a single raw CDP event for `nav`, `network`, or tab/transport health changes."""
         method = str(ev.get("method") or "")
         params = ev.get("params") or {}
         if method == "__oone_transport_disconnected__":
             reason = str(params.get("reason") if isinstance(params, dict) else "") or "CDP WebSocket disconnected"
+            await self._emit_health_event("cdp_disconnected", {"reason": redact_text(reason[:160])})
             raise BrowserConnectionError(reason, code=ErrorCode.CDP_CONNECTION_FAILED)
+        if method == "Target.targetDestroyed" and isinstance(params, dict):
+            destroyed_id = str(params.get("targetId") or "")
+            if destroyed_id and destroyed_id == str(self._session.tab_id or ""):
+                await self._emit_health_event("tab_closed", {"target_id": destroyed_id})
+                raise TargetNotFoundError(f"Watched tab was closed: {destroyed_id}", details={"target_id": destroyed_id})
+            return
         if not self._session.sid or ev.get("sessionId") != self._session.sid:
             return
         if not isinstance(params, dict):
@@ -456,38 +576,89 @@ class PageChangeWatcher:
         if "network" in self._modes:
             self._handle_network_cdp_event(method, params)
 
+    async def _maybe_send_keep_alive(self) -> None:
+        if not self._keep_alive or not self._session.tab_id:
+            return
+        now_mono = float(self._clock.monotonic())
+        if (now_mono - self._last_keepalive_mono) < self._keep_alive_interval_seconds:
+            return
+        self._last_keepalive_mono = now_mono
+        try:
+            await self._session.send("Target.getTargetInfo", {"targetId": self._session.tab_id}, timeout=2.0)
+        except OoneBrowserError as exc:
+            msg = str(exc).lower()
+            if "no target" in msg or exc.code == ErrorCode.TAB_NOT_FOUND:
+                await self._emit_health_event("tab_closed", {"target_id": str(self._session.tab_id or "")})
+                raise TargetNotFoundError(
+                    f"Watched tab no longer exists: {self._session.tab_id}",
+                    details={"target_id": str(self._session.tab_id or "")},
+                ) from exc
+            if exc.code == ErrorCode.CDP_CONNECTION_FAILED:
+                await self._emit_health_event("cdp_disconnected", {"reason": redact_text(str(exc)[:160])})
+                raise
+
+    async def _check_health_signals(self, snap: dict[str, Any]) -> None:
+        if not self._detect_health:
+            return
+        issues = detect_generic_health_signals(snap, baseline_was_auth=self._baseline_is_auth)
+        active_now = {kind for kind, _ in issues}
+        for kind, info in issues:
+            if kind not in self._active_health_states:
+                self._active_health_states.add(kind)
+                await self._emit_health_event(kind, info)
+        self._active_health_states.intersection_update(active_now)
+
+    def _check_title_signal(self, cur_title: str) -> bool:
+        if "title" not in self._modes:
+            return False
+        if self._title_regex is not None:
+            cur_match = extract_title_match(self._title_regex, cur_title)
+            if cur_match != self._observed_title_match:
+                prev_match = self._observed_title_match
+                self._observed_title_match = cur_match
+                self._observed_title = cur_title
+                if cur_match is not None:
+                    self._schedule_signal(
+                        "title",
+                        {
+                            "title_match": redact_text(cur_match[:80]),
+                            "previous_title_match": redact_text((prev_match or "")[:80]),
+                        },
+                    )
+                    return True
+            return False
+        if cur_title != self._observed_title:
+            self._observed_title = cur_title
+            self._schedule_signal("title")
+            return True
+        return False
+
     async def poll_once(self) -> bool:
-        """Run one lightweight digest/title check, auto-rebaselining right after quiet windows."""
+        """Run one lightweight digest/title/health check, auto-rebaselining right after quiet windows."""
         await enforce_control_gate(self._control_gate, profile=self._profile, command="watch")
         if not self._session.is_connected:
-            raise BrowserConnectionError(
-                "CDP session disconnected while watching.",
-                code=ErrorCode.CDP_CONNECTION_FAILED,
-            )
+            await self._emit_health_event("cdp_disconnected", {"reason": "CDP session disconnected"})
+            raise BrowserConnectionError("CDP session disconnected while watching.", code=ErrorCode.CDP_CONNECTION_FAILED)
+        await self._maybe_send_keep_alive()
         if self._is_suppressed():
             self._was_suppressed = True
             return False
-
-        # Critical anti-self-excitation: re-anchor baseline as soon as suppression ends.
         if self._was_suppressed:
             self._was_suppressed = False
             await self.refresh_baseline()
             return False
-
-        if "title" not in self._modes and "dom_digest" not in self._modes:
+        if "title" not in self._modes and "dom_digest" not in self._modes and not self._detect_health:
             return False
 
         snap = await self._sample_page_digest()
         if snap is None:
             return False
 
+        await self._check_health_signals(snap)
         cur_title = str(snap.get("title") or "")
         cur_digest = str(snap.get("digest") or "")
-        triggered = False
-        if "title" in self._modes and cur_title != self._observed_title:
-            self._observed_title = cur_title
-            self._schedule_signal("title")
-            triggered = True
+        triggered = self._check_title_signal(cur_title)
+
         if "dom_digest" in self._modes and self._observed_digest and cur_digest != self._observed_digest:
             self._observed_digest = cur_digest
             self._schedule_signal("dom_digest", {"text_len": int(snap.get("text_len") or 0)})
@@ -558,6 +729,7 @@ class PageChangeWatcher:
         self._max_events = max_events
         self._running = True
         self._dispatch_error = None
+        self._disconnect_notified = False
         self._stop_event.clear()
 
         queue, unsub = self._session.subscribe_events()

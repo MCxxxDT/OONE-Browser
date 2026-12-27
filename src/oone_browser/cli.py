@@ -160,14 +160,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser("watch", parents=[sub_common], help="Zero-LLM generic page state change watcher")
     p_watch.add_argument("--modes", default="nav,title,dom_digest", help="Comma-separated modes")
+    p_watch.add_argument("--tab", dest="target_id", default=None, help="Lock watcher to a specific tab target_id")
+    p_watch.add_argument("--url-pattern", default=None, help="Lock watcher to first open tab matching URL substring/glob")
+    p_watch.add_argument("--region", default=None, help="Scoped CSS viewport clip x,y,w,h for dom_digest")
+    p_watch.add_argument("--selector", default="", help="Scoped CSS selector for dom_digest")
+    p_watch.add_argument("--title-regex", default=None, help="Only trigger title events when regex match changes")
     p_watch.add_argument("--url-contains", default="", help="Optional generic URL substring filter for network mode")
+    p_watch.add_argument("--ws-url-contains", default="", help="Optional WebSocket URL substring filter for network mode")
+    p_watch.add_argument("--payload-contains", action="append", default=None, help="Repeatable WS payload inclusion filter (matched in memory only)")
+    p_watch.add_argument("--payload-exclude", action="append", default=None, help="Repeatable WS payload exclusion filter (e.g. heartbeat)")
     p_watch.add_argument("--min-bytes", type=int, default=64, help="Min payload bytes for network mode")
+    p_watch.add_argument("--include-region-diff", action="store_true", help="Include redacted diff excerpt (requires --region or --selector)")
+    p_watch.add_argument("--overflow", choices=["coalesce", "queue"], default="coalesce", help="Callback overflow strategy")
+    p_watch.add_argument("--max-queue-size", type=int, default=32, help="Bounded queue size when --overflow queue")
+    p_watch.add_argument("--keep-alive", action="store_true", help="Enable periodic gentle tab liveness probes")
+    p_watch.add_argument("--keep-alive-interval", type=float, default=45.0, help="Keep-alive probe interval in seconds")
+    p_watch.add_argument("--auto-reconnect", action="store_true", help="Automatically reconnect after CDP disconnects")
+    p_watch.add_argument("--reconnect-backoff", type=float, default=2.0, help="Base reconnect backoff seconds")
+    p_watch.add_argument("--max-reconnect-attempts", type=int, default=0, help="Max reconnect attempts (0=unlimited)")
     p_watch.add_argument("--debounce", type=float, default=1.5)
     p_watch.add_argument("--min-interval", type=float, default=5.0)
     p_watch.add_argument("--poll-interval", type=float, default=2.0)
     p_watch.add_argument("--quiet-tail", type=float, default=2.0)
     p_watch.add_argument("--exec", dest="exec_cmd", default=None, help="External callback command string")
     p_watch.add_argument("--exec-json", default=None, help="External callback JSON argv array")
+    p_watch.add_argument("--on-health-exec", dest="on_health_exec_cmd", default=None, help="External callback command for health events")
+    p_watch.add_argument("--on-health-exec-json", default=None, help="External callback JSON argv array for health events")
     p_watch.add_argument("--callback-timeout", type=float, default=120.0)
     p_watch.add_argument("--no-suppress-during-callback", action="store_true")
     p_watch.add_argument("--once", action="store_true", help="Exit after first detected change event")
@@ -446,13 +464,34 @@ async def _execute_cli_only_command(
                 stream.write(ev.model_dump_json() + "\n")
                 stream.flush()
 
+        def _emit_health_ndjson(ev: Any) -> None:
+            if not args.on_health_exec_cmd and not args.on_health_exec_json:
+                stream.write(ev.model_dump_json() + "\n")
+                stream.flush()
+
         resp = await get_service().watch(
             profile=args.profile,
             cdp_http=args.cdp_http,
             port=args.port,
+            target_id=args.target_id,
+            url_pattern=args.url_pattern,
             modes=args.modes,
+            region=args.region,
+            selector=args.selector,
+            title_regex=args.title_regex,
             url_contains=args.url_contains,
+            ws_url_contains=args.ws_url_contains,
+            payload_contains=args.payload_contains,
+            payload_exclude=args.payload_exclude,
             min_bytes=args.min_bytes,
+            include_region_diff=args.include_region_diff,
+            overflow=args.overflow,
+            max_queue_size=args.max_queue_size,
+            keep_alive=args.keep_alive,
+            keep_alive_interval_seconds=args.keep_alive_interval,
+            auto_reconnect=args.auto_reconnect,
+            reconnect_backoff_seconds=args.reconnect_backoff,
+            max_reconnect_attempts=args.max_reconnect_attempts,
             debounce_seconds=args.debounce,
             min_interval_seconds=args.min_interval,
             poll_interval_seconds=args.poll_interval,
@@ -460,10 +499,13 @@ async def _execute_cli_only_command(
             suppress_during_callback=not args.no_suppress_during_callback,
             exec_cmd=args.exec_cmd,
             exec_json=args.exec_json,
+            on_health_exec_cmd=args.on_health_exec_cmd,
+            on_health_exec_json=args.on_health_exec_json,
             callback_timeout=args.callback_timeout,
             once=args.once,
             max_events=args.max_events,
             on_event=_emit_ndjson,
+            on_health_event=_emit_health_ndjson,
         )
         return resp, _exit_code_for_response(resp)
 

@@ -178,6 +178,8 @@ _READ_TEXT_JS_TEMPLATE = r"""
   };
 
   const lines = [];
+  const puaSpans = [];
+  const PUA_RE = /[\uE000-\uF8FF]/;
   let curLine = [];
   let totalChars = 0;
   let truncated = false;
@@ -248,20 +250,30 @@ _READ_TEXT_JS_TEMPLATE = r"""
         const txt = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
         if (txt) {
           let keep = FULL_PAGE && !REGION;
-          if (!keep) {
-            const pel = node.parentElement;
+          let measuredRc = null;
+          const pel = node.parentElement;
+          const hasPua = PUA_RE.test(txt);
+          if (!keep || hasPua) {
             try {
               range.selectNodeContents(node);
               const rawRc = range.getBoundingClientRect();
-              const visRc = intersectWithClip(rawRc, pel);
-              keep = visRc ? (intersects(visRc) && (!pel || !isCoveredByOverlay(pel, visRc))) : false;
+              measuredRc = intersectWithClip(rawRc, pel);
             } catch (_e) {
-              const visRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel) : null;
-              keep = visRc ? (intersects(visRc) && (!pel || !isCoveredByOverlay(pel, visRc))) : false;
+              measuredRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel) : null;
+            }
+            if (!keep) {
+              keep = measuredRc ? (intersects(measuredRc) && (!pel || !isCoveredByOverlay(pel, measuredRc))) : false;
             }
           }
           if (keep) {
             curLine.push(txt);
+            if (hasPua && measuredRc && measuredRc.width > 0 && measuredRc.height > 0 && puaSpans.length < 30) {
+              const x1 = Math.max(0, Math.floor(measuredRc.left));
+              const y1 = Math.max(0, Math.floor(measuredRc.top));
+              const w = Math.max(1, Math.ceil(measuredRc.right) - x1);
+              const h = Math.max(1, Math.ceil(measuredRc.bottom) - y1);
+              puaSpans.push({ raw_text: txt.slice(0, 60), bbox: [x1, y1, w, h] });
+            }
             if (totalChars + curLine.join(' ').length >= MAX_CHARS) {
               flushLine();
             }
@@ -283,6 +295,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
     scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
     scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
     text: lines.join('\n'),
+    pua_spans: puaSpans,
     truncated: truncated,
   });
 })()
@@ -301,6 +314,31 @@ def _normalize_patterns(raw: str | list[str] | None) -> list[str]:
         if clean:
             out.append(clean)
     return out
+
+
+def _sanitize_pua_spans(raw_spans: Any, *, redact: bool) -> list[dict[str, Any]]:
+    if not isinstance(raw_spans, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_spans:
+        if not isinstance(item, dict):
+            continue
+        raw_txt = str(item.get("raw_text") or "").strip()[:60]
+        if redact and raw_txt:
+            raw_txt = redact_text(raw_txt)
+        bbox = item.get("bbox")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            continue
+        try:
+            x, y, w, h = (int(round(float(v))) for v in bbox)
+        except (TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        cleaned.append({"raw_text": raw_txt, "bbox": [max(0, x), max(0, y), w, h]})
+        if len(cleaned) >= 30:
+            break
+    return cleaned
 
 
 def _text_matches(haystack: str, needle: str, *, case_sensitive: bool) -> bool:
@@ -350,6 +388,8 @@ async def read_page_text(
     title_clean = redact_text(str(parsed.get("title") or ""))
     ready_state = str(parsed.get("ready_state") or "")
     pua_info = detect_pua_font_obfuscation(text_val)
+    pua_spans = _sanitize_pua_spans(parsed.get("pua_spans"), redact=redact)
+    has_pua = bool(pua_info["detected"] or pua_spans)
 
     result: dict[str, Any] = {
         "target_id": str(session.tab_id or ""),
@@ -367,14 +407,15 @@ async def read_page_text(
         "scroll_y": float(parsed.get("scroll_y") or 0.0),
         "char_count": len(text_val),
         "truncated": bool(parsed.get("truncated")),
-        "font_obfuscation_detected": bool(pua_info["detected"]),
+        "font_obfuscation_detected": has_pua,
         "text": text_val,
     }
-    if pua_info["detected"]:
-        result["pua_char_count"] = int(pua_info["count"])
+    if has_pua:
+        result["pua_char_count"] = int(pua_info["count"]) if pua_info["detected"] else len(pua_spans)
         result["pua_samples"] = list(pua_info["samples"])
+        result["pua_spans"] = pua_spans
         result["font_obfuscation_hint"] = (
-            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip to read numeric values visually."
+            "Detected custom WebFont Private-Use-Area glyphs; use targeted screenshot --clip on `pua_spans[*].bbox` to read numeric values visually."
         )
     return result
 
