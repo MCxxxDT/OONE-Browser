@@ -23,6 +23,7 @@ from ..state_store import ProfileStateStore
 from .protocol import (
     DoubleEscapeDetector,
     OverlayVisibilityLease,
+    get_pid_start_time,
     remove_overlay_info,
     resolve_overlay_hold_seconds,
     write_overlay_info,
@@ -739,6 +740,7 @@ class WindowsOverlayApp:
             {
                 "profile": self._profile,
                 "pid": os.getpid(),
+                "pid_start_time": get_pid_start_time(os.getpid()),
                 "backend": "windows_win32",
                 "udp_port": self._udp_port,
                 "cdp_port": self._cdp_port,

@@ -11,6 +11,7 @@ from .linux_backend import LinuxNoopOverlayBackend
 from .macos_backend import MacOSAppKitOverlayBackend
 from .protocol import (
     DEFAULT_ACTION_LABELS,
+    acquire_overlay_start_lock,
     ping_overlay_udp,
     probe_overlay_udp,
     read_overlay_info,
@@ -99,20 +100,21 @@ class OverlayManager:
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 4.0,
     ) -> dict[str, Any]:
-        existing = ping_overlay_udp(self._paths, profile, timeout=0.4)
-        if existing is not None:
-            if target_pids:
-                self.notify_target(profile, target_pids)
-            return {**existing, "started_new": False}
+        with acquire_overlay_start_lock(self._paths, profile, timeout=max(4.0, float(wait_timeout) + 2.0)):
+            existing = ping_overlay_udp(self._paths, profile, timeout=0.4)
+            if existing is not None:
+                if target_pids:
+                    self.notify_target(profile, target_pids)
+                return {**existing, "started_new": False}
 
-        return self._backend.launch(
-            paths=self._paths,
-            profile=profile,
-            cdp_port=cdp_port,
-            target_pids=target_pids,
-            auto_takeover_on_click=auto_takeover_on_click,
-            wait_timeout=wait_timeout,
-        )
+            return self._backend.launch(
+                paths=self._paths,
+                profile=profile,
+                cdp_port=cdp_port,
+                target_pids=target_pids,
+                auto_takeover_on_click=auto_takeover_on_click,
+                wait_timeout=wait_timeout,
+            )
 
     def stop(self, profile: str = "default") -> dict[str, Any]:
         return stop_overlay_udp(self._paths, profile)

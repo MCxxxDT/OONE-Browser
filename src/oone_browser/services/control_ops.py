@@ -8,11 +8,17 @@ import time
 from typing import Any
 
 from ..core.window_host import parse_cdp_port
-from ..errors import ControlBlockedError, ErrorCode
+from ..errors import ControlBlockedError, ErrorCode, OoneBrowserError
 from ..hooks import enforce_control_gate
 from ..models import CommandResponse, OwnershipMode, WindowVisibilityState
 from ..overlay import is_auto_overlay_enabled
-from ..overlay.protocol import is_overlay_process_alive
+from ..overlay.protocol import (
+    acquire_overlay_start_lock,
+    is_overlay_process_alive,
+    ping_overlay_udp,
+    read_overlay_info,
+    remove_overlay_info,
+)
 
 
 class ControlServiceMixin:
@@ -53,7 +59,7 @@ class ControlServiceMixin:
         if cdp_port_val <= 0:
             return
 
-        live_info = is_overlay_process_alive(self._paths, profile)
+        live_info = is_overlay_process_alive(self._paths, profile, cleanup_stale=False)
         if live_info is not None:
             if int(live_info.get("cdp_port") or 0) != cdp_port_val:
                 target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
@@ -61,17 +67,38 @@ class ControlServiceMixin:
                     self._overlay.notify_target(profile, target_pids)
             return
 
-        target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
-        if not target_pids:
-            return
-        with suppress(OSError, RuntimeError, ValueError, TypeError):
-            await asyncio.to_thread(
-                self._overlay.start,
-                profile=profile,
-                cdp_port=cdp_port_val,
-                target_pids=target_pids,
-                wait_timeout=2.5,
-            )
+        def _retarget_if_needed(info: dict[str, Any]) -> None:
+            if int(info.get("cdp_port") or 0) != cdp_port_val:
+                retarget_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+                if retarget_pids:
+                    self._overlay.notify_target(profile, retarget_pids)
+
+        def _revive_under_lock() -> None:
+            with acquire_overlay_start_lock(self._paths, profile, timeout=5.0):
+                rechecked = is_overlay_process_alive(self._paths, profile, cleanup_stale=False)
+                if rechecked is not None:
+                    _retarget_if_needed(rechecked)
+                    return
+                stale = read_overlay_info(self._paths, profile)
+                if stale is not None:
+                    live_udp = ping_overlay_udp(self._paths, profile, timeout=0.15)
+                    if live_udp is not None:
+                        _retarget_if_needed(live_udp)
+                        return
+                    tok = str(stale.get("token") or "")
+                    remove_overlay_info(self._paths, profile, expected_token=tok or None)
+                target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
+                if not target_pids:
+                    return
+                self._overlay.start(
+                    profile=profile,
+                    cdp_port=cdp_port_val,
+                    target_pids=target_pids,
+                    wait_timeout=2.5,
+                )
+
+        with suppress(OoneBrowserError, OSError, RuntimeError, ValueError, TypeError):
+            await asyncio.to_thread(_revive_under_lock)
 
     def _push_overlay_viewport(self: Any, profile: str, viewport: Any) -> None:
         if isinstance(viewport, dict):

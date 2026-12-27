@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import secrets
 import socket
+import threading
 import time
 from typing import Any, Literal
 
 from ..paths import BrowserPaths
+
+_OVERLAY_LOCKS_GUARD = threading.Lock()
+_OVERLAY_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_OVERLAY_HELD_LOCKS = threading.local()
 
 OverlayBackendKind = Literal["windows_win32", "macos_appkit", "linux_noop", "custom"]
 
@@ -212,28 +218,136 @@ def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str
         return None
 
 
-def is_overlay_process_alive(paths: BrowserPaths, profile: str = "default") -> dict[str, Any] | None:
-    """Fast (<0.1ms, zero-UDP) liveness check of the recorded overlay helper PID."""
-    info = read_overlay_info(paths, profile)
-    if not info:
-        return None
-    try:
-        pid = int(info.get("pid") or 0)
-    except (TypeError, ValueError):
-        return None
+def get_pid_start_time(pid: int) -> int | None:
+    """Return an O(1) OS-specific process creation/start timestamp token (Windows FILETIME / Linux procfs ticks)."""
     if pid <= 0:
         return None
     if os.name == "nt":
-        from .win32_gdiplus import is_pid_alive_win32
+        from .win32_gdiplus import get_pid_start_time_win32
 
-        return info if is_pid_alive_win32(pid) else None
+        return get_pid_start_time_win32(pid)
+    stat_path = Path(f"/proc/{int(pid)}/stat")
     try:
-        os.kill(pid, 0)
-        return info
-    except PermissionError:
-        return info
+        raw = stat_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) <= 19 or fields[0] in {"Z", "X"}:
+        return None
+    try:
+        val = int(fields[19])
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _is_pid_running_os(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        from .win32_gdiplus import is_pid_alive_win32
+
+        return is_pid_alive_win32(pid)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        # Both ProcessLookupError (dead) and PermissionError (foreign UID) mean it is not our overlay helper.
+        return False
+
+
+def _cleanup_stale_overlay(paths: BrowserPaths, profile: str, info: dict[str, Any], *, enabled: bool) -> None:
+    if enabled:
+        tok = str(info.get("token") or "")
+        remove_overlay_info(paths, profile, expected_token=tok or None)
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def is_overlay_process_alive(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    pid_identity_fn: Any = None,
+    cleanup_stale: bool = True,
+) -> dict[str, Any] | None:
+    """Fast (<0.1ms, zero-UDP) liveness + PID-reuse-safe identity check of the recorded overlay helper."""
+    info = read_overlay_info(paths, profile)
+    if not info:
+        return None
+    pid = _parse_positive_int(info.get("pid"))
+    if pid is None:
+        _cleanup_stale_overlay(paths, profile, info, enabled=cleanup_stale)
+        return None
+
+    recorded_start = _parse_positive_int(info.get("pid_start_time"))
+    if recorded_start is not None:
+        cur_start = get_pid_start_time(pid)
+        if cur_start is not None:
+            if cur_start == recorded_start:
+                return info
+            _cleanup_stale_overlay(paths, profile, info, enabled=cleanup_stale)
+            return None
+        if os.name == "nt":
+            _cleanup_stale_overlay(paths, profile, info, enabled=cleanup_stale)
+            return None
+
+    if not _is_pid_running_os(pid):
+        _cleanup_stale_overlay(paths, profile, info, enabled=cleanup_stale)
+        return None
+
+    from ..core.window_host import verify_pid_matches_overlay
+
+    if not verify_pid_matches_overlay(pid, profile, identity_fn=pid_identity_fn):
+        _cleanup_stale_overlay(paths, profile, info, enabled=cleanup_stale)
+        return None
+    return info
+
+
+@contextmanager
+def acquire_overlay_start_lock(
+    paths: BrowserPaths,
+    profile: str = "default",
+    *,
+    timeout: float = 6.0,
+) -> Iterator[None]:
+    """Re-entrant per-profile in-process + cross-process lock serializing overlay helper launches."""
+    from ..state_store import CrossProcessFileLock
+
+    lock_path = paths.overlay_lock_path(profile)
+    lock_key = str(lock_path.resolve())
+    held: set[str] | None = getattr(_OVERLAY_HELD_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _OVERLAY_HELD_LOCKS.keys = held
+    if lock_key in held:
+        yield
+        return
+
+    with _OVERLAY_LOCKS_GUARD:
+        tlock = _OVERLAY_THREAD_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _OVERLAY_THREAD_LOCKS[lock_key] = tlock
+
+    with tlock:
+        with CrossProcessFileLock(lock_path, timeout=timeout, poll_interval=0.04).acquire_sync():
+            held.add(lock_key)
+            try:
+                yield
+            finally:
+                held.discard(lock_key)
 
 
 def write_overlay_info(paths: BrowserPaths, profile: str, payload: dict[str, Any]) -> Path:

@@ -22,7 +22,12 @@ from oone_browser.file_transfer import (
     wait_for_download_on_session,
 )
 from oone_browser.models import ElementBounds, SnapshotElement
-from oone_browser.overlay.protocol import read_overlay_info, write_overlay_info
+from oone_browser.overlay.protocol import (
+    get_pid_start_time,
+    is_overlay_process_alive,
+    read_overlay_info,
+    write_overlay_info,
+)
 from oone_browser.overlay.windows_backend import WindowsWin32OverlayBackend
 from oone_browser.overlay.windows_overlay import WindowsOverlayApp
 from oone_browser.paths import BrowserPaths
@@ -503,7 +508,14 @@ async def test_agent_control_auto_revives_overlay_on_already_open_browser_and_re
             write_overlay_info(
                 isolated_paths,
                 profile,
-                {"profile": profile, "pid": _os.getpid(), "udp_port": 45678, "cdp_port": cdp_port, "token": "t"},
+                {
+                    "profile": profile,
+                    "pid": _os.getpid(),
+                    "pid_start_time": get_pid_start_time(_os.getpid()),
+                    "udp_port": 45678,
+                    "cdp_port": cdp_port,
+                    "token": "t",
+                },
             )
             return {"running": True, "started_new": True}
 
@@ -636,4 +648,223 @@ def test_viewport_and_notch_layout_locks_to_native_render_rect_and_ignores_fake_
     )
     assert tb2 is None
     assert vp2[1] == 87  # Clean default toolbar height, NOT 960 - 720 = 240!
+
+
+async def test_issue44_reused_unrelated_pid_revives_overlay_and_cleans_stale(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    import os as _os
+
+    cur_pid = _os.getpid()
+    cur_start = get_pid_start_time(cur_pid)
+    start_calls: list[dict[str, Any]] = []
+
+    class _FakeOverlay:
+        def start(self, *, profile: str, cdp_port: int, target_pids: list[int], **_kw: Any) -> dict[str, Any]:
+            start_calls.append({"profile": profile, "cdp_port": cdp_port, "target_pids": list(target_pids)})
+            write_overlay_info(
+                isolated_paths,
+                profile,
+                {
+                    "profile": profile,
+                    "pid": cur_pid,
+                    "pid_start_time": cur_start,
+                    "udp_port": 45679,
+                    "cdp_port": cdp_port,
+                    "token": "fresh-tok",
+                },
+            )
+            return {"running": True, "started_new": True}
+
+        def stop(self, profile: str) -> dict[str, Any]:
+            isolated_paths.overlay_info_path(profile).unlink(missing_ok=True)
+            return {"stopped": True}
+
+        def notify_lease(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_action(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_viewport(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_cursor(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_target(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+    # 1. Stale overlay.json pointing to live unrelated PID (no pid_start_time) -> cleaned & treated as dead.
+    write_overlay_info(
+        isolated_paths,
+        "default",
+        {"profile": "default", "pid": cur_pid, "udp_port": 40001, "cdp_port": 9222, "token": "stale-1"},
+    )
+    assert is_overlay_process_alive(isolated_paths, "default") is None
+    assert not isolated_paths.overlay_info_path("default").exists()
+
+    # 2. Stale overlay.json with mismatched pid_start_time (PID reused) -> cleaned & triggers revive on snapshot().
+    if cur_start is not None:
+        write_overlay_info(
+            isolated_paths,
+            "default",
+            {
+                "profile": "default",
+                "pid": cur_pid,
+                "pid_start_time": cur_start + 999999,
+                "udp_port": 40002,
+                "cdp_port": 9222,
+                "token": "stale-2",
+            },
+        )
+        assert is_overlay_process_alive(isolated_paths, "default") is None
+        assert not isolated_paths.overlay_info_path("default").exists()
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            listening_pids_fn=lambda _p: {24012},
+            probe_ports=(9222,),
+            overlay_manager=_FakeOverlay(),  # type: ignore[arg-type]
+            auto_overlay=True,
+        )
+        assert (await svc.start()).ok is True
+        start_calls.clear()
+
+        # Plant stale overlay.json pointing to live unrelated PID right before a control command.
+        write_overlay_info(
+            isolated_paths,
+            "default",
+            {
+                "profile": "default",
+                "pid": cur_pid,
+                "pid_start_time": (cur_start + 777) if cur_start is not None else None,
+                "udp_port": 40003,
+                "cdp_port": 9222,
+                "token": "stale-3",
+            },
+        )
+        assert (await svc.snapshot()).ok is True
+        assert len(start_calls) == 1
+        live = read_overlay_info(isolated_paths, "default")
+        assert live is not None and live.get("token") == "fresh-tok"
+
+        # Fast path with matching pid_start_time avoids re-spawning.
+        start_calls.clear()
+        if cur_start is not None:
+            assert (await svc.read()).ok is True
+            assert start_calls == []
+
+
+async def test_issue44_concurrent_revive_and_manager_start_launch_only_once(
+    isolated_paths: BrowserPaths,
+    fake_clock,
+    cdp_hub,
+    fake_browser,
+) -> None:
+    import concurrent.futures
+    import os as _os
+    import time as _time
+
+    from oone_browser.overlay.manager import OverlayManager
+
+    cur_pid = _os.getpid()
+    cur_start = get_pid_start_time(cur_pid)
+    start_calls = 0
+
+    class _SlowFakeOverlay:
+        def start(self, *, profile: str, cdp_port: int, target_pids: list[int], **_kw: Any) -> dict[str, Any]:
+            nonlocal start_calls
+            start_calls += 1
+            _time.sleep(0.12)
+            write_overlay_info(
+                isolated_paths,
+                profile,
+                {
+                    "profile": profile,
+                    "pid": cur_pid,
+                    "pid_start_time": cur_start,
+                    "udp_port": 45680,
+                    "cdp_port": cdp_port,
+                    "token": f"tok-{start_calls}",
+                },
+            )
+            return {"running": True, "started_new": True}
+
+        def stop(self, _p: str) -> dict[str, Any]:
+            return {"stopped": True}
+
+        def notify_lease(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_action(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_viewport(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_cursor(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def notify_target(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+    # 1. Two concurrent control commands on dead overlay must serialize revive and call start() once.
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            listening_pids_fn=lambda _p: {24012},
+            probe_ports=(9222,),
+            overlay_manager=_SlowFakeOverlay(),  # type: ignore[arg-type]
+            auto_overlay=True,
+        )
+        assert (await svc.start()).ok is True
+        start_calls = 0
+        isolated_paths.overlay_info_path("default").unlink(missing_ok=True)
+
+        # On OSes where get_pid_start_time() is None (e.g. macOS), stub verify_pid_matches_overlay so
+        # the second concurrent caller sees the freshly written PID as alive after lock release.
+        with patch("oone_browser.core.window_host.verify_pid_matches_overlay", return_value=True):
+            r1, r2 = await asyncio.gather(svc.snapshot(), svc.read())
+        assert r1.ok is True and r2.ok is True
+        assert start_calls == 1
+
+    # 2. Direct concurrent OverlayManager.start() calls also serialize via overlay.lock.
+    launch_calls = 0
+    is_live = False
+
+    class _SlowBackend:
+        backend_name = "stub"
+
+        def capabilities(self) -> dict[str, Any]:
+            return {"backend": "stub", "supported": True}
+
+        def launch(self, **_kw: Any) -> dict[str, Any]:
+            nonlocal launch_calls, is_live
+            launch_calls += 1
+            _time.sleep(0.12)
+            is_live = True
+            return {"running": True, "started_new": True}
+
+    mgr = OverlayManager(isolated_paths, backend=_SlowBackend())  # type: ignore[arg-type]
+    with patch(
+        "oone_browser.overlay.manager.ping_overlay_udp",
+        side_effect=lambda *_a, **_kw: ({"running": True, "pid": cur_pid} if is_live else None),
+    ):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(mgr.start, profile="default", cdp_port=9222, target_pids=[24012])
+            f2 = pool.submit(mgr.start, profile="default", cdp_port=9222, target_pids=[24012])
+            res1, res2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+    assert launch_calls == 1
+    assert sorted([bool(res1["started_new"]), bool(res2["started_new"])]) == [False, True]
 

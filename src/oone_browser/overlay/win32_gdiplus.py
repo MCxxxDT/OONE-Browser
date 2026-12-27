@@ -173,6 +173,44 @@ def is_pid_alive_win32(pid: int) -> bool:
         kernel32.CloseHandle(h)
 
 
+def get_pid_start_time_win32(pid: int) -> int | None:
+    """Return a live Windows process's 64-bit FILETIME creation timestamp via GetProcessTimes (O(1))."""
+    if pid <= 0 or os.name != "nt" or wintypes is None:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    h = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(h, ctypes.byref(code)) or int(code.value) != 259:
+            return None
+        ct = wintypes.FILETIME()
+        et = wintypes.FILETIME()
+        kt = wintypes.FILETIME()
+        ut = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+            return None
+        val = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+        return val if val > 0 else None
+    finally:
+        kernel32.CloseHandle(h)
+
+
 class Win32GdiPlusApi:
     """Strongly-typed 64-bit safe ctypes bindings for Win32 + GDI+ layered rendering."""
 

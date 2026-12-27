@@ -140,6 +140,30 @@ class CrossProcessFileLock:
             with suppress(OSError):
                 os.close(fd)
 
+    @contextmanager
+    def acquire_sync(self) -> Iterator[None]:
+        fd = self._open_lock_fd()
+        acquired = False
+        deadline = self._clock.monotonic() + self._timeout
+        wall_deadline = time.monotonic() + self._timeout
+        try:
+            while True:
+                if self._try_acquire_fd(fd):
+                    acquired = True
+                    break
+                if self._clock.monotonic() >= deadline or time.monotonic() >= wall_deadline:
+                    raise LockTimeoutError(
+                        f"Timed out waiting for profile execution lock: {self._path.name}",
+                        details={"lock_path": str(self._path), "timeout_seconds": self._timeout},
+                    )
+                time.sleep(self._poll_interval)
+            yield
+        finally:
+            if acquired:
+                self._release_fd(fd)
+            with suppress(OSError):
+                os.close(fd)
+
 
 class ProfileStateStore:
     """SQLite WAL store persisting session binding, cursor continuity, pacing, and quiet leases."""

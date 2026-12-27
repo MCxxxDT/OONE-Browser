@@ -96,6 +96,9 @@ class BrowserPaths:
     def overlay_info_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "overlay.json"
 
+    def overlay_lock_path(self, profile: str = "default") -> Path:
+        return self.profile_dir(profile) / "overlay.lock"
+
     def recording_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / "recording.json"
 
