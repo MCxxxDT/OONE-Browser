@@ -14,8 +14,9 @@ Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a C
 ## Why OONE
 
 - **Your browser, your login state.** No new browser to adopt, no profile migration, no `--enable-automation` flag (`navigator.webdriver === false`), no crash-restore bubbles.
-- **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — glowing border, agent cursor, control capsule (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page and is excluded from screen capture so vision models don't see themselves (Linux currently degrades gracefully without a native OS overlay while keeping full CLI/MCP/CDP/daemon functionality). Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
-- **Compact & incremental semantic snapshots.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel`, zero `Runtime.enable`, isolated-world execution. `@eN` refs with bounding boxes, page-generation fence, credential/URL redaction, and **`snapshot --since <snapshot_id|last>`** incremental delta mode that keeps `@eN` refs stable across SPA updates (cutting 72-element follow-up observations to ~356 tokens, -69% vs compact / -94% vs verbose). `read` extracts visible text in milliseconds instead of screenshot-and-OCR loops.
+- **Native takeover, zero DOM injection.** A Windows/macOS overlay at the OS window layer — exact viewport-docked glowing border, agent cursor, top-center control notch (Take over / Hand back / Stop) — that never injects scripts or DOM nodes into the page (visible in OS screenshots by default for debugging; opt-in capture exclusion via `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1`; Linux degrades gracefully without a native OS overlay while keeping full CLI/MCP/CDP/daemon functionality). Click the page or double-tap `Esc`: the agent pauses immediately and waits silently at **zero token cost**; hand back and it re-checks the page before resuming.
+- **Compact & incremental semantic snapshots + PUA span crops.** Pure CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` plus isolated-world DOM supplement, zero `Runtime.enable`, per-tab snapshot cache (`--tab` / `tab close`), transparent watermark piercing, and **`snapshot --since <snapshot_id|last>`** incremental delta mode with cross-pane ref stability and visible-content diffing. `read` extracts visible text in milliseconds (traversing same-origin iframes / open Shadow DOM, filtering hidden carousels) and returns exact `pua_spans[*].bbox` crop coordinates when sites use custom anti-scrape WebFont glyphs.
+- **7×24 background `watch`.** Lock watchers onto background tabs (`--tab` / `--url-pattern`), filter noise via `--region` / `--selector` / `--title-regex` or in-memory WebSocket frame filters (zero raw payload echo), emit redacted `--include-region-diff` excerpts, choose `--overflow coalesce|queue`, and enable `--keep-alive`, `--auto-reconnect`, and `--on-health-exec` alerts.
 - **Deterministic replay with a gate.** `recipe` replays frequent flows at **0 tokens** using semantic anchors and parameters, with strict start-URL/anchor preconditions. Before an irreversible step (submit, pay, delete) it **stops and waits for you**. If the site changed, it stops and hands the agent a fresh snapshot to self-heal instead of blindly running the old plan.
 - **Human-paced input.** Natural mouse trajectories, typing cadence with breathing pauses, anti-multi-window and non-click new-tab guards (`NEW_TAB_BLOCKED`) to avoid tripping risk controls.
 - **Batch + daemon.** Multi-step `batch` in one process/connection with semantic `match`, `wait_text` and `assert_text`; a lightweight daemon keeps warm CDP sessions so step latency stays low.
@@ -39,7 +40,7 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### Connect as an MCP server (Claude Code / Codex / Cursor)
 
-After installing `oone-browser[mcp]`, paste this into your MCP client config (pass `--toolsets core` to expose the 15 everyday tools and cut schema token overhead by ~47%; omit `--toolsets` for all 37 tools):
+After installing `oone-browser[mcp]`, paste this into your MCP client config (pass `--toolsets core` to expose the everyday core tools and cut schema token overhead significantly; omit `--toolsets` for all 39 unified tools):
 
 ```json
 {
@@ -122,7 +123,7 @@ Rather than subjective star ratings, all OONE figures below come from our reprod
 | :--- | :--- | :--- |
 | **Anti-detection surface** | Stock browser (`--attach`), zero `--enable-automation`, static + runtime zero `Runtime.enable`/`Console.enable`/`Log.enable`/`Debugger.enable`, isolated-world eval, human-paced input & `NEW_TAB_BLOCKED` | Designed for personal-account co-piloting, not bulk scraping (no residential proxy rotation or CAPTCHA solvers) |
 | **Action accuracy** | Visual-order AX snapshot, disabled & occlusion hit-test guards, page-generation fence, post-input value-length verification (no secret echo) | Complex canvas/WebGL UIs still require optional `--clip` screenshot inspection |
-| **Token efficiency** | ~4.6 KB compact snapshot (72 controls), **~1.4 KB (~356 tokens) `--since` delta**, `read` text extraction, **0-token** Stage 3 recipes, `--toolsets core` cuts MCP schema overhead by ~47% | Full 37-tool MCP mode exposes more schema tokens unless `--toolsets core` is selected |
+| **Token efficiency** | ~4.6 KB compact snapshot (72 controls), **~1.4 KB (~356 tokens) `--since` delta**, `read` text extraction + `pua_spans` tiny-crop bboxes, **0-token** Stage 3 recipes, `--toolsets core` cuts MCP schema overhead | Full 39-tool MCP mode exposes more schema tokens unless `--toolsets core` is selected |
 | **Latency & overhead** | Warm `daemon` / warm MCP reuses one CDP WS + cached `Page.enable` + cached `main_frame_id` & isolated world; ~55 ms offline snapshot / ~162 ms 3-step batch | Python cold CLI start (~360 ms p50 without `daemon`) is slower than native Rust binaries like `agent-browser` |
 | **Human takeover** | Click-to-stop, foreground double-`Esc`, draggable native capsule (Win/macOS), zero-token `await-resume` wait | Linux currently degrades gracefully without a native OS overlay |
 
@@ -145,7 +146,7 @@ If you need a full DevTools debugger, use Chrome DevTools MCP. If you need paral
 
 ## Status
 
-Actively developed (`v0.11.1`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines, static AST zero-`Runtime.enable` guard) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, built-in multi-tab workspace orchestration, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
+Actively developed (`v0.12.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines, static AST zero-`Runtime.enable` guard) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
 ## License & Trademark
 

@@ -19,13 +19,14 @@
   - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
   - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
 - **省 Token、提速、高准度三合一**：
-  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与零重排并行扫描输出超紧凑 `@eN` 控件列表与精准包围盒，支持 **`--since <snapshot_id|last>` 增量快照**（保持 `@eN` 稳定并仅回传新增/变更/消失控件，72 控件页 SPA 局部变更比紧凑快照再省 ~69%、比全量省 ~94%），附带页面世代栅栏与视口边缘点击自动夹紧；
-  - `read`：零 `Runtime.enable` 毫秒级可见文本速读（支持 `--region x,y,w,h` 指定视口区域或 `--full-page`，自动脱敏），彻底替代为读正文/弹窗/对话内容而反复截屏看图；
-  - `batch`：单进程单连接连续执行多步操作，原生支持**语义 `match` 匹配点击、条件等待 `wait_text`、确定性防错断言 `assert_text` 与批内 `read` 速读**，一轮完成“点→等→核对→输入→确认”闭环，中途遇接管、页面过期或断言失败立即撤单清空剩余队列；
+  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与隔离世界视觉补扫混合输出超紧凑 `@eN` 控件列表与精准包围盒，支持 **`--since <snapshot_id|last>` 增量快照**（跨区稳定防 `@eN` 漂移、感知可见正文变化、自动回退扫描选项变化）、透明防泄密水印穿透与真实弹窗遮罩 `[OVERLAY]` 提示、自定义 WebFont PUA 加密数字精确裁剪框（`pua_spans`），附带按标签分槽隔离缓存与视口边缘点击自动夹紧；
+  - `read`：零 `Runtime.enable` 毫秒级可见文本速读（支持 `--region x,y,w,h` 或 `[x,y,w,h]` 数组与 `--full-page`，穿透同源 `iframe`/open Shadow DOM、自动剔除隐藏 DOM 与水平隐藏轮播并回报 `pua_spans` 与 `loading` 状态），彻底替代为读正文/弹窗/对话内容而反复截屏看图；
+  - `batch`：单进程单连接连续执行多步操作，原生支持**语义 `match` 匹配点击、`hover` 悬停展开菜单、`follow_new_tab` 自动切入新开标签、条件等待 `wait_text`、确定性防错断言 `assert_text` 与批内 `read` 速读**，一轮完成“点→等→核对→输入→确认”闭环，中途遇接管、页面过期或断言失败统一返回顶层 `ok: false` 并立即撤单清空剩余队列；
+  - `watch`：7×24 零 LLM 消耗后台变化监听，支持 `--tab`/`--url-pattern` 多标签锁定并发值守、`--region`/`--selector`/`--title-regex` 局部防误报、WebSocket 帧内存过滤（绝不回显原文）、脱敏变化摘要（`--include-region-diff`）、`--overflow coalesce|queue` 队列策略及 `--keep-alive`/`--auto-reconnect`/`--on-health-exec` 健康告警；
   - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），支持浏览器热连接复用与断连自愈，并采用 Windows 零子进程原生端口探测，显著降低步间延迟并消除控制台闪现；
   - `recipe`：高频固定流程 0 Token 语义配方回放（严格显式调用 + 前置网址/锚点门禁防误用于非固定任务 + 改版自动停手附带最新快照交回 AI 自愈 + 人工接管交回默认转交 AI 复核绝不盲跑旧计划）。
 - **原生零 DOM 注入覆盖层、防自看隐身、一碰即停、前台双击 `Esc` 急停与零 Token 无缝等待**：
-  - Windows（Win32 + GDI+ 双层分层透明窗）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染发光蓝边、随拟人轨迹移动的 Agent 光标与状态标签，以及可拖动的底部暗色毛玻璃控制胶囊（`接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认系统级排除出屏幕采集流防止视觉模型自看误认，Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件（Linux 端当前自动优雅降级，不渲染原生 OS 覆盖层与点击接管，核心 CDP/CLI/MCP/守护功能完整可用）；
+  - Windows（Win32 + GDI+ PARGB 双层分层透明窗，精准 `0px` 贴合浏览器真实视口）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染微光边、随拟人轨迹移动的 Agent 光标与状态标签，以及顶部居中内凹控制胶囊（官方 OONE 标识 + `接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认对系统截屏可见方便复盘（可按需设 `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 排除出系统采集流），Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件（Linux 端当前自动优雅降级，不渲染原生 OS 覆盖层与点击接管，核心 CDP/CLI/MCP/守护功能完整可用）；
   - 物理鼠标点击浏览器页面（一碰即停）、前台受控窗口内 0.8 秒双击 `Esc` 急停或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。
 - **程序目录 100% 只读**：所有运行态状态库（SQLite WAL）、截图与独立浏览器配置目录统一落盘至系统用户数据区（Windows 为 `%LOCALAPPDATA%\oone-browser\`，macOS 为 `~/Library/Application Support/oone-browser/`，Linux 为 `~/.local/share/oone-browser/`，均可通过 `--data-dir` 或 `OONE_BROWSER_DATA_DIR` 覆盖）。
 
@@ -48,7 +49,7 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### MCP 客户端接入（Claude Code / Codex / Cursor）
 
-全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（推荐使用 `--toolsets core` 仅暴露 15 个高频核心工具，比全量 37 工具节省约 47% Schema 词元；需要配方/文件/状态等全部工具时省略 `--toolsets` 或设为 `core,files,control,recipes`）：
+全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（推荐使用 `--toolsets core` 仅暴露高频核心工具，相比全量 39 工具显著节省 Schema 词元；需要配方/文件/状态等全部工具时省略 `--toolsets` 或设为 `core,files,control,recipes`）：
 
 ```json
 {
