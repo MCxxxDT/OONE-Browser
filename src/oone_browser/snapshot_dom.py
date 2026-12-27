@@ -35,22 +35,23 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     + _VISIBILITY_HELPERS_JS
     + r"""
   const inVp = (rc) => rc.right > 0 && rc.bottom > 0 && rc.left < vw && rc.top < vh;
-  const isTopmostInDoc = (doc, el, localRc, dvw, dvh) => {
+  const isTopmostInDoc = (doc, win, el, localRc, dvw, dvh) => {
     if (localRc.right <= 0 || localRc.bottom <= 0 || localRc.left >= dvw || localRc.top >= dvh) return true;
     const cx = Math.max(1, Math.min(dvw - 2, localRc.left + localRc.width / 2));
     const cy = Math.max(1, Math.min(dvh - 2, localRc.top + localRc.height / 2));
-    let top = doc.elementFromPoint(cx, cy);
-    let sd = 0;
-    while (top && top.shadowRoot && typeof top.shadowRoot.elementFromPoint === 'function' && sd < 4) {
-      const inner = top.shadowRoot.elementFromPoint(cx, cy);
-      if (!inner || inner === top) break;
-      top = inner;
-      sd++;
+    const stack = collectElementsAtPoint(doc, cx, cy);
+    if (!stack.length) return true;
+    for (let i = 0; i < stack.length && i < 16; i++) {
+      const top = stack[i];
+      if (!top) continue;
+      if (top === el || el.contains(top) || top.contains(el)) return true;
+      if (isRealVisualBlocker(top, win, dvw, dvh)) return false;
     }
-    if (!top) return true;
-    return top === el || el.contains(top) || top.contains(el);
+    return false;
   };
   const ICON_TOKEN_RE = /(emoji|smile|face|image|img|photo|pic|upload|attach|file|clip|close|dismiss|cancel|add|plus|new|search|find|send|more|menu|setting|gear|phrase|quick|reply|chat|msg|filter|sort|delete|trash|remove|edit|pen|refresh|reload|copy|download|export|calendar|date|help|info|bell|notify|star|heart|like|share|phone|call|wechat|resume|voice|mic|video)/i;
+  const UPLOAD_TEXT_RE = /(?:上传图片|上传主图|上传视频|上传文件|添加图片|点击上传|upload\s*(?:image|photo|file))/i;
+  const SECRET_FIELD_RE = /(?:password|passwd|pwd|secret|token|credential|api[\s_-]?key|密码|口令|密钥)/i;
   const getIconFallbackLabel = (el) => {
     const attrs = ['aria-label', 'title', 'data-tooltip', 'data-title', 'data-tip', 'placeholder', 'data-placeholder', 'aria-placeholder'];
     for (let i = 0; i < attrs.length; i++) {
@@ -83,8 +84,9 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
   const seenEls = new WeakSet();
   let iconCount = 0;
   let overlayDetected = false;
+  const MAX_CLICKABLES = 260;
   const NATIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
-  const PRIORITY_SEL = '[contenteditable="true"], [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="textbox"], [tabindex]:not([tabindex="-1"]), [onclick], input[type="file"], label, button, a, [class*="upload" i], [class*="float" i], [class*="sidebar" i], [class*="affix" i]';
+  const PRIORITY_SEL = '[contenteditable="true"], [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="textbox"], [tabindex]:not([tabindex="-1"]), [onclick], input[type="file"], input:not([type="hidden"]), textarea, select, label, button, a, [class*="upload" i], [class*="float" i], [class*="sidebar" i], [class*="affix" i]';
   const CONTAINER_SEL = 'div, li, article, section';
   const INLINE_SEL = 'span, p, i, svg';
 
@@ -92,31 +94,59 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     const dvw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || vw;
     const dvh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || vh;
 
-    const inspectEl = (el, priority) => {
-      if (!el || seenEls.has(el) || clickables.length >= 160) return;
-      seenEls.add(el);
-      const tag = el.tagName;
-      const isFileInput = tag === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
-      if (isFileInput) {
-        const host = el.closest('label') || el.parentElement;
-        if (host) {
-          if (!seenEls.has(host)) inspectEl(host, true);
-          const kids = host.children || [];
-          for (let ci = 0; ci < Math.min(kids.length, 8); ci++) {
-            const k = kids[ci];
-            if (k && k !== el && !seenEls.has(k)) {
-              const kr = k.getBoundingClientRect();
-              if (kr.width >= 24 && kr.width <= 420 && kr.height >= 24 && kr.height <= 260) {
-                inspectEl(k, true);
+    const pushUploadProxy = (fileEl) => {
+      if (clickables.length >= MAX_CLICKABLES) return;
+      const fr = fileEl.getBoundingClientRect();
+      const host = fileEl.closest('label') || fileEl.parentElement;
+      if (fr.width >= 24 && fr.height >= 24 && fr.width <= 420 && fr.height <= 260) {
+        const screenRc = { left: fr.left + dx, top: fr.top + dy, right: fr.right + dx, bottom: fr.bottom + dy, width: fr.width, height: fr.height };
+        if (INCLUDE_OFFSCREEN || inVp(screenRc)) {
+          let label = host ? fastText(host, win).slice(0, 60) : '';
+          if (!label) label = getIconFallbackLabel(fileEl);
+          if (!label) {
+            const stack = collectElementsAtPoint(doc, fr.left + fr.width / 2, fr.top + fr.height / 2);
+            for (let si = 0; si < stack.length && si < 8; si++) {
+              const cand = stack[si];
+              if (cand && cand !== fileEl) {
+                const ct = fastText(cand, win);
+                if (ct && ct.length <= 60) { label = ct; break; }
               }
             }
           }
+          clickables.push({
+            role: 'button',
+            x: Math.round(screenRc.left * 10) / 10, y: Math.round(screenRc.top * 10) / 10,
+            w: Math.round(screenRc.width * 10) / 10, h: Math.round(screenRc.height * 10) / 10,
+            text: (label || 'upload file').slice(0, 90),
+            disabled: Boolean(fileEl.disabled),
+          });
         }
-        return;
       }
-      if (!isSubFrame && NATIVE_TAGS.has(tag)) {
-        const rawT = fastText(el, win);
-        if (rawT || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return;
+      if (host) {
+        if (!seenEls.has(host)) inspectEl(host, true);
+        const kids = host.children || [];
+        for (let ci = 0; ci < Math.min(kids.length, 10); ci++) {
+          const k = kids[ci];
+          if (k && k !== fileEl && !seenEls.has(k)) {
+            const kr = k.getBoundingClientRect();
+            if (kr.width >= 24 && kr.width <= 420 && kr.height >= 24 && kr.height <= 260) {
+              inspectEl(k, true);
+            }
+          }
+        }
+      }
+    };
+
+    const inspectEl = (el, priority) => {
+      if (!el || seenEls.has(el) || clickables.length >= MAX_CLICKABLES) return;
+      seenEls.add(el);
+      const tag = el.tagName;
+      if (tag === 'OPTION') return;
+      const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
+      if (tag === 'INPUT' && inputType === 'hidden') return;
+      if (tag === 'INPUT' && inputType === 'file') {
+        pushUploadProxy(el);
+        return;
       }
       const rawRc = el.getBoundingClientRect();
       if (rawRc.width < 14 || rawRc.height < 14) return;
@@ -134,17 +164,24 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
 
       const st = win.getComputedStyle(el);
       if (!st || st.pointerEvents === 'none') return;
+      if (isWatermarkLike(el, st, rawRc, dvw, dvh)) return;
       const cursor = st.cursor || '';
       const roleAttr = (el.getAttribute('role') || '').toLowerCase();
       const isCE = el.getAttribute('contenteditable') === 'true' || el.isContentEditable;
       const tabIdx = el.getAttribute('tabindex');
+      const isNativeControl = tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
       const hasFileChild = Boolean(
         (tag === 'LABEL' || tag === 'DIV' || tag === 'SPAN') &&
         rawRc.width <= 420 && rawRc.height <= 260 &&
         el.querySelector && el.querySelector('input[type="file"]')
       );
+      let txt = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') ? '' : fastText(el, win);
+      const isUploadBox = Boolean(
+        !isNativeControl && rawRc.width >= 48 && rawRc.width <= 360 && rawRc.height >= 48 && rawRc.height <= 260 &&
+        txt && txt.length <= 40 && UPLOAD_TEXT_RE.test(txt)
+      );
       const hasInteractiveHint =
-        cursor === 'pointer' || isCE || hasFileChild || (isSubFrame && NATIVE_TAGS.has(tag)) ||
+        isNativeControl || cursor === 'pointer' || isCE || hasFileChild || isUploadBox ||
         ['button', 'tab', 'menuitem', 'option', 'switch', 'checkbox', 'radio', 'textbox'].includes(roleAttr) ||
         (tabIdx !== null && tabIdx !== '-1') || el.hasAttribute('onclick');
 
@@ -154,10 +191,26 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
 
       if (!hasInteractiveHint && !isCardCandidate) return;
 
-      let txt = fastText(el, win);
-      let effectiveRole = isCE ? 'textbox' : (hasFileChild ? 'button' : (roleAttr || (tag === 'A' ? 'link' : (tag === 'BUTTON' ? 'button' : 'clickable'))));
+      let effectiveRole = roleAttr;
+      if (!effectiveRole) {
+        if (isCE || tag === 'TEXTAREA') effectiveRole = 'textbox';
+        else if (tag === 'SELECT') effectiveRole = 'combobox';
+        else if (tag === 'INPUT') {
+          if (inputType === 'checkbox') effectiveRole = 'checkbox';
+          else if (inputType === 'radio') effectiveRole = 'radio';
+          else if (inputType === 'submit' || inputType === 'button' || inputType === 'reset') effectiveRole = 'button';
+          else effectiveRole = 'textbox';
+        } else if (hasFileChild || isUploadBox || tag === 'BUTTON') effectiveRole = 'button';
+        else if (tag === 'A') effectiveRole = 'link';
+        else effectiveRole = 'clickable';
+      }
+
       if (!txt) {
-        if (isCE) {
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          const fl = getIconFallbackLabel(el) || String(el.getAttribute('name') || '').trim();
+          const val = (inputType === 'password' || SECRET_FIELD_RE.test(fl)) ? '' : String(el.value || '').trim().slice(0, 40);
+          txt = fl || val || effectiveRole;
+        } else if (isCE) {
           txt = getIconFallbackLabel(el) || 'rich textbox';
         } else if (hasFileChild) {
           txt = getIconFallbackLabel(el) || 'upload file';
@@ -172,7 +225,7 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       }
 
       if (isCardCandidate && txt.length >= 4 && txt.length <= 220 && cards.length < 90) {
-        if (isTopmostInDoc(doc, el, localRc, dvw, dvh)) {
+        if (isTopmostInDoc(doc, win, el, localRc, dvw, dvh)) {
           cards.push({
             x: Math.round(screenRc.left * 10) / 10, y: Math.round(screenRc.top * 10) / 10,
             w: Math.round(screenRc.width * 10) / 10, h: Math.round(screenRc.height * 10) / 10,
@@ -183,34 +236,31 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       }
 
       if (!hasInteractiveHint) return;
-      const maxH = isCE ? 360 : (hasFileChild ? 260 : 140);
+      const maxH = isCE ? 360 : ((hasFileChild || isUploadBox) ? 260 : 140);
       if (localRc.height > maxH || txt.length > 100) return;
-      if (!isCE && !hasFileChild && el.children.length > 0 && el.querySelectorAll('a, button, input, li').length >= 2) return;
-      if (!isTopmostInDoc(doc, el, localRc, dvw, dvh)) return;
+      if (!isCE && !hasFileChild && !isUploadBox && !isNativeControl && el.children.length > 0 && el.querySelectorAll('a, button, input, li').length >= 2) return;
+      if (!isTopmostInDoc(doc, win, el, localRc, dvw, dvh)) return;
 
       clickables.push({
         role: effectiveRole,
         x: Math.round(screenRc.left * 10) / 10, y: Math.round(screenRc.top * 10) / 10,
         w: Math.round(screenRc.width * 10) / 10, h: Math.round(screenRc.height * 10) / 10,
         text: txt.slice(0, 90),
-        disabled: el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/i.test(String(el.className || '')),
+        disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/i.test(String(el.className || '')),
       });
     };
 
-    // Pass 1: zero-skip scan of explicit interactive controls, upload boxes, and floating sidebars
     const priNodes = rootNode.querySelectorAll(PRIORITY_SEL);
-    for (let i = 0; i < Math.min(priNodes.length, 1600); i++) {
+    for (let i = 0; i < Math.min(priNodes.length, 1800); i++) {
       const node = priNodes[i];
       inspectEl(node, true);
       if (node.shadowRoot) scanRoot(node.shadowRoot, doc, win, dx, dy, isSubFrame);
-      // Scan direct clickable items inside floating/sidebar wrappers so complex dashboards never miss them.
       const cls = typeof node.className === 'string' ? node.className : '';
       if (/(?:float|sidebar|affix|upload)/i.test(cls) && node.children && node.children.length <= 24) {
         const sub = node.querySelectorAll('div, li, a, button, span');
         for (let si = 0; si < Math.min(sub.length, 60); si++) inspectEl(sub[si], true);
       }
     }
-    // Pass 2A: block containers (up to 5000 zero-skip before striding; cheap rect cull before style lookup)
     const boxNodes = rootNode.querySelectorAll(CONTAINER_SEL);
     const boxStep = boxNodes.length > 5000 ? Math.ceil(boxNodes.length / 5000) : 1;
     for (let i = 0; i < boxNodes.length; i += boxStep) {
@@ -218,7 +268,6 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       if (node.shadowRoot) scanRoot(node.shadowRoot, doc, win, dx, dy, isSubFrame);
       inspectEl(node, false);
     }
-    // Pass 2B: inline icons/spans (capped separately so decorative spans never crowd out container buttons)
     const inlineNodes = rootNode.querySelectorAll(INLINE_SEL);
     const inlineStep = inlineNodes.length > 2400 ? Math.ceil(inlineNodes.length / 2400) : 1;
     for (let i = 0; i < inlineNodes.length; i += inlineStep) {
@@ -229,6 +278,7 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
   };
 
   const closeGlyphRe = /^[×✕✖✖️xX]$/;
+  const MODAL_CLASS_RE = /(?:modal|dialog|drawer|popup|popover|tour|guide|layer)/i;
   const scannedClose = new Set();
   const scannedOverlayContainers = new WeakSet();
 
@@ -236,27 +286,24 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     const dvw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || vw;
     const dvh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || vh;
 
-    const tryPushClose = (el, dRect) => {
-      if (!el || scannedClose.has(el) || clickables.length >= 160) return;
-      const r = el.getBoundingClientRect();
-      if (r.width < 16 || r.height < 16 || r.width > 56 || r.height > 56) return;
-      if (r.right < dRect.left + dRect.width * 0.60 || r.top > dRect.top + dRect.height * 0.40) return;
-      const screenR = { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy, width: r.width, height: r.height };
-      if (!inVp(screenR) || !isTopmostInDoc(doc, el, r, dvw, dvh)) return;
-      const st = win.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return;
-      const txt = String(el.textContent || '').trim();
-      const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-      const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
-      if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return;
-      if (txt && !closeGlyphRe.test(txt)) return;
-      if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && el.tagName.toLowerCase() !== 'svg') return;
-      scannedClose.add(el);
-      clickables.push({
-        role: 'button', x: Math.round(screenR.left * 10) / 10, y: Math.round(screenR.top * 10) / 10,
-        w: Math.round(screenR.width * 10) / 10, h: Math.round(screenR.height * 10) / 10,
-        text: 'close (icon)', disabled: false,
-      });
+    const isTopOrBottomBar = (el, r) => {
+      if (!el || !r) return true;
+      const tag = el.tagName;
+      if (tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER') return true;
+      if (r.width >= dvw * 0.80 && r.height <= 120) return true;
+      if (r.top <= 4 && r.height <= 96 && r.width >= dvw * 0.55) return true;
+      return false;
+    };
+
+    const isRealDialogContainer = (el, r, st) => {
+      if (!el || !r || isTopOrBottomBar(el, r)) return false;
+      if (r.width < 160 || r.height < 90) return false;
+      if (isWatermarkLike(el, st, r, dvw, dvh)) return false;
+      const role = String(el.getAttribute('role') || '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog' || el.getAttribute('aria-modal') === 'true') return true;
+      const cls = String(el.id || '') + ' ' + String(typeof el.className === 'string' ? el.className : '');
+      if (MODAL_CLASS_RE.test(cls) && (parseBgAlpha(st.backgroundColor) >= 0.15 || hasBackdropBlur(st))) return true;
+      return parseBgAlpha(st.backgroundColor) >= 0.15 && r.width <= dvw * 0.92 && r.height >= 100 && r.height <= dvh * 0.92;
     };
 
     const hasFullVpOverlayAncestor = (el) => {
@@ -264,8 +311,12 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       for (let k = 0; anc && anc !== doc.body && k < 4; k++) {
         const ast = win.getComputedStyle(anc);
         const ar = anc.getBoundingClientRect();
-        const az = parseInt(ast ? ast.zIndex : '', 10);
-        if (ast && (ast.position === 'fixed' || ast.position === 'absolute') && ar.width >= dvw * 0.85 && ar.height >= dvh * 0.80 && ((!Number.isNaN(az) && az >= 10) || anc.getAttribute('role') === 'presentation')) {
+        if (isBlockingBackdrop(anc, ast, ar, dvw, dvh, win)) {
+          overlayDetected = true;
+          return true;
+        }
+        if (ast && ast.pointerEvents !== 'none' && anc.getAttribute('role') === 'presentation' &&
+            ar.width >= dvw * 0.85 && ar.height >= dvh * 0.80 && !isWatermarkLike(anc, ast, ar, dvw, dvh)) {
           overlayDetected = true;
           return true;
         }
@@ -274,18 +325,48 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       return false;
     };
 
-    const scanOverlayButtons = (container, cr) => {
+    const tryPushClose = (el, dRect) => {
+      if (!el || scannedClose.has(el) || clickables.length >= MAX_CLICKABLES) return false;
+      if (el.closest && el.closest('header, nav')) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.height < 16 || r.width > 56 || r.height > 56) return false;
+      if (r.right < dRect.left + dRect.width * 0.65 || r.top > dRect.top + dRect.height * 0.35) return false;
+      const screenR = { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy, width: r.width, height: r.height };
+      if (!inVp(screenR) || !isTopmostInDoc(doc, win, el, r, dvw, dvh)) return false;
+      const st = win.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
+      if (el.tagName.toLowerCase() === 'svg' && el.parentElement && fastText(el.parentElement, win)) return false;
+      const txt = String(el.textContent || '').trim();
+      const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
+      if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return false;
+      if (txt && !closeGlyphRe.test(txt)) return false;
+      if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && el.tagName.toLowerCase() !== 'svg') return false;
+      scannedClose.add(el);
+      clickables.push({
+        role: 'button', x: Math.round(screenR.left * 10) / 10, y: Math.round(screenR.top * 10) / 10,
+        w: Math.round(screenR.width * 10) / 10, h: Math.round(screenR.height * 10) / 10,
+        text: 'close (icon)', disabled: false,
+      });
+      return true;
+    };
+
+    const scanOverlayButtons = (container, cr, allowCloseIcon) => {
       if (!container || scannedOverlayContainers.has(container)) return;
       scannedOverlayContainers.add(container);
       const btns = container.querySelectorAll('button, [role="button"], a, div, span, svg, [class*="close" i], [class*="btn" i]');
+      let closeAdded = false;
       for (let j = 0; j < Math.min(btns.length, 100); j++) {
         const b = btns[j];
-        tryPushClose(b, cr);
-        if (seenEls.has(b) || clickables.length >= 160) continue;
+        if (allowCloseIcon && !closeAdded && tryPushClose(b, cr)) {
+          closeAdded = true;
+          continue;
+        }
+        if (seenEls.has(b) || clickables.length >= MAX_CLICKABLES) continue;
         const br = b.getBoundingClientRect();
         if (br.width < 24 || br.height < 18 || br.width > 360 || br.height > 72) continue;
         const screenBr = { left: br.left + dx, top: br.top + dy, right: br.right + dx, bottom: br.bottom + dy, width: br.width, height: br.height };
-        if (!inVp(screenBr) || isHiddenTree(b, win) || !isTopmostInDoc(doc, b, br, dvw, dvh)) continue;
+        if (!inVp(screenBr) || isHiddenTree(b, win) || !isTopmostInDoc(doc, win, b, br, dvw, dvh)) continue;
         const bst = win.getComputedStyle(b);
         if (!bst || bst.pointerEvents === 'none') continue;
         if (b.children.length > 0 && b.querySelectorAll('button, a, div, span').length >= 3) continue;
@@ -301,7 +382,6 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       }
     };
 
-    // 1. Explicit semantic dialogs, tours, guides, popovers, and high-z fixed/absolute body portals.
     const explicitOverlays = doc.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="tour" i], [class*="guide" i], [class*="modal" i], [class*="popover" i]'
     );
@@ -312,55 +392,61 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       const screenD = { left: dRect.left + dx, top: dRect.top + dy, right: dRect.right + dx, bottom: dRect.bottom + dy };
       if (!inVp(screenD)) continue;
       const dst = win.getComputedStyle(dlg);
-      const dz = parseInt(dst ? dst.zIndex : '', 10);
-      if (dlg.getAttribute('aria-modal') === 'true' || dlg.getAttribute('role') === 'dialog' || (dst && (dst.position === 'fixed' || dst.position === 'absolute') && (!Number.isNaN(dz) && dz >= 50))) {
-        if (dRect.width >= dvw * 0.80 && dRect.height >= dvh * 0.75) overlayDetected = true;
-        scanOverlayButtons(dlg, dRect);
+      if (!dst || dst.pointerEvents === 'none') continue;
+      const dz = parseInt(dst.zIndex || '', 10);
+      if (isBlockingBackdrop(dlg, dst, dRect, dvw, dvh, win)) overlayDetected = true;
+      if (dlg.getAttribute('aria-modal') === 'true' || dlg.getAttribute('role') === 'dialog' ||
+          ((dst.position === 'fixed' || dst.position === 'absolute') && !Number.isNaN(dz) && dz >= 50 && !isWatermarkLike(dlg, dst, dRect, dvw, dvh))) {
+        scanOverlayButtons(dlg, dRect, isRealDialogContainer(dlg, dRect, dst));
       }
     }
 
-    // 2. Direct children of body with fixed/absolute high-z overlay or full-viewport backdrop.
     const bodyKids = (doc.body && doc.body.children) || [];
     for (let bi = 0; bi < Math.min(bodyKids.length, 60); bi++) {
       const kid = bodyKids[bi];
       if (isHiddenTree(kid, win)) continue;
       const kst = win.getComputedStyle(kid);
-      if (!kst || (kst.position !== 'fixed' && kst.position !== 'absolute')) continue;
+      if (!kst || kst.pointerEvents === 'none' || (kst.position !== 'fixed' && kst.position !== 'absolute')) continue;
       const kz = parseInt(kst.zIndex || '0', 10);
       const kr = kid.getBoundingClientRect();
-      if (kr.width >= dvw * 0.85 && kr.height >= dvh * 0.80 && ((!Number.isNaN(kz) && kz >= 10) || kid.getAttribute('role') === 'presentation')) {
-        overlayDetected = true;
-      }
-      if (!Number.isNaN(kz) && kz >= 50 && kr.width >= 120 && kr.height >= 48) {
-        scanOverlayButtons(kid, kr);
+      if (isBlockingBackdrop(kid, kst, kr, dvw, dvh, win)) overlayDetected = true;
+      if (!Number.isNaN(kz) && kz >= 50 && !isTopOrBottomBar(kid, kr) && !isWatermarkLike(kid, kst, kr, dvw, dvh) && kr.width >= 120 && kr.height >= 48) {
+        scanOverlayButtons(kid, kr, isRealDialogContainer(kid, kr, kst));
       }
     }
 
-    // 3. 3x3 multi-quadrant viewport probe to catch off-center tour/onboarding cards and backdrop-wrapped modals.
     const xs = [dvw * 0.24, dvw * 0.50, dvw * 0.72];
     const ys = [dvh * 0.26, dvh * 0.50, dvh * 0.74];
-    let bestCard = null, bestRect = null;
+    let bestCard = null, bestRect = null, bestSt = null;
     for (let xi = 0; xi < xs.length; xi++) {
       for (let yi = 0; yi < ys.length; yi++) {
-        let cur = doc.elementFromPoint(xs[xi], ys[yi]);
+        const stack = collectElementsAtPoint(doc, xs[xi], ys[yi]);
+        let cur = null;
+        for (let si = 0; si < stack.length && si < 12; si++) {
+          const cand = stack[si];
+          if (!cand || cand === doc.body || cand === doc.documentElement) break;
+          const cst = win.getComputedStyle(cand);
+          if (cst && !isWatermarkLike(cand, cst, cand.getBoundingClientRect(), dvw, dvh)) {
+            cur = cand;
+            break;
+          }
+        }
         for (let depth = 0; cur && cur !== doc.body && depth < 14; depth++) {
           const st = win.getComputedStyle(cur);
           const cr = cur.getBoundingClientRect();
           const az = parseInt(st ? st.zIndex : '', 10);
-          const isDirectOverlay = Boolean(st && (st.position === 'fixed' || st.position === 'absolute'));
-          if (isDirectOverlay && cr.width >= dvw * 0.85 && cr.height >= dvh * 0.80 && ((!Number.isNaN(az) && az >= 10) || cur.getAttribute('role') === 'presentation')) {
-            overlayDetected = true;
-          }
-          if (isDirectOverlay && !Number.isNaN(az) && az >= 50 && cr.width >= 120 && cr.height >= 48) {
-            scanOverlayButtons(cur, cr);
+          const isDirectOverlay = Boolean(st && st.pointerEvents !== 'none' && (st.position === 'fixed' || st.position === 'absolute'));
+          if (isBlockingBackdrop(cur, st, cr, dvw, dvh, win)) overlayDetected = true;
+          if (isDirectOverlay && !Number.isNaN(az) && az >= 50 && !isTopOrBottomBar(cur, cr) && !isWatermarkLike(cur, st, cr, dvw, dvh) && cr.width >= 120 && cr.height >= 48) {
+            scanOverlayButtons(cur, cr, isRealDialogContainer(cur, cr, st));
             break;
           }
           const isCardSize = cr.width >= 200 && cr.width <= dvw * 0.92 && cr.height >= 90 && cr.height <= dvh * 0.92;
           const isCentered = Math.abs((cr.left + cr.width / 2) - dvw / 2) <= dvw * 0.22 && Math.abs((cr.top + cr.height / 2) - dvh / 2) <= dvh * 0.22;
-          if (isCardSize && (isDirectOverlay || hasFullVpOverlayAncestor(cur))) {
+          if (isCardSize && !isTopOrBottomBar(cur, cr) && (isDirectOverlay || hasFullVpOverlayAncestor(cur)) && !isWatermarkLike(cur, st, cr, dvw, dvh)) {
             if (isCentered || cr.width * cr.height >= dvw * dvh * 0.08) {
-              bestCard = cur; bestRect = cr;
-              scanOverlayButtons(cur, cr);
+              bestCard = cur; bestRect = cr; bestSt = st;
+              scanOverlayButtons(cur, cr, isRealDialogContainer(cur, cr, st));
               if (isDirectOverlay) break;
             }
           }
@@ -368,7 +454,7 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
         }
       }
     }
-    if (bestCard && bestRect) scanOverlayButtons(bestCard, bestRect);
+    if (bestCard && bestRect) scanOverlayButtons(bestCard, bestRect, isRealDialogContainer(bestCard, bestRect, bestSt));
   };
 
   if (document.body) {
@@ -376,7 +462,6 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     probeOverlaysInDoc(document, window, 0, 0);
   }
 
-  // Traverse visible same-origin iframes (e.g. embedded chat workbenches & onboarding guides).
   const iframes = document.querySelectorAll('iframe');
   let scannedIframes = 0;
   for (let i = 0; i < iframes.length && scannedIframes < 6; i++) {
@@ -394,7 +479,6 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     } catch (_e) {}
   }
 
-  // Lightweight visible main-content sample for delta content-change detection (no TreeWalker).
   const textParts = [];
   let textLen = 0;
   if (document.body) {
@@ -474,22 +558,36 @@ def _parse_dom_box(item: dict[str, Any], *, min_w: float, min_h: float) -> Eleme
     )
 
 
-def _is_duplicate_of_existing(
+def _find_duplicate_existing(
     elements: list[SnapshotElement],
     cand_bounds: ElementBounds,
     cand_text: str,
-) -> bool:
+) -> SnapshotElement | None:
     low_txt = cand_text.lower()
     for ex in elements:
         dist_center = abs(ex.bounds.center_x - cand_bounds.center_x) + abs(
             ex.bounds.center_y - cand_bounds.center_y
         )
         ov = bounds_overlap_ratio(ex.bounds, cand_bounds)
+        same_size = (
+            abs(ex.bounds.width - cand_bounds.width) <= 6.0
+            and abs(ex.bounds.height - cand_bounds.height) <= 6.0
+        )
+        if same_size and ov >= 0.85 and dist_center <= 8.0:
+            return ex
         if dist_center <= 16.0 or ov >= 0.65:
             ex_txt = f"{ex.name or ''} {ex.description or ''}".strip().lower()
             if not low_txt or not ex_txt or low_txt == ex_txt or low_txt in ex_txt or ex_txt in low_txt:
-                return True
-    return False
+                return ex
+    return None
+
+
+def _is_duplicate_of_existing(
+    elements: list[SnapshotElement],
+    cand_bounds: ElementBounds,
+    cand_text: str,
+) -> bool:
+    return _find_duplicate_existing(elements, cand_bounds, cand_text) is not None
 
 
 async def collect_dom_supplement_info(
@@ -590,7 +688,12 @@ def _append_dom_clickables(
             offscreen += 1
             continue
         txt = redact_text(str(item.get("text") or "").strip())[:100]
-        if not txt or _is_duplicate_of_existing(elements, ib, txt):
+        if not txt:
+            continue
+        dup = _find_duplicate_existing(elements, ib, txt)
+        if dup is not None:
+            if not dup.name:
+                dup.name = txt
             continue
         if txt.isdigit() and ib.width <= 30.0 and ib.height <= 24.0:
             if any(bounds_contains_center(ex.bounds, ib) for ex in elements if ex.name):

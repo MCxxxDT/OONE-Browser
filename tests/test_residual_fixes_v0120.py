@@ -82,11 +82,19 @@ async def test_residual_4_collect_page_logs_matches_xmlhttprequest_with_xhr_flag
 async def test_residual_1_and_3_overlay_audit_coherence_and_banner() -> None:
     assert "isNameCoherent" in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
     assert "overlay_occluded" in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
+    assert "collectElementsAtPoint" in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
+    assert "isWatermarkLike" in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
+    assert "isBlockingBackdrop" in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
     assert "dvw * 0.72" in _DOM_SUPPLEMENT_JS_TEMPLATE
     assert "overlay_detected" in _DOM_SUPPLEMENT_JS_TEMPLATE
+    assert "isTopOrBottomBar" in _DOM_SUPPLEMENT_JS_TEMPLATE
+    assert "pushUploadProxy" in _DOM_SUPPLEMENT_JS_TEMPLATE
     assert "HARD_CLIP_OVERFLOWS" in _READ_TEXT_JS_TEMPLATE
     assert "walkSubtree" in _READ_TEXT_JS_TEMPLATE
     assert "overlay_backdrop_detected" in _READ_TEXT_JS_TEMPLATE
+    assert "collectElementsAtPoint" in _READ_TEXT_JS_TEMPLATE
+    assert "aria-hidden" not in _AX_VISIBILITY_AUDIT_JS_TEMPLATE
+    assert "aria-hidden" not in _READ_TEXT_JS_TEMPLATE
 
     class _StubAuditSession:
         async def evaluate_isolated(self, _expr: str, *, timeout: float = 2.0) -> str:

@@ -1,4 +1,4 @@
-"""Shared visibility helpers and isolated-world AX element visibility/coherence audit."""
+"""Shared visibility/transparency helpers and isolated-world AX element visibility audit."""
 
 from __future__ import annotations
 
@@ -13,6 +13,23 @@ from .models import SnapshotElement
 _VISIBILITY_HELPERS_JS = r"""
   const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
   const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+  const WATERMARK_RE = /(?:water[-_]?mark|anti[-_]?leak|shuiyin|wm[-_]?layer)/i;
+  const parseBgAlpha = (bg) => {
+    if (!bg || bg === 'transparent' || bg === 'none') return 0;
+    const rgba = bg.match(/rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)/i);
+    if (rgba) return parseFloat(rgba[1]);
+    if (/^rgb\(/i.test(bg)) return 1;
+    const slash = bg.match(/\/\s*([\d.]+)(%?)\s*\)/);
+    if (slash) {
+      const v = parseFloat(slash[1]);
+      return slash[2] === '%' ? v / 100 : v;
+    }
+    return 1;
+  };
+  const hasBackdropBlur = (st) => {
+    const bf = (st && (st.backdropFilter || st.webkitBackdropFilter)) || '';
+    return Boolean(bf && bf !== 'none');
+  };
   const isScaleZero = (tr) => {
     if (!tr || tr === 'none') return false;
     const m = tr.match(/matrix\(([^)]+)\)/);
@@ -42,7 +59,7 @@ _VISIBILITY_HELPERS_JS = r"""
     if (!el || el.nodeType !== 1) return false;
     if (hiddenCache.has(el)) return hiddenCache.get(el);
     let hidden = false;
-    if (SKIP_TEXT_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
+    if (SKIP_TEXT_TAGS.has(el.tagName) || el.hidden) {
       hidden = true;
     } else {
       const st = (win || window).getComputedStyle(el);
@@ -75,9 +92,72 @@ _VISIBILITY_HELPERS_JS = r"""
     }
     return false;
   };
+  const isWatermarkLike = (el, st, r, dvw, dvh) => {
+    if (!el || !st) return false;
+    if (st.pointerEvents === 'none') return true;
+    const tagMeta = String(el.id || '') + ' ' + String(typeof el.className === 'string' ? el.className : '');
+    if (WATERMARK_RE.test(tagMeta)) return true;
+    const role = String(el.getAttribute('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog' || el.getAttribute('aria-modal') === 'true') return false;
+    if (r && r.width >= dvw * 0.70 && r.height >= dvh * 0.65) {
+      if (parseBgAlpha(st.backgroundColor) < 0.15 && !hasBackdropBlur(st)) return true;
+    }
+    return false;
+  };
+  const isBlockingBackdrop = (el, st, r, dvw, dvh, win) => {
+    if (!el || !st || !r || isHiddenEl(el, win)) return false;
+    if (st.pointerEvents === 'none') return false;
+    if (st.position !== 'fixed' && st.position !== 'absolute') return false;
+    if (r.width < dvw * 0.80 || r.height < dvh * 0.75) return false;
+    if (isWatermarkLike(el, st, r, dvw, dvh)) return false;
+    return parseBgAlpha(st.backgroundColor) >= 0.15 || hasBackdropBlur(st);
+  };
+  const isRealVisualBlocker = (el, win, dvw, dvh) => {
+    if (!el || el.nodeType !== 1 || isHiddenEl(el, win)) return false;
+    const st = (win || window).getComputedStyle(el);
+    if (!st || st.pointerEvents === 'none') return false;
+    const op = parseFloat(st.opacity || '1');
+    if (!Number.isNaN(op) && op < 0.15) return false;
+    const r = el.getBoundingClientRect();
+    if (isWatermarkLike(el, st, r, dvw, dvh)) return false;
+    const alpha = parseBgAlpha(st.backgroundColor);
+    if (alpha >= 0.15 || hasBackdropBlur(st)) return true;
+    if (el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'IFRAME') return true;
+    if (el.tagName === 'CANVAS' && (r.width < dvw * 0.70 || r.height < dvh * 0.65)) return true;
+    return false;
+  };
+  const collectElementsAtPoint = (doc, px, py) => {
+    const out = [];
+    const seen = new Set();
+    const pushDeep = (root, depth) => {
+      if (!root || depth > 4) return;
+      let list = null;
+      if (typeof root.elementsFromPoint === 'function') {
+        list = root.elementsFromPoint(px, py);
+      } else if (typeof root.elementFromPoint === 'function') {
+        const one = root.elementFromPoint(px, py);
+        list = one ? [one] : [];
+      }
+      if (!list) return;
+      for (let i = 0; i < list.length && out.length < 24; i++) {
+        const node = list[i];
+        if (!node || seen.has(node)) continue;
+        seen.add(node);
+        if (node.shadowRoot) pushDeep(node.shadowRoot, depth + 1);
+        out.push(node);
+      }
+    };
+    pushDeep(doc, 0);
+    return out;
+  };
   const getClippedRect = (el, win) => {
     if (!el || el.nodeType !== 1) return null;
     if (clipCache.has(el)) return clipCache.get(el);
+    const selfSt = (win || window).getComputedStyle(el);
+    if (selfSt && selfSt.position === 'fixed') {
+      clipCache.set(el, null);
+      return null;
+    }
     let box = null;
     let cur = el.parentElement;
     let depth = 0;
@@ -102,6 +182,7 @@ _VISIBILITY_HELPERS_JS = r"""
             ? { left: nl, top: nt, right: nr, bottom: nb }
             : { left: Math.max(box.left, nl), top: Math.max(box.top, nt), right: Math.min(box.right, nr), bottom: Math.min(box.bottom, nb) };
         }
+        if (st.position === 'fixed') break;
       }
       cur = cur.parentElement;
     }
@@ -194,13 +275,20 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
     let cur = el;
     for (let k = 0; cur && cur !== document.body && k < 7; k++) {
       const role = String(cur.getAttribute('role') || '').toLowerCase();
-      if (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') return true;
       const st = window.getComputedStyle(cur);
-      if (st && (st.position === 'fixed' || st.position === 'absolute')) {
+      if (!st || st.pointerEvents === 'none') {
+        cur = cur.parentElement;
+        continue;
+      }
+      const r = cur.getBoundingClientRect();
+      if (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') {
+        if (parseBgAlpha(st.backgroundColor) >= 0.15 || hasBackdropBlur(st)) return true;
+      }
+      if (isBlockingBackdrop(cur, st, r, vw, vh)) return true;
+      if ((st.position === 'fixed' || st.position === 'absolute') && !isWatermarkLike(cur, st, r, vw, vh)) {
         const z = parseInt(st.zIndex || '0', 10);
-        const r = cur.getBoundingClientRect();
-        if ((!Number.isNaN(z) && z >= 10 && r.width >= vw * 0.45 && r.height >= vh * 0.45) ||
-            (role === 'presentation' && r.width >= vw * 0.80 && r.height >= vh * 0.80)) {
+        if (!Number.isNaN(z) && z >= 10 && r.width >= vw * 0.45 && r.height >= vh * 0.45 &&
+            (parseBgAlpha(st.backgroundColor) >= 0.15 || hasBackdropBlur(st))) {
           return true;
         }
       }
@@ -209,17 +297,8 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
     return false;
   };
 
-  const matchAtPoint = (px, py, item) => {
-    if (px < 0 || py < 0 || px >= vw || py >= vh) return { keep: true, clean: '', overlay: false };
-    let el = document.elementFromPoint(px, py);
-    let sd = 0;
-    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && sd < 4) {
-      const inner = el.shadowRoot.elementFromPoint(px, py);
-      if (!inner || inner === el) break;
-      el = inner;
-      sd++;
-    }
-    if (!el) return { keep: false, clean: '', overlay: false };
+  const matchSingleLayer = (el, item) => {
+    if (!el || el === document.body || el === document.documentElement) return null;
     if (el.tagName === 'IFRAME') return { keep: true, clean: '', overlay: false };
     const ix1 = item.x, iy1 = item.y, ix2 = item.x + item.w, iy2 = item.y + item.h;
     const itemArea = Math.max(1, item.w * item.h);
@@ -233,9 +312,9 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
       const ov = inter / Math.min(itemArea, rArea);
       const sizeRatio = Math.max(rArea / itemArea, itemArea / rArea);
       if (ov >= 0.45 && sizeRatio <= 3.5) {
-        if (isHiddenTree(cur, window)) return { keep: false, clean: '', overlay: false };
+        if (isHiddenTree(cur, window)) return null;
         const clipped = clipToAncestors(r, cur, window);
-        if (!clipped) return { keep: false, clean: '', overlay: false };
+        if (!clipped) return null;
         const visTxt = fastText(cur, window);
         if (!isNameCoherent(item, cur, visTxt)) {
           cur = cur.parentElement;
@@ -249,7 +328,23 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
       }
       cur = cur.parentElement;
     }
-    return { keep: false, clean: '', overlay: isCoveringOverlay(el) };
+    return null;
+  };
+
+  const matchAtPoint = (px, py, item) => {
+    if (px < 0 || py < 0 || px >= vw || py >= vh) return { keep: true, clean: '', overlay: false };
+    const stack = collectElementsAtPoint(document, px, py);
+    if (!stack.length) return { keep: false, clean: '', overlay: false };
+    for (let si = 0; si < stack.length && si < 16; si++) {
+      const el = stack[si];
+      if (!el || el === document.body || el === document.documentElement) break;
+      const hit = matchSingleLayer(el, item);
+      if (hit) return hit;
+      if (isRealVisualBlocker(el, window, vw, vh)) {
+        return { keep: false, clean: '', overlay: isCoveringOverlay(el) };
+      }
+    }
+    return { keep: false, clean: '', overlay: false };
   };
 
   const dropped = [];

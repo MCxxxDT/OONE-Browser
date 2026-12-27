@@ -39,6 +39,35 @@ _READ_TEXT_JS_TEMPLATE = r"""
   const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
   const HARD_CLIP_OVERFLOWS = new Set(['hidden', 'clip']);
   const PUA_RE = /[\uE000-\uF8FF]/;
+  const WATERMARK_RE = /(?:water[-_]?mark|anti[-_]?leak|shuiyin|wm[-_]?layer)/i;
+  const parseBgAlpha = (bg) => {
+    if (!bg || bg === 'transparent' || bg === 'none') return 0;
+    const rgba = bg.match(/rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)/i);
+    if (rgba) return parseFloat(rgba[1]);
+    if (/^rgb\(/i.test(bg)) return 1;
+    const slash = bg.match(/\/\s*([\d.]+)(%?)\s*\)/);
+    if (slash) {
+      const v = parseFloat(slash[1]);
+      return slash[2] === '%' ? v / 100 : v;
+    }
+    return 1;
+  };
+  const hasBackdropBlur = (st) => {
+    const bf = (st && (st.backdropFilter || st.webkitBackdropFilter)) || '';
+    return Boolean(bf && bf !== 'none');
+  };
+  const isWatermarkLike = (el, st, r, dvw, dvh) => {
+    if (!el || !st) return false;
+    if (st.pointerEvents === 'none') return true;
+    const tagMeta = String(el.id || '') + ' ' + String(typeof el.className === 'string' ? el.className : '');
+    if (WATERMARK_RE.test(tagMeta)) return true;
+    const role = String(el.getAttribute('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog' || el.getAttribute('aria-modal') === 'true') return false;
+    if (r && r.width >= dvw * 0.70 && r.height >= dvh * 0.65) {
+      if (parseBgAlpha(st.backgroundColor) < 0.15 && !hasBackdropBlur(st)) return true;
+    }
+    return false;
+  };
 
   const intersectsScreen = (rc, dx, dy) => {
     if (!rc || (rc.width <= 0 && rc.height <= 0)) return false;
@@ -120,6 +149,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
           }
         }
       }
+      if (st && st.position === 'fixed') break;
       cur = cur.parentElement;
     }
     cache.set(el, box);
@@ -143,7 +173,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
     if (!el || el.nodeType !== 1) return false;
     if (hiddenCache.has(el)) return hiddenCache.get(el);
     let hidden = false;
-    if (SKIP_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
+    if (SKIP_TAGS.has(el.tagName) || el.hidden) {
       hidden = true;
     } else {
       const st = (win || window).getComputedStyle(el);
@@ -151,9 +181,10 @@ _READ_TEXT_JS_TEMPLATE = r"""
         hidden = true;
       } else {
         const op = parseFloat(st.opacity || '1');
+        const tagMeta = String(el.id || '') + ' ' + String(typeof el.className === 'string' ? el.className : '');
         if ((!Number.isNaN(op) && op < 0.05) || isScaleZero(st.transform) || isZeroClip(st)) {
           hidden = true;
-        } else if (st.pointerEvents === 'none' && !Number.isNaN(op) && op < 0.15) {
+        } else if (st.pointerEvents === 'none' && ((!Number.isNaN(op) && op < 0.15) || WATERMARK_RE.test(tagMeta))) {
           hidden = true;
         } else if ((CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY))) {
           const r = el.getBoundingClientRect();
@@ -165,6 +196,31 @@ _READ_TEXT_JS_TEMPLATE = r"""
     return hidden;
   };
 
+  const collectElementsAtPoint = (doc, px, py) => {
+    const out = [];
+    const seen = new Set();
+    const pushDeep = (root, depth) => {
+      if (!root || depth > 4) return;
+      let list = null;
+      if (typeof root.elementsFromPoint === 'function') {
+        list = root.elementsFromPoint(px, py);
+      } else if (typeof root.elementFromPoint === 'function') {
+        const one = root.elementFromPoint(px, py);
+        list = one ? [one] : [];
+      }
+      if (!list) return;
+      for (let i = 0; i < list.length && out.length < 24; i++) {
+        const node = list[i];
+        if (!node || seen.has(node)) continue;
+        seen.add(node);
+        if (node.shadowRoot) pushDeep(node.shadowRoot, depth + 1);
+        out.push(node);
+      }
+    };
+    pushDeep(doc, 0);
+    return out;
+  };
+
   const isCoveredByOverlay = (doc, win, pel, visRc, dvw, dvh, dx, dy) => {
     if (FULL_PAGE && !REGION) return false;
     const lrx1 = Math.max(0, rx1 - dx), lry1 = Math.max(0, ry1 - dy);
@@ -173,26 +229,24 @@ _READ_TEXT_JS_TEMPLATE = r"""
     const cx = Math.max(lrx1 + 1, Math.min(lrx2 - 1, (Math.max(visRc.left, lrx1) + Math.min(visRc.right, lrx2)) / 2));
     const cy = Math.max(lry1 + 1, Math.min(lry2 - 1, (Math.max(visRc.top, lry1) + Math.min(visRc.bottom, lry2)) / 2));
     if (cx < 0 || cy < 0 || cx >= dvw || cy >= dvh) return false;
-    let top = doc.elementFromPoint(cx, cy);
-    let sd = 0;
-    while (top && top.shadowRoot && typeof top.shadowRoot.elementFromPoint === 'function' && sd < 4) {
-      const inner = top.shadowRoot.elementFromPoint(cx, cy);
-      if (!inner || inner === top) break;
-      top = inner;
-      sd++;
-    }
-    if (!top || top === pel || pel.contains(top) || top.contains(pel)) return false;
-    let cur = top;
-    for (let k = 0; cur && cur !== doc.body && k < 6; k++) {
-      if (cur.contains(pel)) return false;
-      const st = (win || window).getComputedStyle(cur);
-      if (st && (st.position === 'fixed' || st.position === 'absolute' || st.position === 'sticky')) {
-        const bg = st.backgroundColor || '';
-        const opaque = bg && bg !== 'transparent' && !/rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/i.test(bg);
-        const z = parseInt(st.zIndex || '0', 10);
-        if (opaque || (!Number.isNaN(z) && z >= 10)) return true;
+    const stack = collectElementsAtPoint(doc, cx, cy);
+    for (let si = 0; si < stack.length && si < 16; si++) {
+      const top = stack[si];
+      if (!top || top === doc.body || top === doc.documentElement) return false;
+      if (top === pel || pel.contains(top) || top.contains(pel)) return false;
+      let cur = top;
+      for (let k = 0; cur && cur !== doc.body && k < 6; k++) {
+        if (cur.contains(pel)) break;
+        const st = (win || window).getComputedStyle(cur);
+        if (st && st.pointerEvents !== 'none' && (st.position === 'fixed' || st.position === 'absolute' || st.position === 'sticky')) {
+          const r = cur.getBoundingClientRect();
+          if (!isWatermarkLike(cur, st, r, dvw, dvh)) {
+            const alpha = parseBgAlpha(st.backgroundColor);
+            if (alpha >= 0.15 || hasBackdropBlur(st)) return true;
+          }
+        }
+        cur = cur.parentElement;
       }
-      cur = cur.parentElement;
     }
     return false;
   };

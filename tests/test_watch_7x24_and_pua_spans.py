@@ -107,7 +107,14 @@ async def test_w1_watch_tab_lock_and_url_pattern_concurrent_background_tabs(
     tab2 = fake_browser.add_tab(url="https://example.invalid/inbox/room-7", title="Inbox")
     fake_browser.set_tab_state(target_id=tab2, digest="2222000022220000", text_len=50)
 
+    sleep_hits = 0
+    both_baselined = asyncio.Event()
+
     async def _fast_sleep(sec: float) -> None:
+        nonlocal sleep_hits
+        sleep_hits += 1
+        if sleep_hits >= 2:
+            both_baselined.set()
         fake_clock.advance(sec)
         await asyncio.sleep(min(0.03, max(0.002, float(sec))))
 
@@ -161,7 +168,7 @@ async def test_w1_watch_tab_lock_and_url_pattern_concurrent_background_tabs(
                     on_event=events_t2.append,
                 )
             )
-            await asyncio.sleep(0.06)
+            await asyncio.wait_for(both_baselined.wait(), timeout=2.0)
 
             # Mutate ONLY background tab2 first -> tab2 watcher triggers, tab1 stays quiet.
             fake_browser.set_tab_state(target_id=tab2, title="(1) Inbox", digest="2222999922229999")
