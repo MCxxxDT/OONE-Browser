@@ -109,6 +109,16 @@ def _parse_csv_tokens(raw: str) -> tuple[str, ...]:
     return tuple(tok.strip().lower() for tok in str(raw or "").split(",") if tok.strip())
 
 
+def _expand_initiator_tokens(raw: str) -> tuple[str, ...]:
+    """Normalize `--initiator` aliases so `xhr` matches Chrome's `xmlhttprequest` initiatorType too."""
+    tokens = list(_parse_csv_tokens(raw))
+    if "xhr" in tokens and "xmlhttprequest" not in tokens:
+        tokens.append("xmlhttprequest")
+    elif "xmlhttprequest" in tokens and "xhr" not in tokens:
+        tokens.append("xhr")
+    return tuple(tokens)
+
+
 def _url_excluded(url: str, exclude_tokens: tuple[str, ...]) -> bool:
     if not exclude_tokens:
         return False
@@ -232,7 +242,7 @@ async def collect_page_logs(
     clk = clock or DEFAULT_CLOCK
     filter_sub = str(url_contains or "").strip().lower()
     exclude_tokens = _parse_csv_tokens(exclude_url)
-    initiator_tokens = _parse_csv_tokens(initiator)
+    initiator_tokens = _expand_initiator_tokens(initiator)
     min_status = max(0, int(status_min))
 
     req_urls: dict[str, str] = {}

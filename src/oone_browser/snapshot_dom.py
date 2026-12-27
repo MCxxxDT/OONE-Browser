@@ -10,139 +10,22 @@ from typing import Any
 from .core.redaction import redact_text
 from .core.transport import RawCdpSession
 from .models import ElementBounds, SnapshotElement
+from .snapshot_audit import (
+    _VISIBILITY_HELPERS_JS,
+    audit_ax_elements_visibility,
+    audit_ax_elements_visibility_detailed,
+)
 
-_VISIBILITY_HELPERS_JS = r"""
-  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
-  const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
-  const isScaleZero = (tr) => {
-    if (!tr || tr === 'none') return false;
-    const m = tr.match(/matrix\(([^)]+)\)/);
-    if (m) {
-      const p = m[1].split(',').map(Number);
-      if (p.length >= 4 && (Math.hypot(p[0], p[1]) < 0.02 || Math.hypot(p[2], p[3]) < 0.02)) return true;
-    }
-    const m3 = tr.match(/matrix3d\(([^)]+)\)/);
-    if (m3) {
-      const p = m3[1].split(',').map(Number);
-      if (p.length >= 16 && (Math.hypot(p[0], p[1], p[2]) < 0.02 || Math.hypot(p[4], p[5], p[6]) < 0.02)) return true;
-    }
-    return false;
-  };
-  const isZeroClip = (st) => {
-    const clip = st.clip || '';
-    if (/rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)/i.test(clip)) return true;
-    const cp = st.clipPath || '';
-    if (!cp || cp === 'none') return false;
-    if (/inset\(\s*(?:50%|100%)/i.test(cp) || /circle\(\s*0(?:px|%)?/i.test(cp)) return true;
-    if (/polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?)*\s*\)/i.test(cp)) return true;
-    return false;
-  };
-  const hiddenCache = new WeakMap();
-  const clipCache = new WeakMap();
-  const isHiddenEl = (el, win) => {
-    if (!el || el.nodeType !== 1) return false;
-    if (hiddenCache.has(el)) return hiddenCache.get(el);
-    let hidden = false;
-    if (SKIP_TEXT_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
-      hidden = true;
-    } else {
-      const st = (win || window).getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
-        hidden = true;
-      } else {
-        const op = parseFloat(st.opacity || '1');
-        if ((!Number.isNaN(op) && op < 0.05) || isScaleZero(st.transform) || isZeroClip(st)) {
-          hidden = true;
-        } else if (st.pointerEvents === 'none' && !Number.isNaN(op) && op < 0.15) {
-          hidden = true;
-        } else if (CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY)) {
-          const r = el.getBoundingClientRect();
-          if (r.width <= 1 || r.height <= 1) hidden = true;
-        }
-      }
-    }
-    hiddenCache.set(el, hidden);
-    return hidden;
-  };
-  const isHiddenTree = (el, win) => {
-    let cur = el;
-    let d = 0;
-    const doc = el && el.ownerDocument;
-    while (cur && cur.nodeType === 1 && d < 14) {
-      if (isHiddenEl(cur, win)) return true;
-      if (doc && (cur === doc.body || cur === doc.documentElement)) break;
-      cur = cur.parentElement;
-      d++;
-    }
-    return false;
-  };
-  const getClippedRect = (el, win) => {
-    if (!el || el.nodeType !== 1) return null;
-    if (clipCache.has(el)) return clipCache.get(el);
-    let box = null;
-    let cur = el.parentElement;
-    let depth = 0;
-    const doc = el.ownerDocument;
-    while (cur && cur.nodeType === 1 && depth < 14) {
-      if (doc && (cur === doc.body || cur === doc.documentElement)) break;
-      depth++;
-      const st = (win || window).getComputedStyle(cur);
-      if (st) {
-        const cx = CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflow);
-        const cy = CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow);
-        if (cx || cy) {
-          const cr = cur.getBoundingClientRect();
-          if ((cx && cr.width <= 1) || (cy && cr.height <= 1)) {
-            const empty = { empty: true };
-            clipCache.set(el, empty);
-            return empty;
-          }
-          const nl = cx ? cr.left : -1e9, nr = cx ? cr.right : 1e9;
-          const nt = cy ? cr.top : -1e9, nb = cy ? cr.bottom : 1e9;
-          box = !box
-            ? { left: nl, top: nt, right: nr, bottom: nb }
-            : { left: Math.max(box.left, nl), top: Math.max(box.top, nt), right: Math.min(box.right, nr), bottom: Math.min(box.bottom, nb) };
-        }
-      }
-      cur = cur.parentElement;
-    }
-    clipCache.set(el, box);
-    return box;
-  };
-  const clipToAncestors = (rc, el, win) => {
-    const cb = getClippedRect(el, win);
-    if (!cb) return rc;
-    if (cb.empty) return null;
-    const left = Math.max(rc.left, cb.left), top = Math.max(rc.top, cb.top);
-    const right = Math.min(rc.right, cb.right), bottom = Math.min(rc.bottom, cb.bottom);
-    if (right - left < 4 || bottom - top < 4) return null;
-    return { left, top, right, bottom, width: right - left, height: bottom - top };
-  };
-  const fastText = (el, win) => {
-    if (!el) return '';
-    if (el.childElementCount === 0) {
-      return String(el.textContent || '').replace(/\s+/g, ' ').trim();
-    }
-    const parts = [];
-    const stack = [el];
-    let budget = 72;
-    while (stack.length > 0 && budget > 0) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 3) {
-        const s = String(node.nodeValue || '').trim();
-        if (s) parts.push(s);
-        continue;
-      }
-      if (node.nodeType !== 1) continue;
-      if (node !== el && isHiddenEl(node, win)) continue;
-      budget--;
-      const kids = node.childNodes;
-      for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
-    }
-    return parts.join(' ').replace(/\s+/g, ' ').trim();
-  };
-"""
+__all__ = [
+    "audit_ax_elements_visibility",
+    "audit_ax_elements_visibility_detailed",
+    "bounds_contains_center",
+    "bounds_overlap_ratio",
+    "collect_dom_clickable_supplement",
+    "collect_dom_supplement_bundle",
+    "collect_dom_supplement_info",
+    "merge_dom_supplement",
+]
 
 _DOM_SUPPLEMENT_JS_TEMPLATE = (
     "(() => {\n"
@@ -199,9 +82,11 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
   const cards = [];
   const seenEls = new WeakSet();
   let iconCount = 0;
+  let overlayDetected = false;
   const NATIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
-  const PRIORITY_SEL = '[contenteditable="true"], [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="textbox"], [tabindex]:not([tabindex="-1"]), [onclick], input[type="file"], label, button, a';
-  const GENERAL_SEL = 'li, div, span, p, article, section, i, svg';
+  const PRIORITY_SEL = '[contenteditable="true"], [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="textbox"], [tabindex]:not([tabindex="-1"]), [onclick], input[type="file"], label, button, a, [class*="upload" i], [class*="float" i], [class*="sidebar" i], [class*="affix" i]';
+  const CONTAINER_SEL = 'div, li, article, section';
+  const INLINE_SEL = 'span, p, i, svg';
 
   const scanRoot = (rootNode, doc, win, dx, dy, isSubFrame) => {
     const dvw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || vw;
@@ -214,17 +99,29 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       const isFileInput = tag === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
       if (isFileInput) {
         const host = el.closest('label') || el.parentElement;
-        if (host && !seenEls.has(host)) inspectEl(host, true);
+        if (host) {
+          if (!seenEls.has(host)) inspectEl(host, true);
+          const kids = host.children || [];
+          for (let ci = 0; ci < Math.min(kids.length, 8); ci++) {
+            const k = kids[ci];
+            if (k && k !== el && !seenEls.has(k)) {
+              const kr = k.getBoundingClientRect();
+              if (kr.width >= 24 && kr.width <= 420 && kr.height >= 24 && kr.height <= 260) {
+                inspectEl(k, true);
+              }
+            }
+          }
+        }
         return;
       }
       if (!isSubFrame && NATIVE_TAGS.has(tag)) {
-        // Still allow empty icon-only <button>/<a> when AX may omit nameless icons, plus <label> upload dropzones.
         const rawT = fastText(el, win);
         if (rawT || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return;
       }
       const rawRc = el.getBoundingClientRect();
       if (rawRc.width < 14 || rawRc.height < 14) return;
       if (rawRc.width > dvw * 0.96 && rawRc.height > dvh * 0.72) return;
+      if (!INCLUDE_OFFSCREEN && (rawRc.right + dx <= 0 || rawRc.bottom + dy <= 0 || rawRc.left + dx >= vw || rawRc.top + dy >= vh)) return;
       if (isHiddenTree(el, win)) return;
       const localRc = clipToAncestors(rawRc, el, win);
       if (!localRc) return;
@@ -247,7 +144,7 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
         el.querySelector && el.querySelector('input[type="file"]')
       );
       const hasInteractiveHint =
-        cursor === 'pointer' || isCE || hasFileChild || isSubFrame && NATIVE_TAGS.has(tag) ||
+        cursor === 'pointer' || isCE || hasFileChild || (isSubFrame && NATIVE_TAGS.has(tag)) ||
         ['button', 'tab', 'menuitem', 'option', 'switch', 'checkbox', 'radio', 'textbox'].includes(roleAttr) ||
         (tabIdx !== null && tabIdx !== '-1') || el.hasAttribute('onclick');
 
@@ -300,24 +197,184 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       });
     };
 
-    // Pass 1: zero-skip scan of explicit interactive controls
+    // Pass 1: zero-skip scan of explicit interactive controls, upload boxes, and floating sidebars
     const priNodes = rootNode.querySelectorAll(PRIORITY_SEL);
-    for (let i = 0; i < Math.min(priNodes.length, 1200); i++) {
-      inspectEl(priNodes[i], true);
-      if (priNodes[i].shadowRoot) scanRoot(priNodes[i].shadowRoot, doc, win, dx, dy, isSubFrame);
+    for (let i = 0; i < Math.min(priNodes.length, 1600); i++) {
+      const node = priNodes[i];
+      inspectEl(node, true);
+      if (node.shadowRoot) scanRoot(node.shadowRoot, doc, win, dx, dy, isSubFrame);
+      // Scan direct clickable items inside floating/sidebar wrappers so complex dashboards never miss them.
+      const cls = typeof node.className === 'string' ? node.className : '';
+      if (/(?:float|sidebar|affix|upload)/i.test(cls) && node.children && node.children.length <= 24) {
+        const sub = node.querySelectorAll('div, li, a, button, span');
+        for (let si = 0; si < Math.min(sub.length, 60); si++) inspectEl(sub[si], true);
+      }
     }
-    // Pass 2: general cursor:pointer & card scan + open Shadow DOM roots
-    const genNodes = rootNode.querySelectorAll(GENERAL_SEL);
-    const MAX_SCAN = 2600;
-    const step = genNodes.length > MAX_SCAN ? Math.ceil(genNodes.length / MAX_SCAN) : 1;
-    for (let i = 0; i < genNodes.length; i += step) {
-      const node = genNodes[i];
+    // Pass 2A: block containers (up to 5000 zero-skip before striding; cheap rect cull before style lookup)
+    const boxNodes = rootNode.querySelectorAll(CONTAINER_SEL);
+    const boxStep = boxNodes.length > 5000 ? Math.ceil(boxNodes.length / 5000) : 1;
+    for (let i = 0; i < boxNodes.length; i += boxStep) {
+      const node = boxNodes[i];
+      if (node.shadowRoot) scanRoot(node.shadowRoot, doc, win, dx, dy, isSubFrame);
+      inspectEl(node, false);
+    }
+    // Pass 2B: inline icons/spans (capped separately so decorative spans never crowd out container buttons)
+    const inlineNodes = rootNode.querySelectorAll(INLINE_SEL);
+    const inlineStep = inlineNodes.length > 2400 ? Math.ceil(inlineNodes.length / 2400) : 1;
+    for (let i = 0; i < inlineNodes.length; i += inlineStep) {
+      const node = inlineNodes[i];
       if (node.shadowRoot) scanRoot(node.shadowRoot, doc, win, dx, dy, isSubFrame);
       inspectEl(node, false);
     }
   };
 
-  if (document.body) scanRoot(document, document, window, 0, 0, false);
+  const closeGlyphRe = /^[×✕✖✖️xX]$/;
+  const scannedClose = new Set();
+  const scannedOverlayContainers = new WeakSet();
+
+  const probeOverlaysInDoc = (doc, win, dx, dy) => {
+    const dvw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || vw;
+    const dvh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || vh;
+
+    const tryPushClose = (el, dRect) => {
+      if (!el || scannedClose.has(el) || clickables.length >= 160) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.height < 16 || r.width > 56 || r.height > 56) return;
+      if (r.right < dRect.left + dRect.width * 0.60 || r.top > dRect.top + dRect.height * 0.40) return;
+      const screenR = { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy, width: r.width, height: r.height };
+      if (!inVp(screenR) || !isTopmostInDoc(doc, el, r, dvw, dvh)) return;
+      const st = win.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return;
+      const txt = String(el.textContent || '').trim();
+      const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
+      if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return;
+      if (txt && !closeGlyphRe.test(txt)) return;
+      if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && el.tagName.toLowerCase() !== 'svg') return;
+      scannedClose.add(el);
+      clickables.push({
+        role: 'button', x: Math.round(screenR.left * 10) / 10, y: Math.round(screenR.top * 10) / 10,
+        w: Math.round(screenR.width * 10) / 10, h: Math.round(screenR.height * 10) / 10,
+        text: 'close (icon)', disabled: false,
+      });
+    };
+
+    const hasFullVpOverlayAncestor = (el) => {
+      let anc = el ? el.parentElement : null;
+      for (let k = 0; anc && anc !== doc.body && k < 4; k++) {
+        const ast = win.getComputedStyle(anc);
+        const ar = anc.getBoundingClientRect();
+        const az = parseInt(ast ? ast.zIndex : '', 10);
+        if (ast && (ast.position === 'fixed' || ast.position === 'absolute') && ar.width >= dvw * 0.85 && ar.height >= dvh * 0.80 && ((!Number.isNaN(az) && az >= 10) || anc.getAttribute('role') === 'presentation')) {
+          overlayDetected = true;
+          return true;
+        }
+        anc = anc.parentElement;
+      }
+      return false;
+    };
+
+    const scanOverlayButtons = (container, cr) => {
+      if (!container || scannedOverlayContainers.has(container)) return;
+      scannedOverlayContainers.add(container);
+      const btns = container.querySelectorAll('button, [role="button"], a, div, span, svg, [class*="close" i], [class*="btn" i]');
+      for (let j = 0; j < Math.min(btns.length, 100); j++) {
+        const b = btns[j];
+        tryPushClose(b, cr);
+        if (seenEls.has(b) || clickables.length >= 160) continue;
+        const br = b.getBoundingClientRect();
+        if (br.width < 24 || br.height < 18 || br.width > 360 || br.height > 72) continue;
+        const screenBr = { left: br.left + dx, top: br.top + dy, right: br.right + dx, bottom: br.bottom + dy, width: br.width, height: br.height };
+        if (!inVp(screenBr) || isHiddenTree(b, win) || !isTopmostInDoc(doc, b, br, dvw, dvh)) continue;
+        const bst = win.getComputedStyle(b);
+        if (!bst || bst.pointerEvents === 'none') continue;
+        if (b.children.length > 0 && b.querySelectorAll('button, a, div, span').length >= 3) continue;
+        const bt = fastText(b, win);
+        if (bt && bt.length <= 32 && (bst.cursor === 'pointer' || b.tagName === 'BUTTON' || b.tagName === 'A' || b.getAttribute('role') === 'button')) {
+          seenEls.add(b);
+          clickables.push({
+            role: 'button', x: Math.round(screenBr.left * 10) / 10, y: Math.round(screenBr.top * 10) / 10,
+            w: Math.round(screenBr.width * 10) / 10, h: Math.round(screenBr.height * 10) / 10,
+            text: bt, disabled: false,
+          });
+        }
+      }
+    };
+
+    // 1. Explicit semantic dialogs, tours, guides, popovers, and high-z fixed/absolute body portals.
+    const explicitOverlays = doc.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="tour" i], [class*="guide" i], [class*="modal" i], [class*="popover" i]'
+    );
+    for (let d = 0; d < Math.min(explicitOverlays.length, 40); d++) {
+      const dlg = explicitOverlays[d];
+      const dRect = dlg.getBoundingClientRect();
+      if (dRect.width < 120 || dRect.height < 48 || isHiddenTree(dlg, win)) continue;
+      const screenD = { left: dRect.left + dx, top: dRect.top + dy, right: dRect.right + dx, bottom: dRect.bottom + dy };
+      if (!inVp(screenD)) continue;
+      const dst = win.getComputedStyle(dlg);
+      const dz = parseInt(dst ? dst.zIndex : '', 10);
+      if (dlg.getAttribute('aria-modal') === 'true' || dlg.getAttribute('role') === 'dialog' || (dst && (dst.position === 'fixed' || dst.position === 'absolute') && (!Number.isNaN(dz) && dz >= 50))) {
+        if (dRect.width >= dvw * 0.80 && dRect.height >= dvh * 0.75) overlayDetected = true;
+        scanOverlayButtons(dlg, dRect);
+      }
+    }
+
+    // 2. Direct children of body with fixed/absolute high-z overlay or full-viewport backdrop.
+    const bodyKids = (doc.body && doc.body.children) || [];
+    for (let bi = 0; bi < Math.min(bodyKids.length, 60); bi++) {
+      const kid = bodyKids[bi];
+      if (isHiddenTree(kid, win)) continue;
+      const kst = win.getComputedStyle(kid);
+      if (!kst || (kst.position !== 'fixed' && kst.position !== 'absolute')) continue;
+      const kz = parseInt(kst.zIndex || '0', 10);
+      const kr = kid.getBoundingClientRect();
+      if (kr.width >= dvw * 0.85 && kr.height >= dvh * 0.80 && ((!Number.isNaN(kz) && kz >= 10) || kid.getAttribute('role') === 'presentation')) {
+        overlayDetected = true;
+      }
+      if (!Number.isNaN(kz) && kz >= 50 && kr.width >= 120 && kr.height >= 48) {
+        scanOverlayButtons(kid, kr);
+      }
+    }
+
+    // 3. 3x3 multi-quadrant viewport probe to catch off-center tour/onboarding cards and backdrop-wrapped modals.
+    const xs = [dvw * 0.24, dvw * 0.50, dvw * 0.72];
+    const ys = [dvh * 0.26, dvh * 0.50, dvh * 0.74];
+    let bestCard = null, bestRect = null;
+    for (let xi = 0; xi < xs.length; xi++) {
+      for (let yi = 0; yi < ys.length; yi++) {
+        let cur = doc.elementFromPoint(xs[xi], ys[yi]);
+        for (let depth = 0; cur && cur !== doc.body && depth < 14; depth++) {
+          const st = win.getComputedStyle(cur);
+          const cr = cur.getBoundingClientRect();
+          const az = parseInt(st ? st.zIndex : '', 10);
+          const isDirectOverlay = Boolean(st && (st.position === 'fixed' || st.position === 'absolute'));
+          if (isDirectOverlay && cr.width >= dvw * 0.85 && cr.height >= dvh * 0.80 && ((!Number.isNaN(az) && az >= 10) || cur.getAttribute('role') === 'presentation')) {
+            overlayDetected = true;
+          }
+          if (isDirectOverlay && !Number.isNaN(az) && az >= 50 && cr.width >= 120 && cr.height >= 48) {
+            scanOverlayButtons(cur, cr);
+            break;
+          }
+          const isCardSize = cr.width >= 200 && cr.width <= dvw * 0.92 && cr.height >= 90 && cr.height <= dvh * 0.92;
+          const isCentered = Math.abs((cr.left + cr.width / 2) - dvw / 2) <= dvw * 0.22 && Math.abs((cr.top + cr.height / 2) - dvh / 2) <= dvh * 0.22;
+          if (isCardSize && (isDirectOverlay || hasFullVpOverlayAncestor(cur))) {
+            if (isCentered || cr.width * cr.height >= dvw * dvh * 0.08) {
+              bestCard = cur; bestRect = cr;
+              scanOverlayButtons(cur, cr);
+              if (isDirectOverlay) break;
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
+    }
+    if (bestCard && bestRect) scanOverlayButtons(bestCard, bestRect);
+  };
+
+  if (document.body) {
+    scanRoot(document, document, window, 0, 0, false);
+    probeOverlaysInDoc(document, window, 0, 0);
+  }
 
   // Traverse visible same-origin iframes (e.g. embedded chat workbenches & onboarding guides).
   const iframes = document.querySelectorAll('iframe');
@@ -332,95 +389,10 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
       if (idoc && iwin && idoc.body) {
         scannedIframes++;
         scanRoot(idoc, idoc, iwin, ir.left, ir.top, true);
+        probeOverlaysInDoc(idoc, iwin, ir.left, ir.top);
       }
     } catch (_e) {}
   }
-
-  // Detect unlabeled icon-only close buttons + primary CTAs inside visible high-z-index modals/onboarding overlays.
-  const dialogRoots = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
-  const closeGlyphRe = /^[×✕✖✖️xX]$/;
-  const scannedClose = new Set();
-  const tryPushClose = (el, dRect) => {
-    if (!el || scannedClose.has(el) || clickables.length >= 160) return;
-    const r = el.getBoundingClientRect();
-    if (r.width < 16 || r.height < 16 || r.width > 56 || r.height > 56) return;
-    if (r.right < dRect.left + dRect.width * 0.65 || r.top > dRect.top + dRect.height * 0.35) return;
-    if (!inVp(r) || !isTopmostInDoc(document, el, r, vw, vh)) return;
-    const st = window.getComputedStyle(el);
-    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return;
-    const txt = String(el.textContent || '').trim();
-    const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-    const hasSvg = el.tagName.toLowerCase() === 'svg' || Boolean(el.querySelector && el.querySelector('svg'));
-    if (aria || (!hasSvg && !closeGlyphRe.test(txt))) return;
-    if (txt && !closeGlyphRe.test(txt)) return;
-    if (st.cursor !== 'pointer' && el.tagName.toLowerCase() !== 'button' && el.tagName.toLowerCase() !== 'svg') return;
-    scannedClose.add(el);
-    clickables.push({
-      role: 'button', x: Math.round(r.left * 10) / 10, y: Math.round(r.top * 10) / 10,
-      w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10,
-      text: 'close (icon)', disabled: false,
-    });
-  };
-  for (let d = 0; d < dialogRoots.length; d++) {
-    const dlg = dialogRoots[d];
-    const dRect = dlg.getBoundingClientRect();
-    if (dRect.width < 180 || dRect.height < 120 || !inVp(dRect) || isHiddenTree(dlg, window)) continue;
-    const iconCands = dlg.querySelectorAll('button, [role="button"], svg, div, span');
-    for (let j = 0; j < Math.min(iconCands.length, 200); j++) tryPushClose(iconCands[j], dRect);
-  }
-  const hasFullVpOverlayAncestor = (el) => {
-    let anc = el ? el.parentElement : null;
-    for (let k = 0; anc && anc !== document.body && k < 3; k++) {
-      const ast = window.getComputedStyle(anc);
-      const ar = anc.getBoundingClientRect();
-      const az = parseInt(ast ? ast.zIndex : '', 10);
-      if (ast && (ast.position === 'fixed' || ast.position === 'absolute') && ar.width >= vw * 0.90 && ar.height >= vh * 0.85 && ((!Number.isNaN(az) && az >= 10) || anc.getAttribute('role') === 'presentation')) return true;
-      anc = anc.parentElement;
-    }
-    return false;
-  };
-  const scanOverlayButtons = (container, cr) => {
-    const btns = container.querySelectorAll('button, [role="button"], a, div, span, svg, [class*="close" i]');
-    for (let j = 0; j < Math.min(btns.length, 80); j++) {
-      const b = btns[j];
-      tryPushClose(b, cr);
-      if (seenEls.has(b) || clickables.length >= 160) continue;
-      const br = b.getBoundingClientRect();
-      if (br.width < 28 || br.height < 20 || br.width > 320 || br.height > 64 || !inVp(br)) continue;
-      if (isHiddenTree(b, window) || !isTopmostInDoc(document, b, br, vw, vh)) continue;
-      const bst = window.getComputedStyle(b);
-      if (!bst || bst.pointerEvents === 'none') continue;
-      if (b.children.length > 0 && b.querySelectorAll('button, a, div, span').length >= 3) continue;
-      const bt = fastText(b, window);
-      if (bt && bt.length <= 24 && (bst.cursor === 'pointer' || b.tagName === 'BUTTON' || b.tagName === 'A')) {
-        seenEls.add(b);
-        clickables.push({ role: 'button', x: Math.round(br.left * 10) / 10, y: Math.round(br.top * 10) / 10, w: Math.round(br.width * 10) / 10, h: Math.round(br.height * 10) / 10, text: bt, disabled: false });
-      }
-    }
-  };
-  const probePoints = [[vw / 2, vh / 2], [vw / 2, vh * 0.38], [vw / 2, vh * 0.62]];
-  let bestCard = null, bestRect = null;
-  for (let p = 0; p < probePoints.length; p++) {
-    let cur = document.elementFromPoint(probePoints[p][0], probePoints[p][1]);
-    for (let depth = 0; cur && cur !== document.body && depth < 14; depth++) {
-      const st = window.getComputedStyle(cur);
-      const cr = cur.getBoundingClientRect();
-      const az = parseInt(st ? st.zIndex : '', 10);
-      const isDirectOverlay = Boolean(st && (st.position === 'fixed' || st.position === 'absolute'));
-      if (isDirectOverlay && !Number.isNaN(az) && az >= 50 && cr.width >= 200 && cr.height >= 120) {
-        scanOverlayButtons(cur, cr);
-        break;
-      }
-      const isCardSize = cr.width >= 260 && cr.width <= vw * 0.92 && cr.height >= 180 && cr.height <= vh * 0.92 && (cr.width * cr.height) >= (vw * vh * 0.14);
-      const isCentered = Math.abs((cr.left + cr.width / 2) - vw / 2) <= vw * 0.16 && Math.abs((cr.top + cr.height / 2) - vh / 2) <= vh * 0.16;
-      if (isCardSize && isCentered && (isDirectOverlay || hasFullVpOverlayAncestor(cur))) {
-        bestCard = cur; bestRect = cr;
-        if (isDirectOverlay) break;
-      }
-      cur = cur.parentElement;
-    }
-  }
-  if (bestCard && bestRect) scanOverlayButtons(bestCard, bestRect);
 
   // Lightweight visible main-content sample for delta content-change detection (no TreeWalker).
   const textParts = [];
@@ -440,75 +412,12 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     }
   }
 
-  return JSON.stringify({ clickables, cards, content_sample: textParts.join('\n') });
-})()
-"""
-)
-
-_AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
-    "(() => {\n"
-    "  const ITEMS = __ITEMS_JSON__;\n"
-    "  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;\n"
-    "  const vh = window.innerHeight || document.documentElement.clientHeight || 800;\n"
-    + _VISIBILITY_HELPERS_JS
-    + r"""
-  const matchAtPoint = (px, py, item) => {
-    if (px < 0 || py < 0 || px >= vw || py >= vh) return { keep: true, clean: '' };
-    let el = document.elementFromPoint(px, py);
-    let sd = 0;
-    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && sd < 4) {
-      const inner = el.shadowRoot.elementFromPoint(px, py);
-      if (!inner || inner === el) break;
-      el = inner;
-      sd++;
-    }
-    if (!el) return { keep: false, clean: '' };
-    if (el.tagName === 'IFRAME') return { keep: true, clean: '' };
-    const ix1 = item.x, iy1 = item.y, ix2 = item.x + item.w, iy2 = item.y + item.h;
-    const itemArea = Math.max(1, item.w * item.h);
-    let cur = el;
-    for (let d = 0; cur && cur !== document.body && d < 7; d++) {
-      const r = cur.getBoundingClientRect();
-      const ox = Math.max(0, Math.min(ix2, r.right) - Math.max(ix1, r.left));
-      const oy = Math.max(0, Math.min(iy2, r.bottom) - Math.max(iy1, r.top));
-      const inter = ox * oy;
-      const rArea = Math.max(1, r.width * r.height);
-      const ov = inter / Math.min(itemArea, rArea);
-      const sizeRatio = Math.max(rArea / itemArea, itemArea / rArea);
-      if (ov >= 0.45 && sizeRatio <= 3.5) {
-        if (isHiddenTree(cur, window)) return { keep: false, clean: '' };
-        const clipped = clipToAncestors(r, cur, window);
-        if (!clipped) return { keep: false, clean: '' };
-        const visTxt = fastText(cur, window);
-        let clean = '';
-        if (visTxt && item.name && item.name.length > visTxt.length + 8 && item.name.indexOf(visTxt) !== -1) {
-          clean = visTxt.slice(0, 100);
-        }
-        return { keep: true, clean };
-      }
-      cur = cur.parentElement;
-    }
-    return { keep: false, clean: '' };
-  };
-
-  const dropped = [];
-  const cleaned = {};
-  for (let k = 0; k < ITEMS.length; k++) {
-    const it = ITEMS[k];
-    const cx = Math.max(1, Math.min(vw - 2, it.x + it.w / 2));
-    const cy = Math.max(1, Math.min(vh - 2, it.y + it.h / 2));
-    let res = matchAtPoint(cx, cy, it);
-    if (!res.keep && it.w >= 16) {
-      const ax = Math.max(1, Math.min(vw - 2, it.x + Math.min(it.w * 0.25, 16)));
-      res = matchAtPoint(ax, cy, it);
-    }
-    if (!res.keep) {
-      dropped.push(it.i);
-    } else if (res.clean) {
-      cleaned[String(it.i)] = res.clean;
-    }
-  }
-  return JSON.stringify({ dropped, cleaned });
+  return JSON.stringify({
+    clickables,
+    cards,
+    content_sample: textParts.join('\n'),
+    overlay_detected: overlayDetected,
+  });
 })()
 """
 )
@@ -583,13 +492,13 @@ def _is_duplicate_of_existing(
     return False
 
 
-async def collect_dom_supplement_bundle(
+async def collect_dom_supplement_info(
     session: RawCdpSession,
     *,
     include_offscreen: bool,
     timeout: float = 2.5,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Read-only isolated-world visual DOM scan for clickables, cards, and visible content hash."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool]:
+    """Read-only isolated-world DOM scan returning `(clickables, cards, content_fp, overlay_detected)`."""
     expr = _DOM_SUPPLEMENT_JS_TEMPLATE.replace(
         "__INCLUDE_OFFSCREEN__", "true" if include_offscreen else "false"
     )
@@ -602,8 +511,22 @@ async def collect_dom_supplement_bundle(
                 cards = [c for c in (parsed.get("cards") or ()) if isinstance(c, dict)]
                 sample = str(parsed.get("content_sample") or "").strip()
                 fp = hashlib.sha256(sample.encode("utf-8")).hexdigest()[:12] if sample else ""
-                return clickables, cards, fp
-    return [], [], ""
+                overlay_detected = bool(parsed.get("overlay_detected"))
+                return clickables, cards, fp, overlay_detected
+    return [], [], "", False
+
+
+async def collect_dom_supplement_bundle(
+    session: RawCdpSession,
+    *,
+    include_offscreen: bool,
+    timeout: float = 2.5,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Backwards-compatible 3-tuple wrapper returning `(clickables, cards, content_fp)`."""
+    clickables, cards, fp, _ov = await collect_dom_supplement_info(
+        session, include_offscreen=include_offscreen, timeout=timeout
+    )
+    return clickables, cards, fp
 
 
 async def collect_dom_clickable_supplement(
@@ -613,61 +536,10 @@ async def collect_dom_clickable_supplement(
     timeout: float = 2.5,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Backwards-compatible wrapper returning `(clickables, cards)`."""
-    clickables, cards, _fp = await collect_dom_supplement_bundle(
+    clickables, cards, _fp, _ov = await collect_dom_supplement_info(
         session, include_offscreen=include_offscreen, timeout=timeout
     )
     return clickables, cards
-
-
-async def audit_ax_elements_visibility(
-    session: RawCdpSession,
-    elements: list[SnapshotElement],
-    *,
-    include_offscreen: bool,
-    vp_w: float,
-    vp_h: float,
-    timeout: float = 2.0,
-) -> list[SnapshotElement]:
-    """Batched isolated-world check filtering CSS-hidden/occluded AX controls & cleaning polluted names."""
-    if include_offscreen or not elements or vp_w <= 0 or vp_h <= 0:
-        return elements
-    probe_items: list[dict[str, Any]] = []
-    for idx, el in enumerate(elements):
-        if el.bounds.x + el.bounds.width <= 0 or el.bounds.y + el.bounds.height <= 0:
-            continue
-        if el.bounds.x >= vp_w or el.bounds.y >= vp_h:
-            continue
-        probe_items.append(
-            {
-                "i": idx,
-                "x": el.bounds.x,
-                "y": el.bounds.y,
-                "w": el.bounds.width,
-                "h": el.bounds.height,
-                "role": el.role,
-                "name": el.name,
-            }
-        )
-    if not probe_items:
-        return elements
-    expr = _AX_VISIBILITY_AUDIT_JS_TEMPLATE.replace("__ITEMS_JSON__", json.dumps(probe_items, ensure_ascii=False))
-    with suppress(Exception):
-        raw = await session.evaluate_isolated(expr, timeout=timeout)
-        if isinstance(raw, str) and raw.startswith("{"):
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("dropped"), list):
-                dropped_set = {int(i) for i in parsed["dropped"] if isinstance(i, int)}
-                cleaned = parsed.get("cleaned") if isinstance(parsed.get("cleaned"), dict) else {}
-                kept: list[SnapshotElement] = []
-                for idx, el in enumerate(elements):
-                    if idx in dropped_set:
-                        continue
-                    clean_name = cleaned.get(str(idx))
-                    if isinstance(clean_name, str) and clean_name.strip():
-                        el.name = redact_text(clean_name.strip())[:100]
-                    kept.append(el)
-                return kept
-    return elements
 
 
 def _parse_and_sort_cards(dom_cards: list[dict[str, Any]]) -> list[tuple[dict[str, Any], ElementBounds]]:
@@ -720,7 +592,6 @@ def _append_dom_clickables(
         txt = redact_text(str(item.get("text") or "").strip())[:100]
         if not txt or _is_duplicate_of_existing(elements, ib, txt):
             continue
-        # Skip standalone tiny numeric badge counters (e.g. "91") sitting inside/next to an already captured control.
         if txt.isdigit() and ib.width <= 30.0 and ib.height <= 24.0:
             if any(bounds_contains_center(ex.bounds, ib) for ex in elements if ex.name):
                 continue
@@ -780,10 +651,7 @@ def merge_dom_supplement(
     vp_w: float,
     vp_h: float,
 ) -> int:
-    """Enrich AX elements with card summaries and append uncaptured DOM clickables/cards.
-
-    Returns the additional count of offscreen supplemental elements skipped.
-    """
+    """Enrich AX elements with card summaries and append uncaptured DOM clickables/cards."""
     parsed_cards = _parse_and_sort_cards(dom_cards)
     enriched_indices = _enrich_elements_from_cards(elements, parsed_cards)
     offscreen = _append_dom_clickables(

@@ -1,0 +1,350 @@
+"""Shared visibility helpers and isolated-world AX element visibility/coherence audit."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import json
+from typing import Any
+
+from .core.redaction import redact_text
+from .core.transport import RawCdpSession
+from .models import SnapshotElement
+
+_VISIBILITY_HELPERS_JS = r"""
+  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+  const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+  const isScaleZero = (tr) => {
+    if (!tr || tr === 'none') return false;
+    const m = tr.match(/matrix\(([^)]+)\)/);
+    if (m) {
+      const p = m[1].split(',').map(Number);
+      if (p.length >= 4 && (Math.hypot(p[0], p[1]) < 0.02 || Math.hypot(p[2], p[3]) < 0.02)) return true;
+    }
+    const m3 = tr.match(/matrix3d\(([^)]+)\)/);
+    if (m3) {
+      const p = m3[1].split(',').map(Number);
+      if (p.length >= 16 && (Math.hypot(p[0], p[1], p[2]) < 0.02 || Math.hypot(p[4], p[5], p[6]) < 0.02)) return true;
+    }
+    return false;
+  };
+  const isZeroClip = (st) => {
+    const clip = st.clip || '';
+    if (/rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)/i.test(clip)) return true;
+    const cp = st.clipPath || '';
+    if (!cp || cp === 'none') return false;
+    if (/inset\(\s*(?:50%|100%)/i.test(cp) || /circle\(\s*0(?:px|%)?/i.test(cp)) return true;
+    if (/polygon\(\s*0(?:px|%)?\s+0(?:px|%)?(?:\s*,\s*0(?:px|%)?\s+0(?:px|%)?)*\s*\)/i.test(cp)) return true;
+    return false;
+  };
+  const hiddenCache = new WeakMap();
+  const clipCache = new WeakMap();
+  const isHiddenEl = (el, win) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (hiddenCache.has(el)) return hiddenCache.get(el);
+    let hidden = false;
+    if (SKIP_TEXT_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
+      hidden = true;
+    } else {
+      const st = (win || window).getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
+        hidden = true;
+      } else {
+        const op = parseFloat(st.opacity || '1');
+        if ((!Number.isNaN(op) && op < 0.05) || isScaleZero(st.transform) || isZeroClip(st)) {
+          hidden = true;
+        } else if (st.pointerEvents === 'none' && !Number.isNaN(op) && op < 0.15) {
+          hidden = true;
+        } else if (CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY)) {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 1 || r.height <= 1) hidden = true;
+        }
+      }
+    }
+    hiddenCache.set(el, hidden);
+    return hidden;
+  };
+  const isHiddenTree = (el, win) => {
+    let cur = el;
+    let d = 0;
+    const doc = el && el.ownerDocument;
+    while (cur && cur.nodeType === 1 && d < 14) {
+      if (isHiddenEl(cur, win)) return true;
+      if (doc && (cur === doc.body || cur === doc.documentElement)) break;
+      cur = cur.parentElement;
+      d++;
+    }
+    return false;
+  };
+  const getClippedRect = (el, win) => {
+    if (!el || el.nodeType !== 1) return null;
+    if (clipCache.has(el)) return clipCache.get(el);
+    let box = null;
+    let cur = el.parentElement;
+    let depth = 0;
+    const doc = el.ownerDocument;
+    while (cur && cur.nodeType === 1 && depth < 14) {
+      if (doc && (cur === doc.body || cur === doc.documentElement)) break;
+      depth++;
+      const st = (win || window).getComputedStyle(cur);
+      if (st) {
+        const cx = CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflow);
+        const cy = CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow);
+        if (cx || cy) {
+          const cr = cur.getBoundingClientRect();
+          if ((cx && cr.width <= 1) || (cy && cr.height <= 1)) {
+            const empty = { empty: true };
+            clipCache.set(el, empty);
+            return empty;
+          }
+          const nl = cx ? cr.left : -1e9, nr = cx ? cr.right : 1e9;
+          const nt = cy ? cr.top : -1e9, nb = cy ? cr.bottom : 1e9;
+          box = !box
+            ? { left: nl, top: nt, right: nr, bottom: nb }
+            : { left: Math.max(box.left, nl), top: Math.max(box.top, nt), right: Math.min(box.right, nr), bottom: Math.min(box.bottom, nb) };
+        }
+      }
+      cur = cur.parentElement;
+    }
+    clipCache.set(el, box);
+    return box;
+  };
+  const clipToAncestors = (rc, el, win) => {
+    const cb = getClippedRect(el, win);
+    if (!cb) return rc;
+    if (cb.empty) return null;
+    const left = Math.max(rc.left, cb.left), top = Math.max(rc.top, cb.top);
+    const right = Math.min(rc.right, cb.right), bottom = Math.min(rc.bottom, cb.bottom);
+    if (right - left < 4 || bottom - top < 4) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top };
+  };
+  const fastText = (el, win) => {
+    if (!el) return '';
+    if (el.childElementCount === 0) {
+      return String(el.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    const parts = [];
+    const stack = [el];
+    let budget = 72;
+    while (stack.length > 0 && budget > 0) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const s = String(node.nodeValue || '').trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node !== el && isHiddenEl(node, win)) continue;
+      budget--;
+      const kids = node.childNodes;
+      for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  };
+"""
+
+_AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
+    "(() => {\n"
+    "  const ITEMS = __ITEMS_JSON__;\n"
+    "  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;\n"
+    "  const vh = window.innerHeight || document.documentElement.clientHeight || 800;\n"
+    + _VISIBILITY_HELPERS_JS
+    + r"""
+  const FORM_LABEL_ROLES = new Set([
+    'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton'
+  ]);
+  const INPUT_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+  const NORM_STRIP_RE = /[\s.,:;!?()[\]{}<>'"/\\|·•\-–—_+%￥$¥@#*&^~`，。！？；：“”‘’（）【】《》、]/g;
+  const normText = (s) => String(s || '').toLowerCase().replace(NORM_STRIP_RE, '');
+
+  const collectVisibleLabel = (el, visTxt) => {
+    const parts = [];
+    if (visTxt) parts.push(visTxt);
+    const attrs = ['aria-label', 'title', 'placeholder', 'alt'];
+    for (let i = 0; i < attrs.length; i++) {
+      const v = String(el.getAttribute(attrs[i]) || '').trim();
+      if (v) parts.push(v);
+    }
+    if (typeof el.value === 'string' && el.value.trim()) parts.push(el.value.trim());
+    const img = el.querySelector && el.querySelector('img[alt]');
+    if (img) {
+      const alt = String(img.getAttribute('alt') || '').trim();
+      if (alt) parts.push(alt);
+    }
+    return parts.join(' ').trim();
+  };
+
+  const isNameCoherent = (item, cur, visTxt) => {
+    if (!item.name || FORM_LABEL_ROLES.has(item.role) || INPUT_TAGS.has(cur.tagName)) return true;
+    const expected = normText(item.name);
+    if (expected.length < 2) return true;
+    const actual = normText(collectVisibleLabel(cur, visTxt));
+    if (!actual) return true;
+    if (actual.indexOf(expected) !== -1 || expected.indexOf(actual) !== -1) return true;
+    const shorter = expected.length <= actual.length ? expected : actual;
+    const longer = expected.length <= actual.length ? actual : expected;
+    let hits = 0;
+    for (let i = 0; i < shorter.length; i++) {
+      if (longer.indexOf(shorter[i]) !== -1) hits++;
+    }
+    return (hits / shorter.length) >= 0.30;
+  };
+
+  const isCoveringOverlay = (el) => {
+    let cur = el;
+    for (let k = 0; cur && cur !== document.body && k < 7; k++) {
+      const role = String(cur.getAttribute('role') || '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') return true;
+      const st = window.getComputedStyle(cur);
+      if (st && (st.position === 'fixed' || st.position === 'absolute')) {
+        const z = parseInt(st.zIndex || '0', 10);
+        const r = cur.getBoundingClientRect();
+        if ((!Number.isNaN(z) && z >= 10 && r.width >= vw * 0.45 && r.height >= vh * 0.45) ||
+            (role === 'presentation' && r.width >= vw * 0.80 && r.height >= vh * 0.80)) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const matchAtPoint = (px, py, item) => {
+    if (px < 0 || py < 0 || px >= vw || py >= vh) return { keep: true, clean: '', overlay: false };
+    let el = document.elementFromPoint(px, py);
+    let sd = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && sd < 4) {
+      const inner = el.shadowRoot.elementFromPoint(px, py);
+      if (!inner || inner === el) break;
+      el = inner;
+      sd++;
+    }
+    if (!el) return { keep: false, clean: '', overlay: false };
+    if (el.tagName === 'IFRAME') return { keep: true, clean: '', overlay: false };
+    const ix1 = item.x, iy1 = item.y, ix2 = item.x + item.w, iy2 = item.y + item.h;
+    const itemArea = Math.max(1, item.w * item.h);
+    let cur = el;
+    for (let d = 0; cur && cur !== document.body && d < 7; d++) {
+      const r = cur.getBoundingClientRect();
+      const ox = Math.max(0, Math.min(ix2, r.right) - Math.max(ix1, r.left));
+      const oy = Math.max(0, Math.min(iy2, r.bottom) - Math.max(iy1, r.top));
+      const inter = ox * oy;
+      const rArea = Math.max(1, r.width * r.height);
+      const ov = inter / Math.min(itemArea, rArea);
+      const sizeRatio = Math.max(rArea / itemArea, itemArea / rArea);
+      if (ov >= 0.45 && sizeRatio <= 3.5) {
+        if (isHiddenTree(cur, window)) return { keep: false, clean: '', overlay: false };
+        const clipped = clipToAncestors(r, cur, window);
+        if (!clipped) return { keep: false, clean: '', overlay: false };
+        const visTxt = fastText(cur, window);
+        if (!isNameCoherent(item, cur, visTxt)) {
+          cur = cur.parentElement;
+          continue;
+        }
+        let clean = '';
+        if (visTxt && item.name && item.name.length > visTxt.length + 8 && item.name.indexOf(visTxt) !== -1) {
+          clean = visTxt.slice(0, 100);
+        }
+        return { keep: true, clean, overlay: false };
+      }
+      cur = cur.parentElement;
+    }
+    return { keep: false, clean: '', overlay: isCoveringOverlay(el) };
+  };
+
+  const dropped = [];
+  const cleaned = {};
+  let overlayOccluded = 0;
+  for (let k = 0; k < ITEMS.length; k++) {
+    const it = ITEMS[k];
+    const cx = Math.max(1, Math.min(vw - 2, it.x + it.w / 2));
+    const cy = Math.max(1, Math.min(vh - 2, it.y + it.h / 2));
+    let res = matchAtPoint(cx, cy, it);
+    if (!res.keep && it.w >= 16) {
+      const ax = Math.max(1, Math.min(vw - 2, it.x + Math.min(it.w * 0.25, 16)));
+      res = matchAtPoint(ax, cy, it);
+    }
+    if (!res.keep) {
+      dropped.push(it.i);
+      if (res.overlay) overlayOccluded++;
+    } else if (res.clean) {
+      cleaned[String(it.i)] = res.clean;
+    }
+  }
+  return JSON.stringify({ dropped, cleaned, overlay_occluded: overlayOccluded });
+})()
+"""
+)
+
+
+async def audit_ax_elements_visibility_detailed(
+    session: RawCdpSession,
+    elements: list[SnapshotElement],
+    *,
+    include_offscreen: bool,
+    vp_w: float,
+    vp_h: float,
+    timeout: float = 2.0,
+) -> tuple[list[SnapshotElement], int]:
+    """Filter CSS-hidden/occluded/incoherent AX controls and return `(kept, overlay_occluded_count)`."""
+    if include_offscreen or not elements or vp_w <= 0 or vp_h <= 0:
+        return elements, 0
+    probe_items: list[dict[str, Any]] = []
+    for idx, el in enumerate(elements):
+        if el.bounds.x + el.bounds.width <= 0 or el.bounds.y + el.bounds.height <= 0:
+            continue
+        if el.bounds.x >= vp_w or el.bounds.y >= vp_h:
+            continue
+        probe_items.append(
+            {
+                "i": idx,
+                "x": el.bounds.x,
+                "y": el.bounds.y,
+                "w": el.bounds.width,
+                "h": el.bounds.height,
+                "role": el.role,
+                "name": el.name,
+            }
+        )
+    if not probe_items:
+        return elements, 0
+    expr = _AX_VISIBILITY_AUDIT_JS_TEMPLATE.replace("__ITEMS_JSON__", json.dumps(probe_items, ensure_ascii=False))
+    with suppress(Exception):
+        raw = await session.evaluate_isolated(expr, timeout=timeout)
+        if isinstance(raw, str) and raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("dropped"), list):
+                dropped_set = {int(i) for i in parsed["dropped"] if isinstance(i, int)}
+                cleaned = parsed.get("cleaned") if isinstance(parsed.get("cleaned"), dict) else {}
+                overlay_occluded = max(0, int(parsed.get("overlay_occluded") or 0))
+                kept: list[SnapshotElement] = []
+                for idx, el in enumerate(elements):
+                    if idx in dropped_set:
+                        continue
+                    clean_name = cleaned.get(str(idx))
+                    if isinstance(clean_name, str) and clean_name.strip():
+                        el.name = redact_text(clean_name.strip())[:100]
+                    kept.append(el)
+                return kept, overlay_occluded
+    return elements, 0
+
+
+async def audit_ax_elements_visibility(
+    session: RawCdpSession,
+    elements: list[SnapshotElement],
+    *,
+    include_offscreen: bool,
+    vp_w: float,
+    vp_h: float,
+    timeout: float = 2.0,
+) -> list[SnapshotElement]:
+    """Backwards-compatible wrapper returning only the kept AX elements."""
+    kept, _occluded = await audit_ax_elements_visibility_detailed(
+        session,
+        elements,
+        include_offscreen=include_offscreen,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        timeout=timeout,
+    )
+    return kept

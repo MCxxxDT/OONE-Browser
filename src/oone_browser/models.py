@@ -168,6 +168,8 @@ class SnapshotPayload(BaseModel):
     scroll_y: float = 0.0
     element_count: int = 0
     offscreen_count: int = 0
+    overlay_detected: bool = False
+    occluded_count: int = 0
     truncated: bool = False
     captured_at_utc: str = ""
     content_fingerprint: str = ""

@@ -36,16 +36,20 @@ _READ_TEXT_JS_TEMPLATE = r"""
     'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE',
     'SECTION', 'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR', 'UL', 'BR'
   ]);
+  const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+  const HARD_CLIP_OVERFLOWS = new Set(['hidden', 'clip']);
+  const PUA_RE = /[\uE000-\uF8FF]/;
 
-  const intersects = (rc) => {
+  const intersectsScreen = (rc, dx, dy) => {
     if (!rc || (rc.width <= 0 && rc.height <= 0)) return false;
     if (FULL_PAGE && !REGION) return true;
-    return rc.right > rx1 && rc.left < rx2 && rc.bottom > ry1 && rc.top < ry2;
+    const l = rc.left + dx, t = rc.top + dy, r = rc.right + dx, b = rc.bottom + dy;
+    return r > rx1 && l < rx2 && b > ry1 && t < ry2;
   };
 
   const hiddenCache = new WeakMap();
   const clipCache = new WeakMap();
-  const CLIP_OVERFLOWS = new Set(['hidden', 'clip', 'scroll', 'auto']);
+  const hardClipCache = new WeakMap();
 
   const isScaleZero = (tr) => {
     if (!tr || tr === 'none') return false;
@@ -72,30 +76,37 @@ _READ_TEXT_JS_TEMPLATE = r"""
     return false;
   };
 
-  const getClippedRect = (el) => {
+  const getClippedRect = (el, win, hardClipOnly) => {
     if (!el || el.nodeType !== 1) return null;
-    if (clipCache.has(el)) return clipCache.get(el);
+    const cache = hardClipOnly ? hardClipCache : clipCache;
+    if (cache.has(el)) return cache.get(el);
+    const clipSet = hardClipOnly ? HARD_CLIP_OVERFLOWS : CLIP_OVERFLOWS;
+    const doc = el.ownerDocument;
     let box = null;
     let cur = el;
     let depth = 0;
-    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 14) {
+    while (cur && cur.nodeType === 1 && (!doc || (cur !== doc.body && cur !== doc.documentElement)) && depth < 14) {
       depth++;
-      const st = window.getComputedStyle(cur);
+      const st = (win || window).getComputedStyle(cur);
       if (st) {
-        const cx = CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflow);
-        const cy = CLIP_OVERFLOWS.has(st.overflowY) || CLIP_OVERFLOWS.has(st.overflow);
+        const cx = clipSet.has(st.overflowX) || clipSet.has(st.overflow);
+        const cy = clipSet.has(st.overflowY) || clipSet.has(st.overflow);
         if (cx || cy) {
           const cr = cur.getBoundingClientRect();
           if ((cx && cr.width <= 1) || (cy && cr.height <= 1)) {
             const empty = { empty: true };
-            clipCache.set(el, empty);
+            cache.set(el, empty);
             return empty;
           }
           if (cr.width > 0 && cr.height > 0) {
-            const nl = cx ? cr.left : -1e9;
-            const nr = cx ? cr.right : 1e9;
-            const nt = cy ? cr.top : -1e9;
-            const nb = cy ? cr.bottom : 1e9;
+            const bl = parseFloat(st.borderLeftWidth || '0') || 0;
+            const br = parseFloat(st.borderRightWidth || '0') || 0;
+            const bt = parseFloat(st.borderTopWidth || '0') || 0;
+            const bb = parseFloat(st.borderBottomWidth || '0') || 0;
+            const nl = cx ? (cr.left + bl) : -1e9;
+            const nr = cx ? (cr.right - br) : 1e9;
+            const nt = cy ? (cr.top + bt) : -1e9;
+            const nb = cy ? (cr.bottom - bb) : 1e9;
             if (!box) {
               box = { left: nl, top: nt, right: nr, bottom: nb };
             } else {
@@ -111,54 +122,31 @@ _READ_TEXT_JS_TEMPLATE = r"""
       }
       cur = cur.parentElement;
     }
-    clipCache.set(el, box);
+    cache.set(el, box);
     return box;
   };
 
-  const intersectWithClip = (rc, parentEl) => {
+  const intersectWithClip = (rc, parentEl, win, hardClipOnly) => {
     if (!rc || (rc.width <= 0 && rc.height <= 0)) return null;
-    const cb = getClippedRect(parentEl);
+    const cb = getClippedRect(parentEl, win, hardClipOnly);
     if (!cb) return rc;
     if (cb.empty) return null;
     const left = Math.max(rc.left, cb.left);
     const top = Math.max(rc.top, cb.top);
     const right = Math.min(rc.right, cb.right);
     const bottom = Math.min(rc.bottom, cb.bottom);
-    if (right <= left || bottom <= top) return null;
+    if (right - left < 3 || bottom - top < 3) return null;
     return { left, top, right, bottom, width: right - left, height: bottom - top };
   };
 
-  const isCoveredByOverlay = (pel, visRc) => {
-    if (FULL_PAGE && !REGION) return false;
-    const cx = Math.max(rx1 + 1, Math.min(rx2 - 1, (Math.max(visRc.left, rx1) + Math.min(visRc.right, rx2)) / 2));
-    const cy = Math.max(ry1 + 1, Math.min(ry2 - 1, (Math.max(visRc.top, ry1) + Math.min(visRc.bottom, ry2)) / 2));
-    if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) return false;
-    const top = document.elementFromPoint(cx, cy);
-    if (!top || top === pel || pel.contains(top) || top.contains(pel)) return false;
-    // Only reject when the covering element belongs to a positioned overlay/dropdown/modal with opaque bg or zIndex.
-    let cur = top;
-    for (let k = 0; cur && cur !== document.body && k < 6; k++) {
-      if (cur.contains(pel)) return false;
-      const st = window.getComputedStyle(cur);
-      if (st && (st.position === 'fixed' || st.position === 'absolute' || st.position === 'sticky')) {
-        const bg = st.backgroundColor || '';
-        const opaque = bg && bg !== 'transparent' && !/rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/i.test(bg);
-        const z = parseInt(st.zIndex || '0', 10);
-        if (opaque || (!Number.isNaN(z) && z >= 10)) return true;
-      }
-      cur = cur.parentElement;
-    }
-    return false;
-  };
-
-  const isHiddenEl = (el) => {
+  const isHiddenEl = (el, win) => {
     if (!el || el.nodeType !== 1) return false;
     if (hiddenCache.has(el)) return hiddenCache.get(el);
     let hidden = false;
     if (SKIP_TAGS.has(el.tagName) || el.hidden || el.getAttribute('aria-hidden') === 'true') {
       hidden = true;
     } else {
-      const st = window.getComputedStyle(el);
+      const st = (win || window).getComputedStyle(el);
       if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
         hidden = true;
       } else {
@@ -177,112 +165,187 @@ _READ_TEXT_JS_TEMPLATE = r"""
     return hidden;
   };
 
-  const lines = [];
-  const puaSpans = [];
-  const PUA_RE = /[\uE000-\uF8FF]/;
-  let curLine = [];
-  let totalChars = 0;
-  let truncated = false;
-
-  const flushLine = () => {
-    if (!curLine.length) return;
-    const joined = curLine.join(' ').replace(/\s+/g, ' ').trim();
-    curLine = [];
-    if (!joined) return;
-    if (lines.length && lines[lines.length - 1] === joined) return;
-    if (totalChars + joined.length + 1 > MAX_CHARS) {
-      const rem = Math.max(0, MAX_CHARS - totalChars);
-      if (rem > 0) lines.push(joined.slice(0, rem));
-      totalChars = MAX_CHARS;
-      truncated = true;
-      return;
+  const isCoveredByOverlay = (doc, win, pel, visRc, dvw, dvh, dx, dy) => {
+    if (FULL_PAGE && !REGION) return false;
+    const lrx1 = Math.max(0, rx1 - dx), lry1 = Math.max(0, ry1 - dy);
+    const lrx2 = Math.min(dvw, rx2 - dx), lry2 = Math.min(dvh, ry2 - dy);
+    if (lrx2 <= lrx1 || lry2 <= lry1) return false;
+    const cx = Math.max(lrx1 + 1, Math.min(lrx2 - 1, (Math.max(visRc.left, lrx1) + Math.min(visRc.right, lrx2)) / 2));
+    const cy = Math.max(lry1 + 1, Math.min(lry2 - 1, (Math.max(visRc.top, lry1) + Math.min(visRc.bottom, lry2)) / 2));
+    if (cx < 0 || cy < 0 || cx >= dvw || cy >= dvh) return false;
+    let top = doc.elementFromPoint(cx, cy);
+    let sd = 0;
+    while (top && top.shadowRoot && typeof top.shadowRoot.elementFromPoint === 'function' && sd < 4) {
+      const inner = top.shadowRoot.elementFromPoint(cx, cy);
+      if (!inner || inner === top) break;
+      top = inner;
+      sd++;
     }
-    lines.push(joined);
-    totalChars += joined.length + 1;
+    if (!top || top === pel || pel.contains(top) || top.contains(pel)) return false;
+    let cur = top;
+    for (let k = 0; cur && cur !== doc.body && k < 6; k++) {
+      if (cur.contains(pel)) return false;
+      const st = (win || window).getComputedStyle(cur);
+      if (st && (st.position === 'fixed' || st.position === 'absolute' || st.position === 'sticky')) {
+        const bg = st.backgroundColor || '';
+        const opaque = bg && bg !== 'transparent' && !/rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)/i.test(bg);
+        const z = parseInt(st.zIndex || '0', 10);
+        if (opaque || (!Number.isNaN(z) && z >= 10)) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   };
 
-  const root = document.body || document.documentElement;
-  if (root) {
-    const walker = document.createTreeWalker(
-      root,
-      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-      {
-        acceptNode(node) {
-          if (node.nodeType === 1) {
-            if (isHiddenEl(node)) return NodeFilter.FILTER_REJECT;
-            return NodeFilter.FILTER_ACCEPT;
-          }
-          const raw = String(node.nodeValue || '').trim();
-          if (!raw) return NodeFilter.FILTER_SKIP;
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      }
-    );
-
-    const range = document.createRange();
+  const runReadPass = (skipOverlayCheck) => {
+    const lines = [];
+    const puaSpans = [];
+    let curLine = [];
+    let totalChars = 0;
+    let truncated = false;
+    let overlayDropped = 0;
     let visited = 0;
     const MAX_NODES = 12000;
-    let node = walker.nextNode();
-    while (node && !truncated && visited < MAX_NODES) {
-      visited++;
-      if (node.nodeType === 1) {
-        if (BLOCK_TAGS.has(node.tagName)) {
-          flushLine();
+    let scannedIframes = 0;
+
+    const flushLine = () => {
+      if (!curLine.length) return;
+      const joined = curLine.join(' ').replace(/\s+/g, ' ').trim();
+      curLine = [];
+      if (!joined) return;
+      if (lines.length && lines[lines.length - 1] === joined) return;
+      if (totalChars + joined.length + 1 > MAX_CHARS) {
+        const rem = Math.max(0, MAX_CHARS - totalChars);
+        if (rem > 0) lines.push(joined.slice(0, rem));
+        totalChars = MAX_CHARS;
+        truncated = true;
+        return;
+      }
+      lines.push(joined);
+      totalChars += joined.length + 1;
+    };
+
+    const walkSubtree = (rootNode, doc, win, dx, dy) => {
+      if (!rootNode || truncated || visited >= MAX_NODES) return;
+      const dvw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || vw;
+      const dvh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || vh;
+      const walker = doc.createTreeWalker(
+        rootNode,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+        {
+          acceptNode(node) {
+            if (node.nodeType === 1) {
+              if (isHiddenEl(node, win)) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+            const raw = String(node.nodeValue || '').trim();
+            if (!raw) return NodeFilter.FILTER_SKIP;
+            return NodeFilter.FILTER_ACCEPT;
+          },
         }
-        // Also capture non-empty input/textarea values inside the region so form fields are readable!
-        if ((node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') && node.type !== 'password' && node.type !== 'hidden') {
-          const val = String(node.value || '').trim();
-          if (val) {
-            const rc = node.getBoundingClientRect();
-            if (intersects(rc)) {
-              const fieldLabel = [
-                node.getAttribute('aria-label') || '',
-                node.getAttribute('name') || '',
-                node.getAttribute('id') || '',
-                node.getAttribute('placeholder') || '',
-              ].join(' ');
-              curLine.push(REDACT && SECRET_LABEL_RE.test(fieldLabel) ? '[REDACTED]' : val);
-              flushLine();
+      );
+
+      const range = doc.createRange();
+      let node = walker.nextNode();
+      while (node && !truncated && visited < MAX_NODES) {
+        visited++;
+        if (node.nodeType === 1) {
+          if (BLOCK_TAGS.has(node.tagName)) flushLine();
+          if (node.shadowRoot) {
+            flushLine();
+            walkSubtree(node.shadowRoot, doc, win, dx, dy);
+            flushLine();
+          }
+          if (node.tagName === 'IFRAME' && scannedIframes < 6) {
+            const ir = node.getBoundingClientRect();
+            if (ir.width >= 40 && ir.height >= 40 && intersectsScreen(ir, dx, dy)) {
+              try {
+                const idoc = node.contentDocument;
+                const iwin = node.contentWindow;
+                if (idoc && iwin && idoc.body) {
+                  scannedIframes++;
+                  flushLine();
+                  walkSubtree(idoc.body, idoc, iwin, dx + ir.left, dy + ir.top);
+                  flushLine();
+                }
+              } catch (_e) {}
             }
           }
-        }
-      } else if (node.nodeType === 3) {
-        const txt = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
-        if (txt) {
-          let keep = FULL_PAGE && !REGION;
-          let measuredRc = null;
-          const pel = node.parentElement;
-          const hasPua = PUA_RE.test(txt);
-          if (!keep || hasPua) {
+          if ((node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') && node.type !== 'password' && node.type !== 'hidden') {
+            const val = String(node.value || '').trim();
+            if (val) {
+              const rawRc = node.getBoundingClientRect();
+              const visRc = intersectWithClip(rawRc, node, win, FULL_PAGE && !REGION);
+              if (visRc && intersectsScreen(visRc, dx, dy)) {
+                const covered = !skipOverlayCheck && isCoveredByOverlay(doc, win, node, visRc, dvw, dvh, dx, dy);
+                if (covered) {
+                  overlayDropped++;
+                } else {
+                  const fieldLabel = [
+                    node.getAttribute('aria-label') || '',
+                    node.getAttribute('name') || '',
+                    node.getAttribute('id') || '',
+                    node.getAttribute('placeholder') || '',
+                  ].join(' ');
+                  curLine.push(REDACT && SECRET_LABEL_RE.test(fieldLabel) ? '[REDACTED]' : val);
+                  flushLine();
+                }
+              }
+            }
+          }
+        } else if (node.nodeType === 3) {
+          const txt = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+          if (txt) {
+            const pel = node.parentElement;
+            const hasPua = PUA_RE.test(txt);
+            const hardOnly = FULL_PAGE && !REGION;
+            let measuredRc = null;
             try {
               range.selectNodeContents(node);
-              const rawRc = range.getBoundingClientRect();
-              measuredRc = intersectWithClip(rawRc, pel);
+              measuredRc = intersectWithClip(range.getBoundingClientRect(), pel, win, hardOnly);
             } catch (_e) {
-              measuredRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel) : null;
+              measuredRc = pel ? intersectWithClip(pel.getBoundingClientRect(), pel, win, hardOnly) : null;
             }
-            if (!keep) {
-              keep = measuredRc ? (intersects(measuredRc) && (!pel || !isCoveredByOverlay(pel, measuredRc))) : false;
+            let keep = false;
+            if (measuredRc && intersectsScreen(measuredRc, dx, dy)) {
+              if (hardOnly || skipOverlayCheck || !pel) {
+                keep = true;
+              } else if (isCoveredByOverlay(doc, win, pel, measuredRc, dvw, dvh, dx, dy)) {
+                overlayDropped++;
+              } else {
+                keep = true;
+              }
             }
-          }
-          if (keep) {
-            curLine.push(txt);
-            if (hasPua && measuredRc && measuredRc.width > 0 && measuredRc.height > 0 && puaSpans.length < 30) {
-              const x1 = Math.max(0, Math.floor(measuredRc.left));
-              const y1 = Math.max(0, Math.floor(measuredRc.top));
-              const w = Math.max(1, Math.ceil(measuredRc.right) - x1);
-              const h = Math.max(1, Math.ceil(measuredRc.bottom) - y1);
-              puaSpans.push({ raw_text: txt.slice(0, 60), bbox: [x1, y1, w, h] });
-            }
-            if (totalChars + curLine.join(' ').length >= MAX_CHARS) {
-              flushLine();
+            if (keep) {
+              curLine.push(txt);
+              if (hasPua && measuredRc && measuredRc.width > 0 && measuredRc.height > 0 && puaSpans.length < 30) {
+                const x1 = Math.max(0, Math.floor(measuredRc.left + dx));
+                const y1 = Math.max(0, Math.floor(measuredRc.top + dy));
+                const w = Math.max(1, Math.ceil(measuredRc.right + dx) - x1);
+                const h = Math.max(1, Math.ceil(measuredRc.bottom + dy) - y1);
+                puaSpans.push({ raw_text: txt.slice(0, 60), bbox: [x1, y1, w, h] });
+              }
+              if (totalChars + curLine.join(' ').length >= MAX_CHARS) {
+                flushLine();
+              }
             }
           }
         }
+        node = walker.nextNode();
       }
-      node = walker.nextNode();
-    }
-    flushLine();
+      flushLine();
+    };
+
+    const root = document.body || document.documentElement;
+    if (root) walkSubtree(root, document, window, 0, 0);
+    return { lines, puaSpans, truncated, overlayDropped };
+  };
+
+  let pass = runReadPass(false);
+  let backdropFallback = false;
+  if (pass.lines.length === 0 && pass.overlayDropped > 0 && !REGION && !FULL_PAGE) {
+    backdropFallback = true;
+    pass = runReadPass(true);
   }
 
   return JSON.stringify({
@@ -294,9 +357,10 @@ _READ_TEXT_JS_TEMPLATE = r"""
     viewport_h: Math.round(vh),
     scroll_x: Math.round(window.scrollX || window.pageXOffset || 0),
     scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
-    text: lines.join('\n'),
-    pua_spans: puaSpans,
-    truncated: truncated,
+    text: pass.lines.join('\n'),
+    pua_spans: pass.puaSpans,
+    overlay_backdrop_detected: backdropFallback || pass.overlayDropped >= 8,
+    truncated: pass.truncated,
   });
 })()
 """
@@ -410,6 +474,8 @@ async def read_page_text(
         "font_obfuscation_detected": has_pua,
         "text": text_val,
     }
+    if parsed.get("overlay_backdrop_detected"):
+        result["overlay_backdrop_detected"] = True
     if has_pua:
         result["pua_char_count"] = int(pua_info["count"]) if pua_info["detected"] else len(pua_spans)
         result["pua_samples"] = list(pua_info["samples"])

@@ -100,6 +100,22 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "member_id",
         "login_id",
         "uid",
+        "openid",
+        "unionid",
+        "buyerid",
+        "buyer_id",
+        "sellerid",
+        "seller_id",
+        "customerid",
+        "customer_id",
+        "employeeid",
+        "employee_id",
+        "recruiterid",
+        "recruiter_id",
+        "ownerid",
+        "owner_id",
+        "bossid",
+        "boss_id",
     }
 )
 
@@ -122,6 +138,7 @@ _RE_SECRET_LABEL = re.compile(
     r"密码|口令|密钥|秘钥|访问令牌|认证令牌)"
 )
 _RE_OPAQUE_QUERY_BLOB = re.compile(r"^[A-Za-z0-9._~+/=-]{64,}$")
+_RE_ENCRYPTED_ID_KEY = re.compile(r"^enc(?:rypt(?:ed)?)?_?[a-z0-9_]*id$", re.IGNORECASE)
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
 _RE_PUA = re.compile(r"[\uE000-\uF8FF]")
@@ -149,7 +166,7 @@ def _is_pii_key(key: str) -> bool:
 
 def _is_sensitive_query_pair(key: str, value: str) -> bool:
     low = key.strip().lower()
-    if low in _SENSITIVE_QUERY_KEYS or _is_secret_key(key):
+    if low in _SENSITIVE_QUERY_KEYS or _is_secret_key(key) or _RE_ENCRYPTED_ID_KEY.match(low):
         return True
     val = str(value or "").strip()
     if len(val) >= 64 and not val.lower().startswith(("http://", "https://")) and _RE_OPAQUE_QUERY_BLOB.match(val):

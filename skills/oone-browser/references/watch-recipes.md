@@ -1,37 +1,96 @@
-# oone-browser 通用零 LLM 页面变化监听配方
+# oone-browser 7×24 零 LLM 页面变化监听配方（v0.12.0）
 
-`oone-browser watch` 在本地以零大模型消耗的方式监听通用页面变化，并在防抖合并与跨进程自我静默过滤后触发外部回调（例如拉起一次单轮 Headless Coding Agent）。
+`oone-browser watch` 在本地以零大模型消耗的方式监听通用页面变化，支持**后台标签锁定并发值守**、**局部区域/元素/标题精准过滤防误报**、**WebSocket 帧内存过滤（绝不回显原文）**、**脱敏局部变化摘要与串行队列控制**，以及**长跑保活、断线自动重连与健康告警**。
 
-## 1. 纯事件流输出（NDJSON，适合上层编排器管道消费）
+## 1. 后台锁定标签页 + 局部防误报 + 脱敏变化摘要（推荐 7×24 挂机基线）
 
-```powershell
-oone-browser watch --modes nav,title,dom_digest --debounce 1.5 --min-interval 5 --poll-interval 2
-```
-
-每次检测到真实外部变化时，向 `stdout` 输出一行脱敏后的 JSON 事件（不含页面原文与敏感查询参数）：
-
-```json
-{"event_id":"a1b2c3d4e5f6","profile":"default","cdp_port":9222,"sources":["title","dom_digest"],"url":"https://example.com/inbox","title":"(1) Inbox","previous_title":"Inbox","digest_changed":true,"occurred_at_utc":"2026-12-23T07:00:00+00:00","details":{"text_len":1420}}
-```
-
-## 2. 触发单轮外部命令（推荐 `--exec-json` 避免空格路径转义问题）
+通过 `--tab <target_id>` 或 `--url-pattern <substring|glob>` 锁死某个后台标签页（不切换前台活动标签，可同时在多个标签页分别挂起独立监听进程互不干扰），再配合 `--region` / `--selector` / `--title-regex` 屏蔽全页倒计时与轮播广告噪声：
 
 ```powershell
 oone-browser watch `
-  --modes nav,title,dom_digest `
-  --debounce 2.0 `
-  --min-interval 10.0 `
-  --quiet-tail 2.5 `
+  --url-pattern "*inbox*" `
+  --modes title,dom_digest `
+  --selector "#unread-list" `
+  --region 0,60,360,720 `
+  --title-regex "\((\d+)\)" `
+  --include-region-diff `
+  --debounce 1.5 `
+  --min-interval 5 `
+  --poll-interval 2 `
   --exec-json '["python", "handle_event.py"]'
 ```
 
-- 回调进程通过 `stdin` 接收完整脱敏 `WatchEvent` JSON，同时注入环境变量：`OONE_BROWSER_EVENT_ID`、`OONE_BROWSER_PROFILE`、`OONE_BROWSER_CDP_PORT`、`OONE_BROWSER_SOURCES`。
-- **跨进程自我静默**：回调进程运行期间及回调内执行的任意 `oone-browser click/type/scroll/navigate` 都会自动延长该 profile 的跨进程静默租约；静默窗结束瞬间 `watch` 会自动静默刷新页面基线，防止 Agent 自己的操作再次唤醒自己。
+- **`--include-region-diff` 安全护栏**：仅在同时指定了 `--region` 或 `--selector` 时允许开启（绝不输出整页正文），事件 `details.region_diff` 包含经严格脱敏后的 `{before, after, added}` 短摘要，便于轻量前置脚本先做 0 Token 预判再决定是否唤醒大模型。
+- **跨进程自我静默**：回调进程运行期间及回调内执行的任意 `oone-browser click/type/scroll/navigate` 都会自动延长该 profile 的静默租约；静默窗结束瞬间 `watch` 自动刷新基线，避免自己唤醒自己。
 
-## 3. 可选通用网络信号模式
+## 2. 事件输出结构（`change` 与 `health` 双类型 NDJSON）
 
-仅当页面通过实时 WebSocket 或异步 HTTP 更新且无可见文本变化时，可按需开启 `network` 模式并附带通用字节门槛或路径关键字：
+未指定 `--exec` / `--exec-json` 时，每次检测到真实外部变化均向 `stdout` 输出一行脱敏 `WatchEvent` JSON：
+
+```json
+{
+  "event_id": "a1b2c3d4e5f6",
+  "event_kind": "change",
+  "profile": "default",
+  "cdp_port": 9222,
+  "target_id": "TAB_1234",
+  "sources": ["title", "dom_digest"],
+  "url": "https://example.com/inbox",
+  "title": "(2) Inbox",
+  "previous_title": "(1) Inbox",
+  "digest_changed": true,
+  "occurred_at_utc": "2026-12-27T08:00:00+00:00",
+  "details": {
+    "text_len": 48,
+    "title_match": "2",
+    "previous_title_match": "1",
+    "region_diff": {"before": "Unread: 1", "after": "Unread: 2 Hello", "added": "2 Hello"}
+  }
+}
+```
+
+回调进程通过 `stdin` 接收完整 JSON，并注入环境变量：`OONE_BROWSER_EVENT_ID`、`OONE_BROWSER_EVENT_KIND`、`OONE_BROWSER_PROFILE`、`OONE_BROWSER_CDP_PORT`、`OONE_BROWSER_TARGET_ID`、`OONE_BROWSER_SOURCES`。
+
+## 3. WebSocket / 网络推送帧过滤（去心跳、绝不泄露原文）
+
+在不启用 `Runtime.enable` 的前提下，监听 CDP `Network.webSocketFrameReceived` 与 HTTP 响应，可在内存中直接按通道地址与关键字过滤心跳包，且**严禁将原始推送内容写入事件或日志**：
 
 ```powershell
-oone-browser watch --modes nav,title,dom_digest,network --min-bytes 128 --debounce 1.5
+oone-browser watch `
+  --url-pattern "*chat*" `
+  --modes network,title `
+  --ws-url-contains "push" `
+  --payload-contains '"type":"message"' `
+  --payload-exclude '"type":"pong"' `
+  --payload-exclude "heartbeat" `
+  --min-bytes 24 `
+  --debounce 1.0 `
+  --exec-json '["python", "handle_push.py"]'
 ```
+
+## 4. 溢出策略控制（`--overflow coalesce|queue`）
+
+- **`--overflow coalesce`（默认）**：回调执行期间到达的新信号自动合并，待当前回调结束后只触发一次最新状态，适合绝大多数界面盯屏场景。
+- **`--overflow queue --max-queue-size 32`**：回调执行期间到达的防抖批次按到达顺序入有界队列，单飞串行逐条投递（绝不并发踩踏），队列满时丢弃最旧一条并在 `details.dropped_queued_events` 中汇报。
+
+## 5. 7×24 长跑保活、断线自动重连与健康告警（`--keep-alive` / `--auto-reconnect` / `--on-health-exec`）
+
+遇到后台标签休眠、网络抖动断连、标签页被关闭、会话过期跳回登录页或弹出人机验证框时，发出独立的 `event_kind: "health"` 告警事件（`sources` 为 `cdp_disconnected`、`tab_closed`、`reconnected`、`session_expired`、`captcha_detected` 之一），方便外层第一时间推飞书/微信/桌面通知叫人工接管：
+
+```powershell
+oone-browser watch `
+  --url-pattern "*workspace*" `
+  --modes nav,title,dom_digest `
+  --selector ".unread-panel" `
+  --include-region-diff `
+  --overflow coalesce `
+  --keep-alive `
+  --keep-alive-interval 45 `
+  --auto-reconnect `
+  --reconnect-backoff 2.0 `
+  --max-reconnect-attempts 0 `
+  --exec-json '["python", "handle_message.py"]' `
+  --on-health-exec-json '["python", "alert_human.py"]'
+```
+
+> **安全边界**：`session_expired` 与 `captcha_detected` 均为只读通用健康提醒信号，用于及时呼叫人工介入，工具绝不尝试绕过登录认证或人机验证。

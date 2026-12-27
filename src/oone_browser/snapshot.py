@@ -20,8 +20,9 @@ from .core.transport import RawCdpSession
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
 from .session_manager import read_sanitized_page_info
+from .snapshot_audit import audit_ax_elements_visibility_detailed
 from .snapshot_delta import assign_stable_refs, can_compute_delta, compute_snapshot_delta
-from .snapshot_dom import audit_ax_elements_visibility, collect_dom_supplement_bundle, merge_dom_supplement
+from .snapshot_dom import collect_dom_supplement_info, merge_dom_supplement
 from .state_store import ProfileStateStore
 
 INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
@@ -190,9 +191,13 @@ def _format_compact_snapshot(
     elements: list[SnapshotElement],
     offscreen_count: int,
     truncated: bool,
+    overlay_detected: bool = False,
+    occluded_count: int = 0,
 ) -> str:
     extra_parts: list[str] = []
-    if offscreen_count > 0:
+    if occluded_count > 0:
+        extra_parts.append(f"{occluded_count} occluded_by_overlay")
+    if offscreen_count > 0 and not (overlay_detected and len(elements) == 0):
         extra_parts.append(f"{offscreen_count} offscreen; scroll or use --include-offscreen")
     if truncated:
         extra_parts.append("truncated")
@@ -204,6 +209,11 @@ def _format_compact_snapshot(
         f"elements={len(elements)}{suffix}"
     )
     lines = [header]
+    if overlay_detected or (occluded_count >= 6 and occluded_count >= len(elements)):
+        lines.append(
+            f"[OVERLAY] page covered by modal/backdrop (occluded={occluded_count}; "
+            "interact with topmost dialog/guide controls or dismiss before accessing underlying page)"
+        )
     for el in elements:
         b = el.bounds
         parts = [el.ref, el.role]
@@ -426,10 +436,10 @@ async def capture_ax_snapshot(
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
 
     clk = clock or DEFAULT_CLOCK
-    page_info, frame_ids, (dom_clickables, dom_cards, content_fp) = await asyncio.gather(
+    page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected) = await asyncio.gather(
         read_sanitized_page_info(session, timeout=min(4.0, timeout)),
         session.get_all_frame_ids(timeout=min(3.0, timeout)),
-        collect_dom_supplement_bundle(
+        collect_dom_supplement_info(
             session,
             include_offscreen=include_offscreen,
             timeout=min(2.5, timeout),
@@ -457,7 +467,7 @@ async def capture_ax_snapshot(
         vp_w=vp_w,
         vp_h=vp_h,
     )
-    elements = await audit_ax_elements_visibility(
+    elements, occluded_count = await audit_ax_elements_visibility_detailed(
         session,
         elements,
         include_offscreen=include_offscreen,
@@ -474,6 +484,7 @@ async def capture_ax_snapshot(
         vp_h=vp_h,
     )
     elements, truncated = _sort_and_truncate_elements(elements, max_elements, truncated=truncated)
+    overlay_detected = bool(dom_overlay_detected or (occluded_count >= 6 and occluded_count >= len(elements)))
 
     now_utc = ensure_utc(clk.now()).isoformat()
     target_id = str(session.tab_id or "")
@@ -507,6 +518,8 @@ async def capture_ax_snapshot(
         elements=elements,
         offscreen_count=offscreen_count,
         truncated=truncated,
+        overlay_detected=overlay_detected,
+        occluded_count=occluded_count,
     )
     pua_info = detect_pua_font_obfuscation(compact_text)
     if pua_info["detected"]:
@@ -525,6 +538,8 @@ async def capture_ax_snapshot(
         scroll_y=float(page_info.get("scroll_y") or 0.0),
         element_count=len(elements),
         offscreen_count=offscreen_count,
+        overlay_detected=overlay_detected,
+        occluded_count=occluded_count,
         truncated=truncated,
         captured_at_utc=now_utc,
         content_fingerprint=content_fp,
