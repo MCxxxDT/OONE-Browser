@@ -550,7 +550,7 @@ async def _execute_parsed_args(
     skip_daemon: bool = False,
 ) -> tuple[CommandResponse, int]:
     paths = BrowserPaths(data_dir=args.data_dir)
-    use_daemon = service is None and not bool(args.no_daemon) and not skip_daemon
+    allow_daemon = service is None and not bool(args.no_daemon)
     _lazy_svc: BrowserService | None = service
 
     def _get_service() -> BrowserService:
@@ -571,14 +571,21 @@ async def _execute_parsed_args(
 
     if reg is not None:
         method, params = reg
-        if use_daemon:
-            forwarded = await _try_daemon_forward(
-                paths,
-                args.profile,
-                method,
-                params,
-                timeout=_daemon_rpc_timeout(args, params),
+        if allow_daemon:
+            rpc_timeout = _daemon_rpc_timeout(args, params)
+            forwarded = (
+                None
+                if skip_daemon
+                else await _try_daemon_forward(paths, args.profile, method, params, timeout=rpc_timeout)
             )
+            if forwarded is None:
+                from .daemon import maybe_ensure_daemon_for_active_port, maybe_ensure_daemon_for_profile
+
+                ensured = await maybe_ensure_daemon_for_active_port(paths, args.profile, method=method, params=params)
+                if not ensured:
+                    ensured = await maybe_ensure_daemon_for_profile(paths, args.profile, method=method, params=params)
+                if ensured:
+                    forwarded = await _try_daemon_forward(paths, args.profile, method, params, timeout=rpc_timeout)
             if forwarded is not None:
                 return forwarded, _exit_code_for_response(forwarded)
         fn = getattr(_get_service(), method)

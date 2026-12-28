@@ -7,7 +7,17 @@ from collections.abc import Awaitable, Callable
 import random
 from typing import Any, Literal
 
-from .action_probes import probe_active_input_state, probe_click_target, probe_scroll_state
+from .action_drag import resolve_drag_endpoints, run_drag_with_probe
+from .action_probes import (
+    clamp_box_to_viewport,
+    enforce_hit_test_guard,
+    probe_active_input_state,
+    probe_click_target,
+    probe_scroll_state,
+    summarize_scroll_probe,
+    summarize_type_verification,
+    wait_for_scroll_settle,
+)
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.human_input import HumanInput, is_fast_mode, parse_modifiers
 from .core.pacing import (
@@ -15,6 +25,7 @@ from .core.pacing import (
     calculate_reading_delay,
     compute_burst_throttle_wait,
     compute_soft_enforced_rest,
+    gauss_delay,
 )
 from .core.transport import RawCdpSession
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
@@ -28,40 +39,6 @@ from .models import OwnershipMode, PaceMode, PacingSnapshot, SnapshotElement, Wi
 from .session_manager import read_page_fence
 from .snapshot import resolve_ref_target
 from .state_store import ProfileStateStore
-
-
-def clamp_box_to_viewport(
-    x: float,
-    y: float,
-    width: float,
-    height: float,
-    viewport_w: float,
-    viewport_h: float,
-    *,
-    margin: float = 4.0,
-) -> tuple[float, float, float, float]:
-    """Clamp a partially clipped element box strictly into the visible viewport so jitter never misses."""
-    if viewport_w <= margin * 2 or viewport_h <= margin * 2 or width <= 0 or height <= 0:
-        return (round(x, 1), round(y, 1), round(width, 1), round(height, 1))
-    left = max(margin, x - width / 2.0)
-    top = max(margin, y - height / 2.0)
-    right = min(viewport_w - margin, x + width / 2.0)
-    bottom = min(viewport_h - margin, y + height / 2.0)
-    vis_w = right - left
-    vis_h = bottom - top
-    if vis_w >= 8.0 and vis_h >= 8.0:
-        return (
-            round(left + vis_w / 2.0, 1),
-            round(top + vis_h / 2.0, 1),
-            round(vis_w, 1),
-            round(vis_h, 1),
-        )
-    return (
-        round(max(margin, min(viewport_w - margin, x)), 1),
-        round(max(margin, min(viewport_h - margin, y)), 1),
-        0.0,
-        0.0,
-    )
 
 
 class ActionExecutor:
@@ -137,15 +114,22 @@ class ActionExecutor:
         *,
         pace: PaceMode,
         fast: bool,
+        in_batch: bool = False,
     ) -> float:
         """Apply pacing policy:
         - `none` / `brisk` / `fast`: 0s artificial inter-step wait (keeps micro-humanization inside actions);
-        - `auto`: skips artificial inter-step sleep when macro LLM thinking pause (>=1.5s) already occurred,
-          while still throttling rapid non-stop bursts;
+        - `auto` inside a planned `batch`: crisp human inter-step beat (~0.09-0.24s) without stacking
+          cross-process burst penalties between steps of the same workflow;
+        - `auto` standalone: skips redundant sleep after LLM thinking pauses (>=1.5s) while throttling bursts;
         - `stealth`: full burst throttle + soft rest + subtle reading-dwell cadence.
         """
         if pace in {"none", "brisk"} or fast:
             return 0.0
+        if in_batch and pace == "auto":
+            beat = round(gauss_delay(0.09, 0.24, rng=self._rng), 3)
+            if beat > 0:
+                await self._sleep_fn(beat)
+            return beat
         state = store.load_state()
         now_ts = float(self._clock.now().timestamp())
         elapsed = (
@@ -276,6 +260,7 @@ class ActionExecutor:
         ownership: OwnershipMode,
         lease_ttl: float,
         track_tabs: bool,
+        in_batch: bool = False,
         before_x: float | None = None,
         before_y: float | None = None,
         run_fn: Callable[[HumanInput], Awaitable[tuple[dict[str, Any], float | None, float | None]]],
@@ -284,7 +269,7 @@ class ActionExecutor:
         eff_fast = is_fast_mode(fast)
         await enforce_control_gate(self._control_gate, profile=profile, command=command)
 
-        paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast)
+        paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast, in_batch=in_batch)
         await enforce_control_gate(self._control_gate, profile=profile, command=command)
 
         await self._observer.emit(
@@ -351,9 +336,11 @@ class ActionExecutor:
         height: float = 0.0,
         button: Literal["left", "right", "middle"] = "left",
         click_count: int = 1,
+        hold_ms: int = 0,
         jitter: bool = True,
         force: bool = False,
         pace: PaceMode = "auto",
+        in_batch: bool = False,
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
@@ -367,6 +354,9 @@ class ActionExecutor:
         assert rx is not None and ry is not None
         if click_count < 1 or click_count > 3:
             raise InvalidArgsError("click_count must be between 1 and 3.")
+        hold_val = int(hold_ms or 0)
+        if hold_val < 0 or hold_val > 15000:
+            raise InvalidArgsError("hold_ms must be between 0 and 15000.")
         if not force and resolved_elem is not None and resolved_elem.disabled:
             raise TargetNotFoundError(
                 f"Target {resolved_elem.ref} ({resolved_elem.role} {resolved_elem.name!r}) is disabled; refusing click (pass --force to override).",
@@ -381,55 +371,93 @@ class ActionExecutor:
                 expected_role=(resolved_elem.role if resolved_elem is not None else ""),
                 expected_name=(resolved_elem.name if resolved_elem is not None else ""),
             )
-            if hit.get("probed"):
-                hit_el = hit.get("hit_element") if isinstance(hit.get("hit_element"), dict) else None
-                if not force and hit.get("disabled"):
-                    raise TargetNotFoundError(
-                        f"Target at ({rx}, {ry}) is disabled in live DOM; refusing click (pass --force to override).",
-                        code=ErrorCode.ELEMENT_DISABLED,
-                        details={"x": rx, "y": ry, "ref": resolved_ref, "reason": "live_dom_disabled", "hit_element": hit_el},
-                    )
-                if not force and hit.get("occluded"):
-                    raise TargetNotFoundError(
-                        f"Target at ({rx}, {ry}) is occluded ({hit.get('occlusion_reason') or 'covered'}); refusing blind click (pass --force to override).",
-                        code=ErrorCode.ELEMENT_OCCLUDED,
-                        details={"x": rx, "y": ry, "ref": resolved_ref, "reason": str(hit.get("occlusion_reason") or "occluded"), "occluding_element": hit_el},
-                    )
-
+            hit_meta = enforce_hit_test_guard(hit, x=rx, y=ry, ref=resolved_ref, force=force, action_noun="click")
             tx, ty = await hi.click(
-                rx, ry, width=width, height=height, button=button, click_count=click_count, jitter=jitter, focus=True
+                rx, ry, width=width, height=height, button=button, click_count=click_count,
+                hold_ms=hold_val, jitter=jitter, focus=True,
             )
             repeated_zero_jitter = store.check_and_record_click_point(tx, ty, no_jitter=(not jitter))
             result_data: dict[str, Any] = {"x": tx, "y": ty, "button": button, "click_count": click_count}
+            if hold_val > 0:
+                result_data["hold_ms"] = hold_val
             if resolved_ref is not None:
                 result_data["ref"] = resolved_ref
             if repeated_zero_jitter:
                 result_data["zero_jitter_warning"] = True
-            if hit.get("probed"):
-                hit_el = hit.get("hit_element") if isinstance(hit.get("hit_element"), dict) else {}
-                result_data["hit_test"] = {
-                    "verified": not bool(hit.get("disabled") or hit.get("occluded")),
-                    "forced": bool(force and (hit.get("disabled") or hit.get("occluded"))),
-                    "tag": str(hit_el.get("tag") or ""),
-                    "role": str(hit_el.get("role") or ""),
-                }
+            if hit_meta is not None:
+                result_data["hit_test"] = hit_meta
             return result_data, tx, ty
 
+        verb = "正在长按" if hold_val > 0 else "正在点击"
         return await self._execute_guarded_action(
             session,
             store,
             profile=profile,
             command="click",
-            overlay_label=f"正在点击 {resolved_ref}" if resolved_ref else "正在点击目标",
+            overlay_label=f"{verb} {resolved_ref}" if resolved_ref else f"{verb}目标",
             pace=pace,
             fast=fast,
             visibility=visibility,
             ownership=ownership,
-            lease_ttl=60.0,
+            lease_ttl=max(60.0, 30.0 + hold_val / 1000.0),
             track_tabs=True,
+            in_batch=in_batch,
             before_x=float(rx),
             before_y=float(ry),
             run_fn=_do_click,
+        )
+
+    async def drag(
+        self,
+        session: RawCdpSession,
+        store: ProfileStateStore,
+        *,
+        profile: str,
+        ref: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        to_ref: str | None = None,
+        to_x: float | None = None,
+        to_y: float | None = None,
+        dx: float | None = None,
+        dy: float | None = None,
+        button: Literal["left", "right", "middle"] = "left",
+        steps: int | None = None,
+        duration_ms: int | None = None,
+        jitter: bool = True,
+        overshoot: bool = True,
+        force: bool = False,
+        pace: PaceMode = "auto",
+        in_batch: bool = False,
+        fast: bool | None = None,
+        visibility: WindowVisibilityState = "unknown",
+        ownership: OwnershipMode = "none",
+    ) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        endpoints = await resolve_drag_endpoints(
+            self, session, store, ref=ref, x=x, y=y, width=width, height=height,
+            to_ref=to_ref, to_x=to_x, to_y=to_y, dx=dx, dy=dy, force=force,
+        )
+        return await self._execute_guarded_action(
+            session,
+            store,
+            profile=profile,
+            command="drag",
+            overlay_label=f"正在拖拽 {endpoints['ref']}" if endpoints.get("ref") else "正在拖拽目标",
+            pace=pace,
+            fast=fast,
+            visibility=visibility,
+            ownership=ownership,
+            lease_ttl=max(60.0, 30.0 + float(duration_ms or 1000) / 1000.0),
+            track_tabs=True,
+            in_batch=in_batch,
+            before_x=float(endpoints["from_x"]),
+            before_y=float(endpoints["from_y"]),
+            run_fn=lambda hi: run_drag_with_probe(
+                session, hi, endpoints, button=button, steps=steps,
+                duration_ms=duration_ms, jitter=jitter, overshoot=overshoot, force=force,
+            ),
         )
 
     async def type_text(
@@ -448,6 +476,7 @@ class ActionExecutor:
         newline_mode: Literal["shift-enter", "enter"] = "shift-enter",
         force: bool = False,
         pace: PaceMode = "auto",
+        in_batch: bool = False,
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
@@ -506,38 +535,14 @@ class ActionExecutor:
             if clicked_coords is not None:
                 data["x"] = clicked_coords[0]
                 data["y"] = clicked_coords[1]
-            if before_input.get("probed") and after_input.get("probed"):
-                before_len = int(before_input.get("value_length") or 0)
-                after_len = int(after_input.get("value_length") or 0)
-                delta = after_len - before_len
-                editable = bool(after_input.get("editable"))
-                if len(text) == 0:
-                    verified = editable or (clear_first and after_len == 0)
-                elif clear_first:
-                    verified = editable and after_len > 0
-                else:
-                    verified = editable and (after_len > before_len or (after_len > 0 and delta != 0))
-                data["verification"] = {
-                    "probed": True,
-                    "editable": editable,
-                    "active_tag": str(after_input.get("tag") or ""),
-                    "input_type": str(after_input.get("input_type") or ""),
-                    "value_length_before": before_len,
-                    "value_length_after": after_len,
-                    "value_length_delta": delta,
-                    "verified": verified,
-                }
-                if not verified:
-                    data["verification_warning"] = (
-                        "active_element_not_editable" if not editable else "value_length_unchanged"
-                    )
+            data.update(summarize_type_verification(before_input, after_input, text=text, clear_first=clear_first))
             return (data, clicked_coords[0] if clicked_coords else None, clicked_coords[1] if clicked_coords else None)
 
         return await self._execute_guarded_action(
             session, store, profile=profile, command="type",
             overlay_label=f"正在输入到 {resolved_ref}" if resolved_ref else "正在输入文本",
             pace=pace, fast=fast, visibility=visibility, ownership=ownership,
-            lease_ttl=120.0, track_tabs=True, before_x=rx, before_y=ry, run_fn=_do_type,
+            lease_ttl=120.0, track_tabs=True, in_batch=in_batch, before_x=rx, before_y=ry, run_fn=_do_type,
         )
 
     async def press_key(
@@ -549,6 +554,7 @@ class ActionExecutor:
         key: str,
         modifiers: str | list[str] | None = None,
         pace: PaceMode = "auto",
+        in_batch: bool = False,
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
@@ -566,7 +572,7 @@ class ActionExecutor:
             session, store, profile=profile, command="key",
             overlay_label=f"正在按键 {clean_key}",
             pace=pace, fast=fast, visibility=visibility, ownership=ownership,
-            lease_ttl=60.0, track_tabs=True, run_fn=_do_key,
+            lease_ttl=60.0, track_tabs=True, in_batch=in_batch, run_fn=_do_key,
         )
 
     async def scroll(
@@ -583,6 +589,7 @@ class ActionExecutor:
         height: float = 0.0,
         steps: int | None = None,
         pace: PaceMode = "auto",
+        in_batch: bool = False,
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
@@ -606,42 +613,15 @@ class ActionExecutor:
                 scrolled = await hi.wheel(delta_y, x=probe_x, y=probe_y, steps=steps, focus=True)
             if probe_x is None and session.cursor_pos is not None:
                 probe_x, probe_y = float(session.cursor_pos[0]), float(session.cursor_pos[1])
-            after_scroll = await probe_scroll_state(session, x=probe_x, y=probe_y)
+            after_scroll = await wait_for_scroll_settle(
+                session, x=probe_x, y=probe_y, fast=is_fast_mode(fast), sleep_fn=self._sleep_fn
+            )
             data: dict[str, Any] = {
                 "delta_y": scrolled,
                 "requested_delta_y": scrolled,
                 "cursor": list(session.cursor_pos) if session.cursor_pos else None,
             }
-            if before_scroll.get("probed") and after_scroll.get("probed"):
-                win_before = float(before_scroll.get("window_scroll_y") or 0.0)
-                win_after = float(after_scroll.get("window_scroll_y") or 0.0)
-                win_delta = round(win_after - win_before, 1)
-                use_container = False
-                if before_scroll.get("has_container") and after_scroll.get("has_container"):
-                    c_before = float(before_scroll.get("container_scroll_y") or 0.0)
-                    c_after = float(after_scroll.get("container_scroll_y") or 0.0)
-                    c_delta = round(c_after - c_before, 1)
-                    if abs(c_delta) >= abs(win_delta):
-                        use_container = True
-                        actual_delta = c_delta
-                        before_y = c_before
-                        after_y = c_after
-                        at_top = bool(after_scroll.get("container_at_top"))
-                        at_bottom = bool(after_scroll.get("container_at_bottom"))
-                if not use_container:
-                    actual_delta = win_delta
-                    before_y = win_before
-                    after_y = win_after
-                    at_top = bool(after_scroll.get("window_at_top"))
-                    at_bottom = bool(after_scroll.get("window_at_bottom"))
-                data["delta_y"] = actual_delta
-                data["actual_delta_y"] = actual_delta
-                data["scroll_target"] = "container" if use_container else "window"
-                data["scroll_y_before"] = before_y
-                data["scroll_y_after"] = after_y
-                data["moved"] = abs(actual_delta) > 0.5
-                data["at_top"] = at_top
-                data["at_bottom"] = at_bottom
+            data.update(summarize_scroll_probe(before_scroll, after_scroll, requested_delta_y=scrolled))
             if resolved_ref is not None:
                 data["ref"] = resolved_ref
             return data, None, None
@@ -649,7 +629,7 @@ class ActionExecutor:
         return await self._execute_guarded_action(
             session, store, profile=profile, command="scroll", overlay_label="正在滚动页面",
             pace=pace, fast=fast, visibility=visibility, ownership=ownership,
-            lease_ttl=60.0, track_tabs=False, before_x=rx, before_y=ry, run_fn=_do_scroll,
+            lease_ttl=60.0, track_tabs=False, in_batch=in_batch, before_x=rx, before_y=ry, run_fn=_do_scroll,
         )
 
     async def hover(
@@ -665,6 +645,7 @@ class ActionExecutor:
         height: float = 0.0,
         dwell_ms: int = 0,
         pace: PaceMode = "auto",
+        in_batch: bool = False,
         fast: bool | None = None,
         visibility: WindowVisibilityState = "unknown",
         ownership: OwnershipMode = "none",
@@ -690,7 +671,7 @@ class ActionExecutor:
         return await self._execute_guarded_action(
             session, store, profile=profile, command="hover", overlay_label="正在悬停查看",
             pace=pace, fast=fast, visibility=visibility, ownership=ownership,
-            lease_ttl=30.0, track_tabs=False, before_x=rx, before_y=ry, run_fn=_do_hover,
+            lease_ttl=30.0, track_tabs=False, in_batch=in_batch, before_x=rx, before_y=ry, run_fn=_do_hover,
         )
 
     async def wait(

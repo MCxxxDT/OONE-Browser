@@ -30,8 +30,12 @@ _CRASH_BUBBLE_TITLES = frozenset(
     }
 )
 _GW_OWNER = 4
+_HWND_BOTTOM = 1
 _SW_SHOWNOACTIVATE = 4
 _SW_RESTORE = 9
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
 
 
 def _is_primary_browser_hwnd(user32: object, hwnd: int) -> bool:
@@ -309,12 +313,34 @@ class WindowsPlatformAdapter:
             return False
         try:
             import ctypes
+            from ctypes import wintypes
 
             user32 = ctypes.windll.user32
+            user32_local = ctypes.WinDLL("user32", use_last_error=True)
+            user32_local.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32_local.SetWindowPos.restype = wintypes.BOOL
             changed = False
             for hwnd in target_hwnds:
                 if bool(user32.IsIconic(hwnd)):
                     user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+                    with suppress(Exception):
+                        user32_local.SetWindowPos(
+                            wintypes.HWND(hwnd),
+                            wintypes.HWND(_HWND_BOTTOM),
+                            0,
+                            0,
+                            0,
+                            0,
+                            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+                        )
                     changed = True
             return changed
         except (OSError, AttributeError, ValueError, TypeError):

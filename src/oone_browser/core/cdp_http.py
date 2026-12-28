@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from contextlib import suppress
 import inspect
+import json
 import os
 from pathlib import Path
 import socket
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 import websockets
 
-from ..errors import BrowserConnectionError, ErrorCode
+from ..errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, ForbiddenCdpMethodError
 
 FORBIDDEN_CDP_METHODS: frozenset[str] = frozenset(
     {
@@ -522,4 +524,84 @@ async def maybe_recover_dialog_on_timeout(
         accept=(session.dialog_policy == "accept"),
         timeout=min(1.5, eff_timeout),
     )
+
+
+def _clear_pending_ids(session: Any, msg_entries: Sequence[tuple[int, str, Any]]) -> None:
+    for msg_id, _, _ in msg_entries:
+        session._pending.pop(msg_id, None)
+        session._pending_methods.pop(msg_id, None)
+
+
+async def send_session_pipelined(
+    session: Any,
+    calls: Sequence[tuple[str, dict[str, Any]]],
+    *,
+    session_id: str | None = None,
+    timeout: float | None = None,
+) -> list[dict[str, Any]]:
+    """Pipeline ordered CDP commands on the wire before awaiting replies (enables native coalesced pointers)."""
+    if not calls:
+        return []
+    if len(calls) == 1:
+        method, params = calls[0]
+        return [await session.send(method, params, session_id=session_id, timeout=timeout)]
+
+    cleaned: list[tuple[str, dict[str, Any]]] = []
+    for method, params in calls:
+        clean = method.strip()
+        if clean.lower() in FORBIDDEN_METHODS_LOWER:
+            raise ForbiddenCdpMethodError(clean)
+        cleaned.append((clean, params))
+
+    ws = session._ws
+    if ws is None:
+        raise BrowserConnectionError(
+            f"Cannot send {cleaned[0][0]}: CDP session is not connected",
+            code=ErrorCode.CDP_CONNECTION_FAILED,
+        )
+    await session._guard_active_js_dialog(cleaned[0][0], session_id)
+
+    loop = asyncio.get_running_loop()
+    eff_timeout = session._command_timeout if timeout is None else timeout
+    msg_entries: list[tuple[int, str, asyncio.Future[dict[str, Any]]]] = []
+    try:
+        for clean, params in cleaned:
+            session._mid += 1
+            msg_id = session._mid
+            payload: dict[str, Any] = {"id": msg_id, "method": clean, "params": params or {}}
+            if session_id:
+                payload["sessionId"] = session_id
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            session._pending[msg_id] = fut
+            session._pending_methods[msg_id] = clean
+            msg_entries.append((msg_id, clean, fut))
+            try:
+                await ws.send(json.dumps(payload, ensure_ascii=False))
+            except (OSError, RuntimeError, ValueError, websockets.exceptions.WebSocketException) as exc:
+                raise BrowserConnectionError(
+                    f"CDP WebSocket send failed ({clean}): {type(exc).__name__}: {exc}",
+                    code=ErrorCode.CDP_CONNECTION_FAILED,
+                ) from exc
+
+        replies = await asyncio.wait_for(
+            asyncio.gather(*(fut for _, _, fut in msg_entries)),
+            timeout=eff_timeout,
+        )
+    except TimeoutError as exc:
+        _clear_pending_ids(session, msg_entries)
+        raise ActionTimeoutError(
+            f"Pipelined CDP command timed out: {cleaned[0][0]}",
+            details={"method": cleaned[0][0], "batch_size": len(cleaned)},
+        ) from exc
+    except BaseException:
+        _clear_pending_ids(session, msg_entries)
+        raise
+
+    results: list[dict[str, Any]] = []
+    for (_, clean, _), reply in zip(msg_entries, replies, strict=True):
+        if "error" in reply:
+            session._raise_cdp_reply_error(clean, session_id, reply["error"])
+        res = reply.get("result")
+        results.append(dict(res) if isinstance(res, dict) else {})
+    return results
 

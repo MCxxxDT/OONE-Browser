@@ -29,6 +29,7 @@ DEFAULT_ACTION_LABELS: dict[str, str] = {
     "snapshot": "正在识别页面",
     "screenshot": "正在查看画面",
     "click": "正在点击目标",
+    "drag": "正在拖拽目标",
     "move": "正在移动光标",
     "type": "正在输入文本",
     "key": "正在按键操作",

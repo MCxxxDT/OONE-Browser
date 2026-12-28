@@ -21,7 +21,13 @@ from .errors import ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoun
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
 from .session_manager import read_sanitized_page_info
 from .snapshot_audit import audit_ax_elements_visibility_detailed
-from .snapshot_delta import assign_stable_refs, can_compute_delta, compute_snapshot_delta
+from .snapshot_delta import (
+    assign_stable_refs,
+    can_compute_delta,
+    compute_snapshot_delta,
+    filter_elements_by_scope,
+    resolve_snapshot_scope_bounds,
+)
 from .snapshot_dom import collect_dom_supplement_info, merge_dom_supplement
 from .state_store import ProfileStateStore
 
@@ -430,10 +436,19 @@ async def capture_ax_snapshot(
     timeout: float = 8.0,
     clock: Clock | None = None,
     previous_snapshot: SnapshotPayload | None = None,
+    region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
+    selector: str | None = None,
 ) -> SnapshotPayload:
     """Build a compact zero-Runtime.enable AX snapshot with exact CSS bounds for `@eN` actions."""
     if max_elements <= 0 or max_elements > 500:
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
+
+    scope_bounds, scope_meta = await resolve_snapshot_scope_bounds(
+        session,
+        region=region,
+        selector=selector,
+        timeout=min(2.0, timeout),
+    )
 
     clk = clock or DEFAULT_CLOCK
     page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected) = await asyncio.gather(
@@ -451,7 +466,8 @@ async def capture_ax_snapshot(
 
     raw_entries = await _fetch_ax_nodes_across_frames(session, frame_ids, timeout=timeout)
     candidates = _extract_ax_candidates(raw_entries, interactive_only=interactive_only)
-    selected_candidates, truncated = _select_candidates_for_lookup(candidates, max_elements)
+    lookup_budget = max(max_elements, 240) if scope_bounds is not None else max_elements
+    selected_candidates, truncated = _select_candidates_for_lookup(candidates, lookup_budget)
 
     sem = asyncio.Semaphore(32)
     bounds_list = await asyncio.gather(
@@ -483,6 +499,9 @@ async def capture_ax_snapshot(
         vp_w=vp_w,
         vp_h=vp_h,
     )
+    if scope_bounds is not None:
+        elements, _ = filter_elements_by_scope(elements, scope_bounds)
+        truncated = False
     elements, truncated = _sort_and_truncate_elements(elements, max_elements, truncated=truncated)
     overlay_detected = bool(dom_overlay_detected or (occluded_count >= 6 and occluded_count >= len(elements)))
 
@@ -491,11 +510,14 @@ async def capture_ax_snapshot(
     url_clean = redact_url(str(page_info.get("url") or ""))
     url_fp = str(page_info.get("url_fingerprint") or "")
     title_clean = redact_text(str(page_info.get("title") or ""))
-    scan_options = {
+    scan_options: dict[str, Any] = {
         "interactive_only": bool(interactive_only),
         "include_offscreen": bool(include_offscreen),
         "max_elements": int(max_elements),
     }
+    if scope_meta is not None:
+        scan_options["region"] = scope_meta["bounds"] if scope_meta.get("type") == "region" else None
+        scan_options["selector"] = scope_meta.get("selector")
 
     delta_eligible, _ = can_compute_delta(
         target_id=target_id,

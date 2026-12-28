@@ -6,6 +6,7 @@ All probes execute strictly via `RawCdpSession.evaluate_isolated(...)` (defaulti
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 import json
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from .core.cdp_http import clear_session_isolated_worlds
 from .core.redaction import redact_text
 from .core.transport import RawCdpSession
+from .errors import ErrorCode, TargetNotFoundError
 from .models import ElementBounds
 
 _CLICK_HIT_TEST_JS_TEMPLATE = r"""
@@ -366,3 +368,171 @@ async def probe_scroll_state(
                     return parsed
         break
     return {"probed": False}
+
+
+async def wait_for_scroll_settle(
+    session: RawCdpSession,
+    *,
+    x: float | None = None,
+    y: float | None = None,
+    fast: bool = False,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
+    """Wait briefly for smooth-scroll momentum to settle so subsequent `--ref` clicks do not miss."""
+    state = await probe_scroll_state(session, x=x, y=y)
+    if fast or sleep_fn is None or not state.get("probed"):
+        return state
+    for _ in range(2):
+        await sleep_fn(0.08)
+        nxt = await probe_scroll_state(session, x=x, y=y)
+        if not nxt.get("probed"):
+            return state
+        win_diff = abs(float(nxt.get("window_scroll_y") or 0.0) - float(state.get("window_scroll_y") or 0.0))
+        c_diff = abs(float(nxt.get("container_scroll_y") or 0.0) - float(state.get("container_scroll_y") or 0.0))
+        state = nxt
+        if win_diff <= 1.0 and c_diff <= 1.0:
+            break
+    return state
+
+
+def summarize_scroll_probe(
+    before_scroll: dict[str, Any],
+    after_scroll: dict[str, Any],
+    *,
+    requested_delta_y: float,
+) -> dict[str, Any]:
+    """Compute actual window/container scroll delta & boundary flags from before/after probes."""
+    if not (before_scroll.get("probed") and after_scroll.get("probed")):
+        return {}
+    win_before = float(before_scroll.get("window_scroll_y") or 0.0)
+    win_after = float(after_scroll.get("window_scroll_y") or 0.0)
+    win_delta = round(win_after - win_before, 1)
+    use_container = False
+    actual_delta, before_y, after_y = win_delta, win_before, win_after
+    at_top = bool(after_scroll.get("window_at_top"))
+    at_bottom = bool(after_scroll.get("window_at_bottom"))
+    if before_scroll.get("has_container") and after_scroll.get("has_container"):
+        c_before = float(before_scroll.get("container_scroll_y") or 0.0)
+        c_after = float(after_scroll.get("container_scroll_y") or 0.0)
+        c_delta = round(c_after - c_before, 1)
+        if abs(c_delta) >= abs(win_delta):
+            use_container = True
+            actual_delta, before_y, after_y = c_delta, c_before, c_after
+            at_top = bool(after_scroll.get("container_at_top"))
+            at_bottom = bool(after_scroll.get("container_at_bottom"))
+    _ = requested_delta_y
+    return {
+        "delta_y": actual_delta,
+        "actual_delta_y": actual_delta,
+        "scroll_target": "container" if use_container else "window",
+        "scroll_y_before": before_y,
+        "scroll_y_after": after_y,
+        "moved": abs(actual_delta) > 0.5,
+        "at_top": at_top,
+        "at_bottom": at_bottom,
+    }
+
+
+def clamp_box_to_viewport(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    viewport_w: float,
+    viewport_h: float,
+    *,
+    margin: float = 4.0,
+) -> tuple[float, float, float, float]:
+    """Clamp a partially clipped element box strictly into the visible viewport so jitter never misses."""
+    if viewport_w <= margin * 2 or viewport_h <= margin * 2 or width <= 0 or height <= 0:
+        return (round(x, 1), round(y, 1), round(width, 1), round(height, 1))
+    left = max(margin, x - width / 2.0)
+    top = max(margin, y - height / 2.0)
+    right = min(viewport_w - margin, x + width / 2.0)
+    bottom = min(viewport_h - margin, y + height / 2.0)
+    vis_w = right - left
+    vis_h = bottom - top
+    if vis_w >= 8.0 and vis_h >= 8.0:
+        return (
+            round(left + vis_w / 2.0, 1),
+            round(top + vis_h / 2.0, 1),
+            round(vis_w, 1),
+            round(vis_h, 1),
+        )
+    return (
+        round(max(margin, min(viewport_w - margin, x)), 1),
+        round(max(margin, min(viewport_h - margin, y)), 1),
+        0.0,
+        0.0,
+    )
+
+
+def enforce_hit_test_guard(
+    hit: dict[str, Any],
+    *,
+    x: float,
+    y: float,
+    ref: str | None,
+    force: bool,
+    action_noun: str = "click",
+) -> dict[str, Any] | None:
+    """Enforce live-DOM disabled/occluded guard for click/drag and return compact hit_test metadata."""
+    if not hit.get("probed"):
+        return None
+    hit_el = hit.get("hit_element") if isinstance(hit.get("hit_element"), dict) else None
+    if not force and hit.get("disabled"):
+        raise TargetNotFoundError(
+            f"Target at ({x}, {y}) is disabled in live DOM; refusing {action_noun} (pass --force to override).",
+            code=ErrorCode.ELEMENT_DISABLED,
+            details={"x": x, "y": y, "ref": ref, "reason": "live_dom_disabled", "hit_element": hit_el},
+        )
+    if not force and hit.get("occluded"):
+        raise TargetNotFoundError(
+            f"Target at ({x}, {y}) is occluded ({hit.get('occlusion_reason') or 'covered'}); refusing blind {action_noun} (pass --force to override).",
+            code=ErrorCode.ELEMENT_OCCLUDED,
+            details={"x": x, "y": y, "ref": ref, "reason": str(hit.get("occlusion_reason") or "occluded"), "occluding_element": hit_el},
+        )
+    el_dict = hit_el or {}
+    return {
+        "verified": not bool(hit.get("disabled") or hit.get("occluded")),
+        "forced": bool(force and (hit.get("disabled") or hit.get("occluded"))),
+        "tag": str(el_dict.get("tag") or ""),
+        "role": str(el_dict.get("role") or ""),
+    }
+
+
+def summarize_type_verification(
+    before_input: dict[str, Any],
+    after_input: dict[str, Any],
+    *,
+    text: str,
+    clear_first: bool,
+) -> dict[str, Any]:
+    """Summarize active input length delta without ever returning typed text."""
+    if not (before_input.get("probed") and after_input.get("probed")):
+        return {}
+    before_len = int(before_input.get("value_length") or 0)
+    after_len = int(after_input.get("value_length") or 0)
+    delta = after_len - before_len
+    editable = bool(after_input.get("editable"))
+    if len(text) == 0:
+        verified = editable or (clear_first and after_len == 0)
+    elif clear_first:
+        verified = editable and after_len > 0
+    else:
+        verified = editable and (after_len > before_len or (after_len > 0 and delta != 0))
+    out: dict[str, Any] = {
+        "verification": {
+            "probed": True,
+            "editable": editable,
+            "active_tag": str(after_input.get("tag") or ""),
+            "input_type": str(after_input.get("input_type") or ""),
+            "value_length_before": before_len,
+            "value_length_after": after_len,
+            "value_length_delta": delta,
+            "verified": verified,
+        }
+    }
+    if not verified:
+        out["verification_warning"] = "active_element_not_editable" if not editable else "value_length_unchanged"
+    return out

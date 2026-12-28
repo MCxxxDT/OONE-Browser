@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
+from ..action_drag import validate_drag_args
 from ..actions import ActionExecutor
 from ..batch import execute_batch_on_session, parse_batch_steps
 from ..errors import InvalidArgsError
@@ -20,6 +21,7 @@ from ..models import (
 )
 from ..recipe_recorder import append_recorded_step, is_recording_active
 from ..snapshot import normalize_ref_token
+from ..snapshot_delta import capture_inline_snapshot_diff
 from ..state_store import ProfileStateStore
 
 
@@ -76,6 +78,7 @@ class ActionServiceMixin:
         ],
         pre_validate: Callable[[], None] | None = None,
         include_page_count: bool = False,
+        with_diff: bool = False,
         record_meta: dict[str, Any] | None = None,
     ) -> CommandResponse:
         async def _op():
@@ -100,7 +103,17 @@ class ActionServiceMixin:
                     data["page_tab_count"] = page_count
                     data["window_count"] = win_count
                 else:
+                    page_count = 1
                     data["window_count"] = await host.async_count_visible_windows(session=session)
+                if with_diff:
+                    if not include_page_count:
+                        page_count = len(await session.get_page_targets())
+                    data["diff"] = await capture_inline_snapshot_diff(
+                        session,
+                        store,
+                        page_tab_count=page_count,
+                        clock=self._clock,
+                    )
                 self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 
@@ -125,6 +138,7 @@ class ActionServiceMixin:
         height: float = 0.0,
         button: Literal["left", "right", "middle"] = "left",
         click_count: int = 1,
+        hold_ms: int = 0,
         jitter: bool = True,
         force: bool = False,
         pace: PaceMode = "auto",
@@ -136,6 +150,7 @@ class ActionServiceMixin:
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
     ) -> CommandResponse:
         def _validate_click_args() -> None:
             if ref is not None and (x is not None or y is not None):
@@ -153,6 +168,7 @@ class ActionServiceMixin:
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
             pre_validate=_validate_click_args,
+            with_diff=with_diff,
             record_meta={"op": "click", "ref": ref},
             action_fn=lambda session, store, vis, own, executor: executor.click(
                 session,
@@ -165,7 +181,78 @@ class ActionServiceMixin:
                 height=height,
                 button=button,
                 click_count=click_count,
+                hold_ms=hold_ms,
                 jitter=jitter,
+                force=force,
+                pace=pace,
+                fast=fast,
+                visibility=vis,
+                ownership=own,
+            ),
+        )
+
+    async def drag(
+        self: Any,
+        *,
+        ref: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        to_ref: str | None = None,
+        to_x: float | None = None,
+        to_y: float | None = None,
+        dx: float | None = None,
+        dy: float | None = None,
+        width: float = 0.0,
+        height: float = 0.0,
+        button: Literal["left", "right", "middle"] = "left",
+        steps: int | None = None,
+        duration_ms: int | None = None,
+        jitter: bool = True,
+        overshoot: bool = True,
+        force: bool = False,
+        pace: PaceMode = "auto",
+        fast: bool | None = None,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
+    ) -> CommandResponse:
+        return await self._run_attached_action(
+            command="drag",
+            profile=profile,
+            cdp_http=cdp_http,
+            port=port,
+            target_id=target_id,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            dialog_policy=dialog_policy,
+            with_diff=with_diff,
+            pre_validate=lambda: validate_drag_args(
+                ref=ref, x=x, y=y, to_ref=to_ref, to_x=to_x, to_y=to_y, dx=dx, dy=dy
+            ),
+            action_fn=lambda session, store, vis, own, executor: executor.drag(
+                session,
+                store,
+                profile=profile,
+                ref=ref,
+                x=x,
+                y=y,
+                width=width,
+                height=height,
+                to_ref=to_ref,
+                to_x=to_x,
+                to_y=to_y,
+                dx=dx,
+                dy=dy,
+                button=button,
+                steps=steps,
+                duration_ms=duration_ms,
+                jitter=jitter,
+                overshoot=overshoot,
                 force=force,
                 pace=pace,
                 fast=fast,
@@ -236,6 +323,7 @@ class ActionServiceMixin:
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
     ) -> CommandResponse:
         return await self._run_attached_action(
             command="type",
@@ -246,6 +334,7 @@ class ActionServiceMixin:
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
+            with_diff=with_diff,
             record_meta={"op": "type", "ref": ref, "clear_first": clear_first, "newline_mode": newline_mode},
             action_fn=lambda session, store, vis, own, executor: executor.type_text(
                 session,
@@ -281,6 +370,7 @@ class ActionServiceMixin:
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
     ) -> CommandResponse:
         return await self._run_attached_action(
             command="key",
@@ -291,6 +381,7 @@ class ActionServiceMixin:
             on_pause=on_pause,
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
+            with_diff=with_diff,
             record_meta={"op": "key", "key": key, "modifiers": modifiers},
             action_fn=lambda session, store, vis, own, executor: executor.press_key(
                 session,
@@ -324,6 +415,7 @@ class ActionServiceMixin:
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
     ) -> CommandResponse:
         return await self._run_attached_action(
             command="scroll",
@@ -335,6 +427,7 @@ class ActionServiceMixin:
             pause_wait_timeout=pause_wait_timeout,
             dialog_policy=dialog_policy,
             include_page_count=True,
+            with_diff=with_diff,
             record_meta={"op": "scroll", "ref": ref, "delta_y": delta_y},
             action_fn=lambda session, store, vis, own, executor: executor.scroll(
                 session,
@@ -367,6 +460,7 @@ class ActionServiceMixin:
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
+        with_diff: bool = False,
     ) -> CommandResponse:
         """Execute multiple validated steps over one CDP session and one profile lock."""
         async def _op():
@@ -397,6 +491,13 @@ class ActionServiceMixin:
                     stop_on_error=stop_on_error,
                     clock=self._clock,
                 )
+                if with_diff:
+                    data["diff"] = await capture_inline_snapshot_diff(
+                        session,
+                        store,
+                        page_tab_count=int(data.get("page_tab_count") or 1),
+                        clock=self._clock,
+                    )
                 self._record_session_flags(data, session)
                 return data, vis, own, paced_wait, pacing_info
 

@@ -14,99 +14,48 @@ from typing import Any, Literal
 from ..errors import InvalidArgsError, OoneBrowserError
 from .clock import Clock, DEFAULT_CLOCK
 from .input_cadence import (
+    bezier_drag_path,
+    bezier_mouse_path,
+    jitter_point_in_box,
     maybe_sample_typo_char,
-    minimum_jerk_progress,
+    mouse_burst_group_size,
+    mouse_button_mask,
+    sample_hold_drift_points,
     sample_hover_dwell_seconds,
     sample_idle_micro_drift_path,
+    sample_key_dwell_seconds,
     sample_keystroke_delay_seconds,
+    sample_mouse_burst_delay,
     sample_mouse_step_delay,
 )
+from .key_maps import parse_modifiers as parse_modifiers, resolve_key_spec, segment_text_runs
 from .pacing import gauss_delay
 from .transport import RawCdpSession
 
-_SPECIAL_KEYS: dict[str, tuple[str, int, str]] = {
-    "Enter": ("Enter", 13, "\r"),
-    "Backspace": ("Backspace", 8, ""),
-    "Escape": ("Escape", 27, ""),
-    "Tab": ("Tab", 9, "\t"),
-    "Delete": ("Delete", 46, ""),
-    "ArrowUp": ("ArrowUp", 38, ""),
-    "ArrowDown": ("ArrowDown", 40, ""),
-    "ArrowLeft": ("ArrowLeft", 37, ""),
-    "ArrowRight": ("ArrowRight", 39, ""),
-    "Home": ("Home", 36, ""),
-    "End": ("End", 35, ""),
-    "PageUp": ("PageUp", 33, ""),
-    "PageDown": ("PageDown", 34, ""),
-    "Space": ("Space", 32, " "),
-}
-_SPECIAL_KEYS_LOWER: dict[str, str] = {k.lower(): k for k in _SPECIAL_KEYS}
 
-_PUNCT_KEYS: dict[str, tuple[str, int]] = {
-    " ": ("Space", 32),
-    "-": ("Minus", 189),
-    "=": ("Equal", 187),
-    "[": ("BracketLeft", 219),
-    "]": ("BracketRight", 221),
-    "\\": ("Backslash", 220),
-    ";": ("Semicolon", 186),
-    "'": ("Quote", 222),
-    ",": ("Comma", 188),
-    ".": ("Period", 190),
-    "/": ("Slash", 191),
-    "`": ("Backquote", 192),
-}
-
-_SHIFT_SYMBOLS: dict[str, tuple[str, int]] = {
-    "!": ("Digit1", 49),
-    "@": ("Digit2", 50),
-    "#": ("Digit3", 51),
-    "$": ("Digit4", 52),
-    "%": ("Digit5", 53),
-    "^": ("Digit6", 54),
-    "&": ("Digit7", 55),
-    "*": ("Digit8", 56),
-    "(": ("Digit9", 57),
-    ")": ("Digit0", 48),
-    "_": ("Minus", 189),
-    "+": ("Equal", 187),
-    "{": ("BracketLeft", 219),
-    "}": ("BracketRight", 221),
-    "|": ("Backslash", 220),
-    ":": ("Semicolon", 186),
-    '"': ("Quote", 222),
-    "<": ("Comma", 188),
-    ">": ("Period", 190),
-    "?": ("Slash", 191),
-    "~": ("Backquote", 192),
-}
-
-_MODIFIER_BITS: dict[str, int] = {
-    "alt": 1,
-    "ctrl": 2,
-    "control": 2,
-    "meta": 4,
-    "cmd": 4,
-    "command": 4,
-    "shift": 8,
-}
-
-
-def parse_modifiers(raw: str | list[str] | None) -> int:
-    """Convert modifier names (e.g. 'ctrl,shift' or ['ControlOrMeta']) to CDP bitmask."""
-    if not raw:
-        return 0
-    tokens = [t.strip().lower() for t in (raw.split(",") if isinstance(raw, str) else raw) if t and t.strip()]
-    mask = 0
-    for tok in tokens:
-        if tok == "controlormeta":
-            mask |= 4 if sys.platform == "darwin" else 2
-            continue
-        bit = _MODIFIER_BITS.get(tok)
-        if bit is None:
-            raise InvalidArgsError(f"Unsupported key modifier: {tok!r}")
-        mask |= bit
-    return mask
+def _mouse_payload(
+    ev_type: str,
+    x: float,
+    y: float,
+    *,
+    button: str = "none",
+    buttons: int = 0,
+    click_count: int | None = None,
+    force: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": ev_type,
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": buttons,
+        "pointerType": "mouse",
+    }
+    if click_count is not None:
+        payload["clickCount"] = click_count
+    if force is not None:
+        payload["force"] = force
+    return payload
 
 
 def is_fast_mode(fast_mode: bool | None = None) -> bool:
@@ -114,143 +63,6 @@ def is_fast_mode(fast_mode: bool | None = None) -> bool:
     if fast_mode is not None:
         return bool(fast_mode)
     return bool(os.getenv("IN_PYTEST") or os.getenv("PYTEST_CURRENT_TEST"))
-
-
-def resolve_key_spec(key: str) -> tuple[str, str, int, str, bool]:
-    """Resolve a key name or single character to `(key, code, vk, text, auto_shift)`."""
-    canonical = key if key in _SPECIAL_KEYS else _SPECIAL_KEYS_LOWER.get(key.lower())
-    if canonical is not None:
-        code, vk, txt = _SPECIAL_KEYS[canonical]
-        key_name = " " if canonical == "Space" else canonical
-        return key_name, code, vk, txt, False
-    if len(key) == 1:
-        if "a" <= key <= "z":
-            up = key.upper()
-            return key, f"Key{up}", ord(up), key, False
-        if "A" <= key <= "Z":
-            return key, f"Key{key}", ord(key), key, True
-        if "0" <= key <= "9":
-            return key, f"Digit{key}", ord(key), key, False
-        if key in _PUNCT_KEYS:
-            code, vk = _PUNCT_KEYS[key]
-            return key, code, vk, key, False
-        if key in _SHIFT_SYMBOLS:
-            code, vk = _SHIFT_SYMBOLS[key]
-            return key, code, vk, key, True
-    return key, key, ord(key[0].upper()) if key else 0, key if len(key) == 1 else "", False
-
-
-def segment_text_runs(text: str) -> list[tuple[str, str]]:
-    """Split text into `newline` / `ascii` / `ime` segments matching natural typing."""
-    runs: list[tuple[str, str]] = []
-    kind: str | None = None
-    buf: list[str] = []
-
-    def _flush() -> None:
-        if kind is not None and buf:
-            runs.append((kind, "".join(buf)))
-            buf.clear()
-
-    for ch in text:
-        if ch == "\n":
-            _flush()
-            kind = None
-            runs.append(("newline", "\n"))
-        elif 0x20 <= ord(ch) <= 0x7E:
-            if kind != "ascii":
-                _flush()
-                kind = "ascii"
-            buf.append(ch)
-        else:
-            if kind != "ime":
-                _flush()
-                kind = "ime"
-            buf.append(ch)
-    _flush()
-    return runs
-
-
-def bezier_mouse_path(
-    start: tuple[float, float],
-    end: tuple[float, float],
-    steps: int | None = None,
-    *,
-    rng: random.Random | None = None,
-) -> list[tuple[float, float]]:
-    """Generate a high-entropy smooth cubic Bezier mouse path (varied arc + occasional subtle overshoot) ending strictly at `end`."""
-    r = rng or random
-    sx, sy = float(start[0]), float(start[1])
-    ex, ey = float(end[0]), float(end[1])
-    dx, dy = ex - sx, ey - sy
-    dist = math.hypot(dx, dy)
-    if dist < 1.0:
-        return [(round(ex, 1), round(ey, 1))]
-
-    n_steps = max(6, min(16, int(dist / 60.0) + r.randint(5, 8))) if steps is None else max(2, int(steps))
-    nx, ny = -dy / dist, dx / dist
-    spread = min(84.0, max(6.0, dist * r.uniform(0.10, 0.20)))
-    # Randomly choose single-arc vs asymmetric S-curve so trajectories never share one signature shape.
-    sign1 = r.choice((-1.0, 1.0))
-    sign2 = sign1 if r.random() < 0.6 else -sign1
-    dev1 = sign1 * r.uniform(spread * 0.25, spread)
-    dev2 = sign2 * r.uniform(spread * 0.15, spread * 0.85)
-    t1 = r.uniform(0.18, 0.44)
-    t2 = r.uniform(0.56, 0.84)
-
-    # For longer natural moves (unconstrained steps), occasionally overshoot slightly then micro-correct back onto target.
-    do_overshoot = steps is None and dist >= 140.0 and r.random() < 0.25
-    if do_overshoot:
-        over_px = r.uniform(2.5, 8.5)
-        tx = ex + (dx / dist) * over_px + nx * r.uniform(-2.0, 2.0)
-        ty = ey + (dy / dist) * over_px + ny * r.uniform(-2.0, 2.0)
-    else:
-        tx, ty = ex, ey
-
-    c1x, c1y = sx + (tx - sx) * t1 + nx * dev1, sy + (ty - sy) * t1 + ny * dev1
-    c2x, c2y = sx + (tx - sx) * t2 + nx * dev2, sy + (ty - sy) * t2 + ny * dev2
-
-    pts: list[tuple[float, float]] = []
-    for i in range(1, n_steps + 1):
-        u = i / n_steps
-        t = minimum_jerk_progress(u)
-        mt = 1.0 - t
-        bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * tx
-        by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ty
-        pts.append((round(bx, 1), round(by, 1)))
-
-    if do_overshoot:
-        mid_x = round((tx + ex) / 2.0, 1)
-        mid_y = round((ty + ey) / 2.0, 1)
-        pts.append((mid_x, mid_y))
-        pts.append((round(ex, 1), round(ey, 1)))
-    else:
-        pts[-1] = (round(ex, 1), round(ey, 1))
-    return pts
-
-
-def jitter_point_in_box(
-    x: float,
-    y: float,
-    width: float = 0.0,
-    height: float = 0.0,
-    ratio: float = 0.25,
-    *,
-    rng: random.Random | None = None,
-) -> tuple[float, float]:
-    """Sample a skewed non-center human-like click point strictly within the safe interior of the box."""
-    r = rng or random
-    cx, cy = float(x), float(y)
-    if width > 4.0 and height > 4.0:
-        safe_ratio = max(0.05, min(0.4, float(ratio)))
-        rx = float(width) * safe_ratio
-        ry = float(height) * safe_ratio
-        # Asymmetric Beta-like off-center bias avoids robotic clustering dead-center on buttons.
-        skew_x = r.choice((-1.0, 1.0)) * r.uniform(0.12, 0.42) * rx
-        skew_y = r.choice((-1.0, 1.0)) * r.uniform(0.08, 0.34) * ry
-        ox = max(-rx, min(rx, skew_x + r.gauss(0.0, rx / 3.0)))
-        oy = max(-ry, min(ry, skew_y + r.gauss(0.0, ry / 3.0)))
-        return (round(cx + ox, 1), round(cy + oy, 1))
-    return (round(cx, 1), round(cy, 1))
 
 
 class HumanInput:
@@ -307,6 +119,17 @@ class HumanInput:
             session_id=self._session.sid,
             timeout=self._input_timeout,
         )
+
+    async def _dispatch_input_pipelined(self, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        if len(calls) == 1:
+            await self._dispatch_input(calls[0][0], calls[0][1])
+            return
+        pipe_fn = getattr(self._session, "send_pipelined", None)
+        if callable(pipe_fn):
+            await pipe_fn(calls, session_id=self._session.sid, timeout=self._input_timeout)
+            return
+        for method, params in calls:
+            await self._dispatch_input(method, params)
 
     async def _probe_page_focus_state(self) -> str:
         probe_timeout = min(1.5, self._input_timeout) if self._input_timeout is not None else 1.5
@@ -374,6 +197,58 @@ class HumanInput:
                 except (OoneBrowserError, OSError, TimeoutError):
                     pass
 
+    async def _dispatch_mouse_path(
+        self,
+        pts: list[tuple[float, float]],
+        *,
+        label: str,
+        button: str = "none",
+        buttons: int = 0,
+        force: float | None = None,
+        is_drag: bool = False,
+        duration_s: float | None = None,
+    ) -> tuple[float, float]:
+        """Dispatch a pointer trajectory in natural micro-bursts (enables native Chromium coalescing)."""
+        total_pts = max(1, len(pts))
+        bursts: list[tuple[list[tuple[float, float]], float]] = []
+        idx = 0
+        while idx < len(pts):
+            progress = (idx + 1) / total_pts
+            size = mouse_burst_group_size(progress, total_pts, is_drag=is_drag, rng=self._rng)
+            chunk = pts[idx : idx + size]
+            idx += len(chunk)
+            end_progress = idx / total_pts
+            bursts.append((chunk, end_progress))
+
+        custom_waits: list[float] | None = None
+        if duration_s is not None and duration_s > 0 and bursts:
+            weights = [1.55 if (p <= 0.18 or p >= 0.80) else 1.0 for _, p in bursts]
+            w_sum = sum(weights) or 1.0
+            custom_waits = [max(0.004, duration_s * (w / w_sum)) for w in weights]
+
+        last_x, last_y = pts[-1]
+        for b_idx, (chunk, progress) in enumerate(bursts):
+            if b_idx % 3 == 0:
+                await self._check_control()
+            calls = [
+                (
+                    "Input.dispatchMouseEvent",
+                    _mouse_payload("mouseMoved", px, py, button=button, buttons=buttons, force=force),
+                )
+                for px, py in chunk
+            ]
+            await self._dispatch_input_pipelined(calls)
+            last_x, last_y = chunk[-1]
+            self._session.cursor_pos = (last_x, last_y)
+            self._emit_cursor(last_x, last_y, label)
+            wait_s = (
+                custom_waits[b_idx]
+                if custom_waits is not None
+                else sample_mouse_burst_delay(progress, len(chunk), is_drag=is_drag, rng=self._rng)
+            )
+            await self._pause(wait_s)
+        return (last_x, last_y)
+
     async def move(self, x: float, y: float) -> tuple[float, float]:
         """Move cursor along a cubic Bezier curve from the last persisted cursor position."""
         r = self._rng or random
@@ -384,19 +259,18 @@ class HumanInput:
             start = (round(r.uniform(120.0, 480.0), 1), round(r.uniform(100.0, 320.0), 1))
 
         target = (round(float(x), 1), round(float(y), 1))
-        pts = bezier_mouse_path(start, target, rng=self._rng)
-        total_pts = max(1, len(pts))
-        for idx, (px, py) in enumerate(pts):
-            if idx % 5 == 0:
-                await self._check_control()
-            self._emit_cursor(px, py, "正在移动光标")
-            await self._dispatch_input(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": px, "y": py},
-            )
-            progress = (idx + 1) / total_pts
-            await self._pause(sample_mouse_step_delay(progress, rng=self._rng))
+        if math.hypot(target[0] - start[0], target[1] - start[1]) < 1.0:
+            # Emit a subtle 2-point settle approach so fresh progressive frames precede clicks.
+            angle = r.uniform(0.0, 2.0 * math.pi)
+            nudge = r.uniform(1.2, 2.4)
+            pts = [
+                (round(max(0.0, target[0] + math.cos(angle) * nudge), 1), round(max(0.0, target[1] + math.sin(angle) * nudge), 1)),
+                target,
+            ]
+        else:
+            pts = bezier_mouse_path(start, target, rng=self._rng)
 
+        await self._dispatch_mouse_path(pts, label="正在移动光标", button="none", buttons=0, is_drag=False)
         self._session.cursor_pos = target
         return target
 
@@ -418,10 +292,60 @@ class HumanInput:
         )
         for px, py in pts:
             await self._check_control()
-            await self._dispatch_input("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
+            await self._dispatch_input(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": px, "y": py, "button": "none", "buttons": 0, "pointerType": "mouse"},
+            )
             self._session.cursor_pos = (px, py)
             await self._pause(sample_mouse_step_delay(0.85, rng=self._rng))
         return pts
+
+    async def _press_hold_and_release(
+        self,
+        tx: float,
+        ty: float,
+        *,
+        button: str,
+        click_count_idx: int,
+        hold_ms: int,
+    ) -> tuple[float, float]:
+        mask = mouse_button_mask(button)
+        rel_x, rel_y = tx, ty
+        pressed = False
+        try:
+            await self._dispatch_input(
+                "Input.dispatchMouseEvent",
+                _mouse_payload("mousePressed", tx, ty, button=button, buttons=mask, click_count=click_count_idx, force=0.5),
+            )
+            pressed = True
+            if hold_ms > 0:
+                drift_pts = sample_hold_drift_points((tx, ty), hold_ms, rng=self._rng)
+                for d_idx, (px, py, wait_s) in enumerate(drift_pts):
+                    if d_idx % 3 == 0:
+                        await self._check_control()
+                    await self._pause(wait_s)
+                    await self._dispatch_input(
+                        "Input.dispatchMouseEvent",
+                        _mouse_payload("mouseMoved", px, py, button=button, buttons=mask, force=0.5),
+                    )
+                    rel_x, rel_y = px, py
+                    self._session.cursor_pos = (rel_x, rel_y)
+                    self._emit_cursor(rel_x, rel_y, "正在长按目标")
+            else:
+                await self._pause(gauss_delay(0.038, 0.088, rng=self._rng))
+            await self._dispatch_input(
+                "Input.dispatchMouseEvent",
+                _mouse_payload("mouseReleased", rel_x, rel_y, button=button, buttons=0, click_count=click_count_idx, force=0.0),
+            )
+            pressed = False
+        finally:
+            if pressed:
+                with suppress(OoneBrowserError, OSError, TimeoutError):
+                    await self._dispatch_input(
+                        "Input.dispatchMouseEvent",
+                        _mouse_payload("mouseReleased", rel_x, rel_y, button=button, buttons=0, click_count=click_count_idx, force=0.0),
+                    )
+        return (rel_x, rel_y)
 
     async def click(
         self,
@@ -432,45 +356,122 @@ class HumanInput:
         height: float = 0.0,
         button: str = "left",
         click_count: int = 1,
+        hold_ms: int = 0,
         jitter: bool = True,
         focus: bool = True,
     ) -> tuple[float, float]:
-        """Natural click: focus emulation -> Bezier move -> hover dwell -> press hold -> release."""
+        """Natural click or press-and-hold: focus -> Bezier move -> hover dwell -> press(+drift) -> release."""
+        hold_val = int(hold_ms or 0)
+        if hold_val < 0 or hold_val > 15000:
+            raise InvalidArgsError("hold_ms must be between 0 and 15000.")
         tx, ty = (
             jitter_point_in_box(x, y, width=width, height=height, rng=self._rng)
             if jitter
             else (round(float(x), 1), round(float(y), 1))
         )
+        total_clicks = max(1, int(click_count))
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
             await self.move(tx, ty)
-            self._emit_cursor(tx, ty, "正在点击目标")
+            self._emit_cursor(tx, ty, "正在长按目标" if hold_val > 0 else "正在点击目标")
             await self._pause(sample_hover_dwell_seconds(rng=self._rng))
-            for idx in range(1, max(1, int(click_count)) + 1):
-                await self._dispatch_input(
-                    "Input.dispatchMouseEvent",
-                    {
-                        "type": "mousePressed",
-                        "x": tx,
-                        "y": ty,
-                        "button": button,
-                        "clickCount": idx,
-                    },
+            for idx in range(1, total_clicks + 1):
+                eff_hold = hold_val if idx == total_clicks else 0
+                tx, ty = await self._press_hold_and_release(
+                    tx, ty, button=button, click_count_idx=idx, hold_ms=eff_hold
                 )
-                await self._pause(gauss_delay(0.030, 0.078, rng=self._rng))
-                await self._dispatch_input(
-                    "Input.dispatchMouseEvent",
-                    {
-                        "type": "mouseReleased",
-                        "x": tx,
-                        "y": ty,
-                        "button": button,
-                        "clickCount": idx,
-                    },
-                )
-                if idx < click_count:
+                if idx < total_clicks:
                     await self._pause(gauss_delay(0.035, 0.08, rng=self._rng))
         return (tx, ty)
+
+    async def drag(
+        self,
+        from_x: float,
+        from_y: float,
+        to_x: float,
+        to_y: float,
+        *,
+        from_width: float = 0.0,
+        from_height: float = 0.0,
+        to_width: float = 0.0,
+        to_height: float = 0.0,
+        button: str = "left",
+        steps: int | None = None,
+        duration_ms: int | None = None,
+        jitter: bool = True,
+        overshoot: bool = True,
+        preserve_delta: bool = False,
+        focus: bool = True,
+    ) -> dict[str, Any]:
+        """Natural drag: move to source -> press (buttons+force) -> Bezier drag -> settle -> release."""
+        if duration_ms is not None and (int(duration_ms) < 50 or int(duration_ms) > 15000):
+            raise InvalidArgsError("duration_ms must be between 50 and 15000.")
+        if steps is not None and (int(steps) < 2 or int(steps) > 120):
+            raise InvalidArgsError("steps must be between 2 and 120.")
+        sx, sy = (
+            jitter_point_in_box(from_x, from_y, width=from_width, height=from_height, rng=self._rng)
+            if jitter
+            else (round(float(from_x), 1), round(float(from_y), 1))
+        )
+        if preserve_delta:
+            ex = max(1.0, round(sx + (float(to_x) - float(from_x)), 1))
+            ey = max(1.0, round(sy + (float(to_y) - float(from_y)), 1))
+        else:
+            ex, ey = (
+                jitter_point_in_box(to_x, to_y, width=to_width, height=to_height, rng=self._rng)
+                if (jitter and to_width > 4.0 and to_height > 4.0)
+                else (round(float(to_x), 1), round(float(to_y), 1))
+            )
+        mask = mouse_button_mask(button)
+        pts = bezier_drag_path((sx, sy), (ex, ey), steps=steps, overshoot=overshoot, rng=self._rng)
+        duration_s = (float(duration_ms) / 1000.0) if duration_ms is not None else None
+        cur_x, cur_y = sx, sy
+        pressed = False
+
+        ctx = self.ensure_input_focus() if focus else nullcontext()
+        async with ctx:
+            await self.move(sx, sy)
+            self._emit_cursor(sx, sy, "正在拖拽目标")
+            await self._pause(sample_hover_dwell_seconds(rng=self._rng))
+            try:
+                await self._dispatch_input(
+                    "Input.dispatchMouseEvent",
+                    _mouse_payload("mousePressed", sx, sy, button=button, buttons=mask, click_count=1, force=0.5),
+                )
+                pressed = True
+                await self._pause(gauss_delay(0.045, 0.095, rng=self._rng))
+                cur_x, cur_y = await self._dispatch_mouse_path(
+                    pts,
+                    label="正在拖拽目标",
+                    button=button,
+                    buttons=mask,
+                    force=0.5,
+                    is_drag=True,
+                    duration_s=duration_s,
+                )
+                await self._pause(gauss_delay(0.035, 0.085, rng=self._rng))
+                await self._dispatch_input(
+                    "Input.dispatchMouseEvent",
+                    _mouse_payload("mouseReleased", cur_x, cur_y, button=button, buttons=0, click_count=1, force=0.0),
+                )
+                pressed = False
+            finally:
+                if pressed:
+                    with suppress(OoneBrowserError, OSError, TimeoutError):
+                        await self._dispatch_input(
+                            "Input.dispatchMouseEvent",
+                            _mouse_payload("mouseReleased", cur_x, cur_y, button=button, buttons=0, click_count=1, force=0.0),
+                        )
+
+        return {
+            "from_x": sx,
+            "from_y": sy,
+            "to_x": cur_x,
+            "to_y": cur_y,
+            "frames": len(pts),
+            "distance_px": round(math.hypot(cur_x - sx, cur_y - sy), 1),
+            "button": button,
+        }
 
     async def press_key(
         self,
@@ -511,7 +512,7 @@ class HumanInput:
                     char_params["modifiers"] = eff_mod
                 await self._dispatch_input("Input.dispatchKeyEvent", char_params)
 
-            await self._pause(gauss_delay(0.015, 0.042, rng=self._rng))
+            await self._pause(sample_key_dwell_seconds(key_text or key, rng=self._rng))
 
             up_params: dict[str, Any] = {
                 "type": "keyUp",
@@ -676,10 +677,13 @@ class HumanInput:
 
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
-            if cur is None or abs(float(cur[0]) - wx) > 2.0 or abs(float(cur[1]) - wy) > 2.0:
+            dist_to_wheel = math.hypot(wx - float(cur[0]), wy - float(cur[1])) if cur is not None else 999.0
+            if dist_to_wheel > 18.0:
+                await self.move(wx, wy)
+            elif dist_to_wheel > 2.0:
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
-                    {"type": "mouseMoved", "x": wx, "y": wy},
+                    {"type": "mouseMoved", "x": wx, "y": wy, "button": "none", "buttons": 0, "pointerType": "mouse"},
                 )
                 self._session.cursor_pos = (wx, wy)
             self._emit_cursor(wx, wy, "正在滚动页面")

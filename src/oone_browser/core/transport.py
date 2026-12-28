@@ -35,6 +35,7 @@ from .cdp_http import (
     get_session_main_frame_id as _get_session_main_frame_id,
     is_stale_target_session_error,
     restore_browser_window as _restore_browser_window,
+    send_session_pipelined as _send_session_pipelined,
     try_recover_stale_js_dialog as _try_recover_stale_js_dialog,
     maybe_recover_dialog_on_timeout as _maybe_recover_dialog_on_timeout,
 )
@@ -576,6 +577,11 @@ class RawCdpSession:
             self._raise_cdp_reply_error(clean_method, session_id, reply["error"])
         result = reply.get("result")
         return dict(result) if isinstance(result, dict) else {}
+
+    async def send_pipelined(
+        self, calls: Sequence[tuple[str, dict[str, Any]]], *, session_id: str | None = None, timeout: float | None = None
+    ) -> list[dict[str, Any]]:
+        return await _send_session_pipelined(self, calls, session_id=session_id, timeout=timeout)
 
     async def get_page_targets(self) -> list[dict[str, Any]]:
         """Return all open page-type targets."""

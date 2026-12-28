@@ -431,9 +431,9 @@ async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions
         full_tools = await full_server.list_tools()
         core_tools = await core_server.list_tools()
 
-    assert len(full_tools) == 39
-    assert len(core_tools) == 21
-    assert len(get_tool_definitions("core")) == 21
+    assert len(full_tools) == 40
+    assert len(core_tools) == 22
+    assert len(get_tool_definitions("core")) == 22
 
     full_bytes = len(json.dumps([t.model_dump() for t in full_tools], ensure_ascii=False).encode("utf-8"))
     core_bytes = len(json.dumps([t.model_dump() for t in core_tools], ensure_ascii=False).encode("utf-8"))
@@ -442,10 +442,14 @@ async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions
     # Verify parameter descriptions are populated and key parity params exist.
     by_name = {t.name: t for t in full_tools}
     core_names = {t.name for t in core_tools}
-    assert {"browser_show", "browser_pause", "browser_resume", "browser_await_resume"} <= core_names
+    assert {"browser_drag", "browser_show", "browser_pause", "browser_resume", "browser_await_resume"} <= core_names
     click_props = by_name["browser_click"].inputSchema["properties"]
     assert click_props["ref"].get("description")
+    assert click_props["hold_ms"].get("description")
     assert click_props["dialog_policy"].get("description")
+    drag_props = by_name["browser_drag"].inputSchema["properties"]
+    assert drag_props["dx"].get("description")
+    assert drag_props["to_ref"].get("description")
     assert "on_pause" in by_name["browser_read"].inputSchema["properties"]
     assert "dialog_policy" in by_name["browser_read"].inputSchema["properties"]
     assert "overlay" in by_name["browser_start"].inputSchema["properties"]

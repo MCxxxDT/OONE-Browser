@@ -3,6 +3,7 @@
 from .clock import Clock, DEFAULT_CLOCK, FakeClock, SystemClock, ensure_utc
 from .human_input import (
     HumanInput,
+    bezier_drag_path,
     bezier_mouse_path,
     is_fast_mode,
     jitter_point_in_box,
@@ -56,6 +57,7 @@ __all__ = [
     "RawCdpSession",
     "SystemClock",
     "advance_pacing_snapshot",
+    "bezier_drag_path",
     "bezier_mouse_path",
     "bring_win32_browser_to_front",
     "build_chrome_launch_args",

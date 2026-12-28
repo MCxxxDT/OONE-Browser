@@ -165,3 +165,101 @@ async def test_focus_emulation_cleanup_uses_bounded_short_timeout(
                 pass
 
     assert recorded_timeouts == [(True, 15.0), (False, 1.5)]
+
+
+async def test_managed_navigate_and_reused_start_unminimize_in_background_only_for_managed(
+    isolated_paths,
+    cdp_hub: FakeCdpHub,
+    fake_browser: FakeCdpBrowser,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oone_browser.core.window_host import ChromeWindowHost
+    from oone_browser.service import BrowserService
+
+    unmin_calls: list[tuple[int, set[int]]] = []
+
+    async def _fake_unminimize(self: ChromeWindowHost) -> bool:
+        unmin_calls.append((self.cdp_port, set(self.owned_pids)))
+        return True
+
+    monkeypatch.setattr(ChromeWindowHost, "async_unminimize_no_activate", _fake_unminimize)
+
+    async with cdp_hub.make_http_client() as client:
+        svc = BrowserService(
+            paths=isolated_paths,
+            clock=fake_clock,
+            ws_factory=cdp_hub.ws_factory,
+            http_client=client,
+            probe_ports=(fake_browser.port,),
+        )
+        try:
+            # 1. External attached browser must NEVER be auto-unminimized.
+            st_ext = await svc.start(attach_only=True, port=fake_browser.port)
+            assert st_ext.ok is True
+            nav_ext = await svc.navigate("https://example.invalid/ext")
+            assert nav_ext.ok is True
+            assert unmin_calls == []
+            assert not (nav_ext.data or {}).get("unminimized_in_background")
+
+            # 2. Managed browser IS quietly unminimized before start --url (reused) and navigate.
+            store = svc.get_store("default")
+            store.update_session(
+                cdp_http=fake_browser.http_url,
+                cdp_port=fake_browser.port,
+                ownership="managed",
+                owned_pids=[43210],
+            )
+            st_reused = await svc.start(url="https://example.invalid/reused", new_tab=True, allow_url_new_tab=True)
+            assert st_reused.ok is True
+            assert len(unmin_calls) == 1
+            assert unmin_calls[0] == (fake_browser.port, {43210})
+            assert (st_reused.data or {}).get("unminimized_in_background") is True
+
+            nav_mgr = await svc.navigate("https://example.invalid/next")
+            assert nav_mgr.ok is True
+            assert len(unmin_calls) == 2
+            assert (nav_mgr.data or {}).get("unminimized_in_background") is True
+        finally:
+            await svc.close()
+
+
+def test_windows_unminimize_no_activate_restores_and_tucks_to_bottom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import types
+    import oone_browser.platform.windows as win_mod
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeUser32:
+        def IsIconic(self, hwnd: int) -> int:  # noqa: N802
+            calls.append(("IsIconic", (hwnd,)))
+            return 1
+
+        def ShowWindow(self, hwnd: int, cmd: int) -> int:  # noqa: N802
+            calls.append(("ShowWindow", (hwnd, cmd)))
+            return 1
+
+    class _FakeSetWindowPos:
+        argtypes: list[object] = []
+        restype: object = None
+
+        def __call__(self, hwnd, after, x, y, cx, cy, flags) -> bool:
+            calls.append(("SetWindowPos", (int(hwnd.value), int(after.value), x, y, cx, cy, flags)))
+            return True
+
+    fake_local = types.SimpleNamespace(SetWindowPos=_FakeSetWindowPos())
+    monkeypatch.setattr(win_mod.os, "name", "nt", raising=False)
+    monkeypatch.setattr(win_mod, "enum_win32_primary_browser_hwnds", lambda _pids: (True, [777]))
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(user32=_FakeUser32()), raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_local, raising=False)
+
+    adapter = win_mod.WindowsPlatformAdapter(listening_pids_fn=lambda _p: {999})
+    assert adapter.unminimize_no_activate(9335) is True
+    assert ("ShowWindow", (777, win_mod._SW_SHOWNOACTIVATE)) in calls
+    assert (
+        "SetWindowPos",
+        (777, win_mod._HWND_BOTTOM, 0, 0, 0, 0, win_mod._SWP_NOMOVE | win_mod._SWP_NOSIZE | win_mod._SWP_NOACTIVATE),
+    ) in calls

@@ -263,6 +263,8 @@ class SessionServiceMixin:
         include_elements: bool = False,
         max_elements: int = 120,
         since: str | None = None,
+        region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
+        selector: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -290,6 +292,8 @@ class SessionServiceMixin:
                     page_tab_count=page_count,
                     clock=self._clock,
                     previous_snapshot=previous_snap,
+                    region=region,
+                    selector=selector,
                 )
                 store.save_snapshot(payload)
                 data = serialize_snapshot_output(

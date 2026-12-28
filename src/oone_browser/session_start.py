@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,7 @@ from .errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, Inval
 from .models import OwnershipMode, ProfileState, WindowVisibilityState
 from .page_meta import (
     is_blank_url,
+    open_and_navigate_new_tab,
     read_raw_page_meta,
     read_sanitized_page_info,
     wait_for_navigation_commit,
@@ -230,6 +232,7 @@ async def _launch_managed_browser(
 async def _attach_and_navigate_start_tab(
     mgr: SessionManager,
     session: RawCdpSession,
+    host: ChromeWindowHost,
     store: ProfileStateStore,
     state: ProfileState,
     *,
@@ -247,7 +250,7 @@ async def _attach_and_navigate_start_tab(
             mgr._assert_url_new_tab_allowed(
                 pages_before, allow_url_new_tab=allow_url_new_tab, command="start"
             )
-        target_id = await session.open_tab(url or "about:blank", background=True)
+        target_id, previous_url = await open_and_navigate_new_tab(session, host, url)
         return target_id, bool(url), previous_url
 
     if ownership == "external" and url and not state.active_target_id:
@@ -273,6 +276,28 @@ async def _attach_and_navigate_start_tab(
     finally:
         store.release_suppression_lease(lease, trailing_seconds=1.5)
     return target_id, True, previous_url
+
+
+async def _maybe_unminimize_managed_window(
+    host: ChromeWindowHost,
+    *,
+    ownership: OwnershipMode,
+    sleep_fn: Any = None,
+) -> bool:
+    """Restore a minimized managed window to the bottom Z-order before loading a page (prevents outerWidth=0)."""
+    if ownership != "managed":
+        return False
+    changed = False
+    with suppress(Exception):
+        changed = bool(await host.async_unminimize_no_activate())
+    if changed:
+        if sleep_fn is not None:
+            await sleep_fn(0.15)
+        else:
+            import asyncio
+
+            await asyncio.sleep(0.15)
+    return changed
 
 
 async def execute_session_start(
@@ -344,12 +369,17 @@ async def execute_session_start(
         target.ownership = "managed"
         target.owned_pids = owned_pids
 
+    unminimized = False
+    if target.reused_existing and target.ownership == "managed" and url and url.strip().lower() != "about:blank":
+        unminimized = await _maybe_unminimize_managed_window(host, ownership=target.ownership)
+
     async with mgr.browser_session(
         profile=profile, cdp_http=target.cdp_http, cdp_port=target.cdp_port
     ) as session:
         target_id, navigated, previous_url = await _attach_and_navigate_start_tab(
             mgr,
             session,
+            host,
             store,
             state,
             resolved_port=target.cdp_port,
@@ -394,6 +424,8 @@ async def execute_session_start(
         "window_count": window_count,
         **page_info,
     }
+    if unminimized:
+        data["unminimized_in_background"] = True
     _apply_stealth_tier_hints(data, ownership=target.ownership, cdp_port=target.cdp_port)
     if nav_commit is not None:
         data["navigation_committed"] = bool(nav_commit["committed"])
@@ -484,6 +516,7 @@ async def execute_session_navigate(
     async with mgr.attached_session(
         profile=profile, cdp_http=cdp_http, port=port, target_id=target_id, dialog_policy=dialog_policy
     ) as (store, _state, host, session, ownership):
+        unminimized = await _maybe_unminimize_managed_window(host, ownership=ownership)
         lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
         try:
             previous_url = ""
@@ -492,7 +525,7 @@ async def execute_session_navigate(
                 mgr._assert_url_new_tab_allowed(
                     pages_before, allow_url_new_tab=allow_url_new_tab, command="navigate"
                 )
-                new_tid = await session.open_tab(clean_url, background=True)
+                new_tid, previous_url = await open_and_navigate_new_tab(session, host, clean_url)
                 store.update_session(active_target_id=new_tid)
             else:
                 previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
@@ -543,6 +576,8 @@ async def execute_session_navigate(
                 "window_count": window_count,
                 **page_info,
             }
+            if unminimized:
+                payload_out["unminimized_in_background"] = True
             if commit_info.get("rendered_evidence"):
                 payload_out["rendered_evidence"] = commit_info["rendered_evidence"]
             if dialogs_handled:
@@ -703,6 +738,9 @@ async def execute_session_close_tab(
         was_warm_tab = session.tab_id == want_id
         res = await session.send("Target.closeTarget", {"targetId": want_id}, timeout=4.0)
         closed_ok = bool(res.get("success", True)) if isinstance(res, dict) else True
+        if was_warm_tab:
+            # Detach only the closed tab session; keep the browser-level WebSocket alive (avoids re-prompting Chrome 136+ Allow).
+            session.invalidate_tab_session()
         pages_after = await session.get_page_targets()
         remaining_ids = [str(t.get("targetId") or "") for t in pages_after if t.get("targetId") and str(t.get("targetId")) != want_id]
         next_active = state.active_target_id
@@ -716,9 +754,6 @@ async def execute_session_close_tab(
             )
         visibility = await host.async_get_window_visibility_state(session=session)
         window_count = await host.async_count_visible_windows(session=session)
-
-    if was_warm_tab:
-        await mgr.invalidate_warm_session(profile)
 
     return (
         {

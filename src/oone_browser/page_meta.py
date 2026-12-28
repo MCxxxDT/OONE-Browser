@@ -404,3 +404,41 @@ async def read_sanitized_page_info(
         "scroll_x": float(parsed.get("scroll_x") or 0.0),
         "scroll_y": float(parsed.get("scroll_y") or 0.0),
     }
+
+
+async def wait_tab_bounds_ready(session: RawCdpSession, *, max_wait: float = 0.25) -> None:
+    """Briefly wait on `about:blank` until Chrome propagates non-zero outerWidth/Height to the tab."""
+    steps = max(1, int(max_wait / 0.05))
+    for _ in range(steps):
+        raw = None
+        with suppress(Exception):
+            raw = await session.evaluate_isolated(
+                "Number(window.outerWidth > 0 && window.outerHeight > 0)",
+                await_promise=False,
+                timeout=0.5,
+            )
+        if raw in (1, True, "1", "true") or raw == "":
+            return
+        await asyncio.sleep(0.05)
+
+
+async def open_and_navigate_new_tab(
+    session: RawCdpSession,
+    host: Any,
+    url: str | None,
+) -> tuple[str, str]:
+    """Open a new tab and give it active-tab window bounds when unminimized (avoids outerWidth=0 without stealing focus)."""
+    clean_url = str(url or "").strip()
+    if not clean_url or is_blank_url(clean_url):
+        tid = await session.open_tab(clean_url or "about:blank", background=True)
+        return tid, ""
+    vis = await host.async_get_window_visibility_state(session=session)
+    if vis == "minimized":
+        tid = await session.open_tab(clean_url, background=True)
+        return tid, ""
+    tid = await session.open_tab("about:blank", background=True)
+    with suppress(Exception):
+        await session.activate_tab()
+    await wait_tab_bounds_ready(session)
+    await session.navigate(clean_url)
+    return tid, "about:blank"

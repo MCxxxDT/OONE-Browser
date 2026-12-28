@@ -260,6 +260,10 @@ async def test_issue27_input_distributions_and_opt_in_features() -> None:
     assert rep["mouse_trajectory"]["bell_curve_pass_ratio"] >= 0.90
     assert rep["typing_cadence"]["right_skewed_lognormal"] is True
     assert rep["typing_cadence"]["content_hierarchy_ok"] is True
+    assert rep["typing_cadence"]["dwell_mean_ms"] >= 24.0
+    assert rep["typing_cadence"]["k2k_cv"] >= 0.28
+    assert rep["typing_cadence"]["short_phrase_k2k_cv_median"] >= 0.25
+    assert rep["typing_cadence"]["short_phrase_cv_ge_018_ratio"] >= 0.95
 
     # Verify idle_micro_drift is strictly off by default and emits tiny moves when enabled.
     sent: list[tuple[str, dict[str, Any]]] = []

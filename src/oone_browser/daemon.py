@@ -300,10 +300,12 @@ class ProfileDaemonServer:
         profile: str = "default",
         idle_timeout: float = 1800.0,
         transport: DaemonTransportKind | None = None,
+        auto_exit_on_stop: bool = False,
     ) -> None:
         self._service = service
         self._profile = profile
         self._idle_timeout = max(5.0, float(idle_timeout))
+        self._auto_exit_on_stop = bool(auto_exit_on_stop)
         self._transport: DaemonTransportKind = transport or get_platform_adapter().default_daemon_transport()
         if self._transport == "uds" and not hasattr(asyncio, "start_unix_server"):
             self._transport = "tcp"
@@ -442,6 +444,13 @@ class ProfileDaemonServer:
             if req_id:
                 self._inflight_replies.pop(req_id, None)
 
+    def _maybe_trigger_auto_exit(self, method: str, reply: dict[str, Any]) -> None:
+        if not self._auto_exit_on_stop or method != "stop":
+            return
+        resp_obj = reply.get("response") if isinstance(reply, dict) else None
+        if isinstance(resp_obj, dict) and resp_obj.get("ok"):
+            self._stop_event.set()
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
@@ -509,6 +518,7 @@ class ProfileDaemonServer:
             self._last_activity = time.monotonic()
             writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
             await writer.drain()
+            self._maybe_trigger_auto_exit(method, reply)
         except Exception:
             with suppress(Exception):
                 err = {"ok": False, "error": {"code": ErrorCode.INTERNAL_ERROR.value, "message": "Daemon handler error"}}
@@ -558,6 +568,7 @@ async def ensure_daemon_running(
     *,
     idle_timeout: float = 1800.0,
     wait_timeout: float = 5.0,
+    auto_exit_on_stop: bool = False,
 ) -> dict[str, Any]:
     """Return existing live daemon metadata or spawn a detached background daemon process."""
     existing = await ping_daemon(paths, profile)
@@ -575,6 +586,8 @@ async def ensure_daemon_running(
         "--idle-timeout",
         str(float(idle_timeout)),
     ]
+    if auto_exit_on_stop:
+        cmd.append("--auto-exit-on-stop")
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -606,18 +619,170 @@ async def ensure_daemon_running(
     )
 
 
+_AUTO_DAEMON_CDP_METHODS: frozenset[str] = frozenset(
+    {
+        "start", "status", "show", "tabs", "select_tab", "close_tab",
+        "navigate", "snapshot", "read", "screenshot",
+        "click", "drag", "hover", "type_text", "press_key", "scroll", "batch",
+        "upload", "downloads", "state_export", "state_import", "logs", "recipe_run",
+    }
+)
+
+
+def is_auto_daemon_for_active_port_enabled(override: bool | None = None) -> bool:
+    """Return True unless pytest or `OONE_BROWSER_NO_AUTO_DAEMON=1` disables DevToolsActivePort auto-daemon."""
+    if override is not None:
+        return bool(override)
+    if os.getenv("IN_PYTEST") or os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    if os.getenv("OONE_BROWSER_NO_AUTO_DAEMON", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    return True
+
+
+def _collect_active_port_candidates(
+    paths: BrowserPaths,
+    profile: str,
+    *,
+    method: str,
+    params: dict[str, Any],
+) -> list[tuple[str, int]]:
+    from .session_manager import DEFAULT_USER_PROBE_PORTS, _normalize_cdp_http
+    from .state_store import ProfileStateStore
+
+    candidates: list[tuple[str, int]] = []
+    seen_ports: set[int] = set()
+
+    def _add(http_url: str, port_val: int) -> None:
+        if port_val > 0 and port_val not in seen_ports:
+            seen_ports.add(port_val)
+            candidates.append((http_url, port_val))
+
+    try:
+        explicit_http, explicit_port = _normalize_cdp_http(params.get("cdp_http"), params.get("port"))
+    except OoneBrowserError:
+        return []
+    if explicit_http and explicit_port:
+        _add(explicit_http, explicit_port)
+        return candidates
+
+    db_path = paths.state_db_path(profile)
+    if db_path.is_file():
+        with suppress(OSError, ValueError):
+            state = ProfileStateStore(db_path, profile=profile).load_state()
+            if state.cdp_http and state.cdp_port > 0 and state.ownership != "managed":
+                _add(state.cdp_http, state.cdp_port)
+
+    if method == "start":
+        for probe_port in DEFAULT_USER_PROBE_PORTS:
+            _add(f"http://127.0.0.1:{probe_port}", probe_port)
+    return candidates
+
+
+async def target_uses_devtools_active_port(
+    paths: BrowserPaths,
+    profile: str,
+    *,
+    method: str,
+    params: dict[str, Any],
+) -> bool:
+    """Zero-WS check for Chrome 136+ `chrome://inspect/#remote-debugging` (`DevToolsActivePort`) endpoints."""
+    if method not in _AUTO_DAEMON_CDP_METHODS or bool(params.get("managed_only")):
+        return False
+    from urllib.parse import urlsplit
+
+    from .core.cdp_http import discover_cdp_version, discover_devtools_active_port_ws_url
+
+    candidates = _collect_active_port_candidates(paths, profile, method=method, params=params)
+    for cand_http, cand_port in candidates:
+        host = (urlsplit(cand_http).hostname or "127.0.0.1").lower()
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            continue
+        if not discover_devtools_active_port_ws_url(cand_port, host=host):
+            continue
+        with suppress(OoneBrowserError, OSError, TimeoutError):
+            ver = await discover_cdp_version(cand_http, timeout=0.8)
+            if ver.get("source") == "devtools_active_port":
+                return True
+    return False
+
+
+def _profile_has_active_cdp_state(paths: BrowserPaths, profile: str) -> bool:
+    db_path = paths.state_db_path(profile)
+    if not db_path.is_file():
+        return False
+    from .state_store import ProfileStateStore
+
+    with suppress(OSError, ValueError):
+        state = ProfileStateStore(db_path, profile=profile).load_state()
+        return bool(state.cdp_port > 0 or state.cdp_http)
+    return False
+
+
+async def maybe_ensure_daemon_for_profile(
+    paths: BrowserPaths,
+    profile: str,
+    *,
+    method: str,
+    params: dict[str, Any],
+    idle_timeout: float = 600.0,
+) -> bool:
+    """Auto-start per-profile warm daemon on `start` or active CDP sessions for ~10x faster CLI calls."""
+    if not is_auto_daemon_for_active_port_enabled() or method not in _AUTO_DAEMON_CDP_METHODS:
+        return False
+    should_warm = (
+        method == "start"
+        or bool(params.get("port"))
+        or bool(params.get("cdp_http"))
+        or _profile_has_active_cdp_state(paths, profile)
+    )
+    if not should_warm:
+        return False
+    try:
+        await ensure_daemon_running(paths, profile, idle_timeout=idle_timeout, auto_exit_on_stop=True)
+        return True
+    except (OoneBrowserError, OSError, TimeoutError):
+        return False
+
+
+async def maybe_ensure_daemon_for_active_port(
+    paths: BrowserPaths,
+    profile: str,
+    *,
+    method: str,
+    params: dict[str, Any],
+    idle_timeout: float = 1800.0,
+) -> bool:
+    """Auto-start the per-profile warm daemon for Chrome 136+ one-click remote debugging so Allow is clicked once."""
+    if not is_auto_daemon_for_active_port_enabled():
+        return False
+    if not await target_uses_devtools_active_port(paths, profile, method=method, params=params):
+        return False
+    try:
+        await ensure_daemon_running(paths, profile, idle_timeout=idle_timeout, auto_exit_on_stop=True)
+        return True
+    except (OoneBrowserError, OSError, TimeoutError):
+        return False
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oone-browser-daemon")
     parser.add_argument("--profile", default="default")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--idle-timeout", type=float, default=1800.0)
+    parser.add_argument("--auto-exit-on-stop", action="store_true")
     args = parser.parse_args(argv)
 
     from .service import BrowserService
 
     paths = BrowserPaths(data_dir=args.data_dir)
     service = BrowserService(paths=paths, keep_warm_sessions=True)
-    server = ProfileDaemonServer(service, profile=args.profile, idle_timeout=args.idle_timeout)
+    server = ProfileDaemonServer(
+        service,
+        profile=args.profile,
+        idle_timeout=args.idle_timeout,
+        auto_exit_on_stop=bool(args.auto_exit_on_stop),
+    )
     with suppress(KeyboardInterrupt):
         asyncio.run(server.serve_forever())
     return 0

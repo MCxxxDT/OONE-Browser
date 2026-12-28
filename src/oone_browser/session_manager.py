@@ -15,12 +15,7 @@ import httpx
 from .core.cdp_http import assert_loopback_cdp_url
 from .core.clock import Clock, DEFAULT_CLOCK
 from .core.redaction import redact_text, redact_url
-from .core.transport import (
-    CdpWebSocket,
-    RawCdpSession,
-    discover_cdp_version,
-    is_stale_target_session_error,
-)
+from .core.transport import CdpWebSocket, RawCdpSession, discover_cdp_version, is_stale_target_session_error
 from .core.window_host import (
     ChromeWindowHost,
     find_free_loopback_port,
@@ -28,19 +23,8 @@ from .core.window_host import (
     listening_pids_on_port,
     parse_cdp_port,
 )
-from .errors import (
-    BrowserConnectionError,
-    ErrorCode,
-    InvalidArgsError,
-    OoneBrowserError,
-)
-from .models import (
-    DialogPolicy,
-    OwnershipMode,
-    ProfileState,
-    TabInfo,
-    WindowVisibilityState,
-)
+from .errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError
+from .models import DialogPolicy, OwnershipMode, ProfileState, TabInfo, WindowVisibilityState
 from .page_meta import (
     build_url_fingerprint,
     is_blank_url as _is_blank_url,
@@ -398,9 +382,6 @@ class SessionManager:
         reader = getattr(session, "_reader_task", None)
         return not (reader is not None and reader.done())
 
-    def _is_warm_session_healthy(self, session: RawCdpSession) -> bool:
-        return self._is_warm_transport_alive(session) and bool(session.sid)
-
     @asynccontextmanager
     async def browser_session(
         self, *, profile: str, cdp_http: str, cdp_port: int
@@ -465,31 +446,50 @@ class SessionManager:
             return None
 
         warm_session = entry.session
+        ownership: OwnershipMode = (
+            state.ownership if state.cdp_port == desired_port and state.ownership != "none" else "external"
+        )
         explicit_tab = str(target_id or "").strip()
         preferred = explicit_tab or (state.active_target_id if state.cdp_port == desired_port else None)
         try:
-            if preferred and (warm_session.tab_id != preferred or not warm_session.sid):
-                await warm_session.attach_target_id(preferred)
-            elif not warm_session.sid:
-                await warm_session.ensure_single_tab(preferred_target_id=preferred, background=True)
+            await self._bind_warm_tab(
+                warm_session, store, state, desired_http, desired_port, ownership, preferred, explicit_tab
+            )
         except (OoneBrowserError, OSError, TimeoutError):
             if explicit_tab:
                 raise
             await self._evict_warm_locked(profile, expected_session=warm_session)
             return None
 
-        ownership: OwnershipMode = (
-            state.ownership if state.cdp_port == desired_port and state.ownership != "none" else "external"
-        )
         host = self.make_window_host(
-            profile=profile,
-            cdp_http=desired_http,
+            profile=profile, cdp_http=desired_http,
             owned_pids=state.owned_pids if ownership == "managed" else (),
             launched_by_host=(ownership == "managed"),
         )
         if warm_session.cursor_pos is None and state.cursor_x is not None and state.cursor_y is not None:
             warm_session.cursor_pos = (float(state.cursor_x), float(state.cursor_y))
         return store, state, host, warm_session, ownership
+
+    async def _bind_warm_tab(
+        self, warm_session: RawCdpSession, store: ProfileStateStore, state: ProfileState,
+        desired_http: str, desired_port: int, ownership: OwnershipMode,
+        preferred: str | None, explicit_tab: str,
+    ) -> None:
+        if preferred and (warm_session.tab_id != preferred or not warm_session.sid):
+            try:
+                await warm_session.attach_target_id(preferred)
+                return
+            except OoneBrowserError as exc:
+                if explicit_tab or not (exc.code == ErrorCode.TAB_NOT_FOUND or is_stale_target_session_error(exc)):
+                    raise
+                warm_session.invalidate_tab_session()
+                await warm_session.ensure_single_tab(preferred_target_id=None, background=True)
+        elif not warm_session.sid:
+            await warm_session.ensure_single_tab(preferred_target_id=preferred, background=True)
+        if not explicit_tab and warm_session.tab_id and warm_session.tab_id != state.active_target_id:
+            store.update_session(
+                cdp_http=desired_http, cdp_port=desired_port, ownership=ownership, active_target_id=warm_session.tab_id
+            )
 
     @asynccontextmanager
     async def _lease_warm_session(
@@ -501,15 +501,13 @@ class SessionManager:
         try:
             yield bundle
         except BaseException as exc:
-            if (
-                isinstance(exc, BrowserConnectionError)
-                or (isinstance(exc, Exception) and is_stale_target_session_error(exc))
-                or not self._is_warm_session_healthy(session)
-            ):
+            if isinstance(exc, BrowserConnectionError) or not self._is_warm_transport_alive(session):
                 await self.invalidate_warm_session(profile, expected_session=session)
+            elif isinstance(exc, Exception) and is_stale_target_session_error(exc):
+                session.invalidate_tab_session()
             raise
         else:
-            if self._is_warm_session_healthy(session):
+            if self._is_warm_transport_alive(session):
                 entry_cur = self._warm_sessions.get(profile)
                 if entry_cur is not None and entry_cur.session is session:
                     entry_cur.last_used_mono = time.monotonic()

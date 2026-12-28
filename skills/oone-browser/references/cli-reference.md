@@ -1,6 +1,6 @@
 # oone-browser CLI 与 MCP 全量参考手册（v0.12.0）
 
-> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **39 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
+> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **40 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
 ## 全局选项
 
@@ -8,7 +8,7 @@
 - `--port <int>` / `--cdp-http <url>`：显式指定本地 `127.0.0.1` CDP 调试端点。
 - `--data-dir <path>`：覆盖运行态根目录（也支持环境变量 `OONE_BROWSER_DATA_DIR`）。
 - `--fast`：跳过物理拟人等待（仅用于离线测试或显式低敏快模式）。
-- `--no-daemon`：绕过已运行的本机 profile 守护进程，直接执行。
+- `--no-daemon`：绕过本机 profile 守护进程直接执行（默认 `start` 及活跃会话命令会自动拉起轻量热守护加速并在 `stop` 后自动退出；设环境变量 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可全局关闭自动守护）。
 - `--on-pause <wait|fail>`：遇到用户人工介入暂停时，默认 `wait`（释放锁并零 Token 静默等待交还，不断对话）；传入 `fail` 则立即返回退出码 `13`。
 - `--pause-wait-timeout <seconds>`：`--on-pause wait` 最大静默等待时长（默认 `600` 秒）。
 - `--dialog-policy <dismiss|accept|manual>`：遇到网页原生 `alert`/`confirm`/`prompt` 弹窗时的处置策略（默认 `dismiss` 毫秒级自动取消并脱敏上报弹窗内容；`manual` 立即报错 `JS_DIALOG_OPEN` 退出码 `13` 绝不卡死）。
@@ -63,7 +63,7 @@
 }
 ```
 
-## 全部 39 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
+## 全部 40 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
 
 > 所有标签级命令均支持 `--tab <target_id>`（MCP 参数 `target_id`）定向操作指定后台标签，不会切换当前活动标签，且每个标签拥有独立的快照缓存槽位。
 
@@ -84,21 +84,22 @@
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser snapshot [--tab <target_id>] [--all] [--include-offscreen] [--include-elements] [--max-elements 120] [--since <snapshot_id\|last>]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX+DOM 混合快照（内置 CSS 隐藏/遮罩过滤与文本相干核验、九宫格高 z-index 浮层/引导卡探测、同源 iframe/Shadow DOM 穿透、加密字体 `pua_spans` 精准框与 `[OVERLAY]` 遮罩提示）；`--since` 保持 `@eN` 跨区稳定并自动感知可见正文变化 |
+| `oone-browser snapshot [--tab <target_id>] [--all] [--include-offscreen] [--include-elements] [--max-elements 120] [--since <snapshot_id\|last>] [--region x,y,w,h] [--selector <css>]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX+DOM 混合快照（内置 CSS 隐藏/遮罩过滤、九宫格高 z-index 浮层探测、同源 iframe/Shadow DOM 穿透、`pua_spans` 精准框与 `[OVERLAY]` 提示）；`--region`/`--selector` 支持局部定向扫描省词元；`--since` 保持 `@eN` 稳定并感知正文变化 |
 | `oone-browser read [--tab <target_id>] [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读（自动过滤隐藏 DOM/隐藏水平轮播、穿透同源 iframe/open Shadow DOM、返回 `ready_state`/`loading`、`overlay_backdrop_detected` 及加密字体 `pua_spans[*].bbox`） |
 | `oone-browser screenshot [--tab <target_id>] [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（`clip` 兼容字符串与 `[x,y,w,h]` 数组，滚动页自动对齐当前视口；MCP 默认直出图片内容 + 元数据） |
 | `oone-browser logs [--tab <target_id>] [--listen-seconds 0] [--url-contains <str>] [--exclude-url <csv>] [--initiator <csv>] [--status-min 0] [--limit 50] [--no-resources]` | `browser_logs` | 零 `Runtime.enable` / 零 `Console.enable` 页面诊断：支持 `--initiator fetch,xhr`（自动兼容 `xmlhttprequest`）、`--exclude-url` 过滤埋点、上报 `spa_route_changed` 与可见错误告警条，自动脱敏凭据与通用身份查询参数 |
 
-### 3. 拟人交互、文件传输与批处理（9 个）
+### 3. 拟人交互、文件传输与批处理（10 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser click [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--no-jitter] [--force] [--pace auto\|brisk\|stealth\|none]` | `browser_click` | 拟人非对称贝塞尔曲线点击（含页面世代栅栏、禁用拦截 `ELEMENT_DISABLED`、负坐标及固定顶栏遮挡检测 `ELEMENT_OCCLUDED`；PowerShell 下写 `e1` 或 `'@e1'`） |
-| `oone-browser hover [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--no-jitter] [--force] [--pace auto\|brisk\|stealth\|none]` | `browser_hover` | 拟人贝塞尔轨迹移入目标并悬停，用于触发展开 `:hover` 下拉菜单、悬浮卡片或工具提示（不产生点击） |
-| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|brisk\|stealth\|none]` | `browser_type` | 拟人中英混排逐字输入（支持 `contenteditable` 富文本区、禁用拦截与零明文回显的长度变更 `verification` 核验） |
-| `oone-browser key --key <name> [--tab <target_id>] [--modifiers ctrl,shift,alt,meta] [--pace auto\|brisk\|stealth\|none]` | `browser_key` | 发送原生键盘按键或组合快捷键 |
-| `oone-browser scroll --dy <px> [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|brisk\|stealth\|none]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（支持指定滚动容器，返回 `scroll_target`、`actual_delta_y`、`moved` 与 `at_top`/`at_bottom` 边界） |
-| `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--tab <target_id>] [--continue-on-error]` | `browser_batch` | 单进程单连接批执行，支持 `click`/`hover`/`type`/`key`/`scroll`/`wait`/`wait_text`/`assert_text`/`read`/`snapshot`/`screenshot`/`status`、语义 `match`、`follow_new_tab: true`、`[x,y,w,h]` 区域数组；子步失败中止时外层统一返回 `ok: false` |
+| `oone-browser click [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--hold-ms 0] [--no-jitter] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_click` | 拟人右偏 Sigma-Lognormal 曲线点击或长按（支持 `--hold-ms 0..15000` 微漂移、原生 `force=0.5`/`buttons` 位掩码、禁用/遮挡拦截；加 `--with-diff` 顺带返回 `[PAGE DELTA]` 并刷新缓存 `@eN`） |
+| `oone-browser drag [--tab <target_id>] [--ref/--from-ref eN \| --x/--from-x <x> --y/--from-y <y>] (--to-ref eM \| --to-x <x> --to-y <y> \| --dx <px> [--dy <px>]) [--steps N] [--duration-ms ms] [--button left\|right\|middle] [--no-jitter] [--no-overshoot] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_drag` | 拟人滑块拖拽与拖放（`buttons` 位掩码 + `force=0.5` + 右偏缓入缓出贝塞尔轨道 + 可选微过冲回正 + 异常安全抬键 + 可选 `--with-diff` 增量回传） |
+| `oone-browser hover [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--dwell-ms 0] [--pace auto\|brisk\|stealth\|none]` | `browser_hover` | 拟人贝塞尔轨迹移入目标并悬停，用于触发展开 `:hover` 下拉菜单、悬浮卡片或工具提示（不产生点击） |
+| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_type` | 拟人中英混排逐字输入（支持 `contenteditable` 富文本区、禁用拦截、零明文长度变更 `verification` 核验与可选 `--with-diff` 增量回传） |
+| `oone-browser key --key <name> [--tab <target_id>] [--modifiers ctrl,shift,alt,meta] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_key` | 发送原生键盘按键或组合快捷键（支持 `--with-diff` 增量回传） |
+| `oone-browser scroll --dy <px> [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（未指定 `--ref/--x/--y` 时跟随当前指针所在可滚动容器；滚完自动短暂等待落稳，支持 `--with-diff` 增量回传） |
+| `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--tab <target_id>] [--continue-on-error] [--with-diff]` | `browser_batch` | 单进程单连接批执行，支持 `click`（含 `hold_ms`）/`drag`/`hover`/`type`/`key`/`scroll`/`scroll_to_text`/`upload`/`wait`/`wait_text`/`assert_text`/`read`/`snapshot`（支持 `region`/`selector`）/`screenshot`/`status`、单步 `dialog_policy`、语义 `match`、`follow_new_tab: true`、`--with-diff` 批后增量回传；子步失败中止时外层统一返回 `ok: false` |
 | `oone-browser wait [--seconds N \| --reading-chars N \| --cooldown \| --reset-pacing] [--dry-run]` | `browser_wait` | 自然阅读停顿、显式等待、节拍冷却，或使用 `--reset-pacing` 清零当前 profile 的连续操作计数 |
 | `oone-browser upload --file <path> [--file <path2> ...] [--tab <target_id>] [--ref eN] [--selector <css>]` | `browser_upload` | 纯裸 CDP（`DOM.setFileInputFiles`）本地文件上传，支持 `@eN` 定位或 CSS 选择器，全程零 `Runtime.enable` |
 | `oone-browser downloads [--action list\|wait\|configure] [--timeout 30]` | `browser_downloads` | 查看隔离下载目录、配置静默下载路径或等待当前下载落盘完成（均在用户数据区内按 profile 隔离） |
@@ -149,7 +150,7 @@
 | :--- | :--- | :--- |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
 | `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连与健康告警（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
-| `oone-browser mcp [--transport stdio] [--toolsets all\|core\|files,control,...]` | 启动常驻热连接 stdio MCP Server（默认 `all` 暴露全部 39 个工具；`--toolsets core` 仅暴露高频核心工具可大幅省 Schema 词元） | 本身即 MCP 服务宿主入口 |
+| `oone-browser mcp [--transport stdio] [--toolsets all\|core\|files,control,...]` | 启动常驻热连接 stdio MCP Server（默认 `all` 暴露全部 40 个工具；`--toolsets core` 仅暴露高频核心工具可大幅省 Schema 词元） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议
 

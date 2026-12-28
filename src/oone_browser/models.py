@@ -203,22 +203,32 @@ class BatchStep(BaseModel):
         "assert_text",
         "wait_text",
         "click",
+        "drag",
         "hover",
         "type",
         "key",
         "scroll",
+        "scroll_to_text",
+        "upload",
         "wait",
         "screenshot",
         "status",
     ]
-    ref: str | None = None
+    ref: str | None = Field(default=None, validation_alias=AliasChoices("ref", "from_ref"))
     match: RecipeAnchor | None = None
-    x: float | None = None
-    y: float | None = None
+    x: float | None = Field(default=None, validation_alias=AliasChoices("x", "from_x"))
+    y: float | None = Field(default=None, validation_alias=AliasChoices("y", "from_y"))
+    to_ref: str | None = None
+    to_x: float | None = None
+    to_y: float | None = None
+    dx: float | None = None
     width: float = 0.0
     height: float = 0.0
     button: Literal["left", "right", "middle"] = "left"
     click_count: int = Field(default=1, validation_alias=AliasChoices("click_count", "count"))
+    hold_ms: int = 0
+    duration_ms: int | None = None
+    overshoot: bool = True
     jitter: bool = True
     force: bool = False
     text: str | None = None
@@ -257,6 +267,10 @@ class BatchStep(BaseModel):
     include_elements: bool = False
     max_elements: int = 120
     since: str | None = None
+    files: list[str] | str | None = Field(default=None, validation_alias=AliasChoices("files", "file"))
+    selector: str | None = None
+    max_scrolls: int = 12
+    dialog_policy: DialogPolicy | None = None
     pace: PaceMode = "auto"
 
 

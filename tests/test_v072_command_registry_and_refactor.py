@@ -32,15 +32,15 @@ from fake_cdp import FakeCdpBrowser, FakeCdpHub
 
 
 def test_command_registry_single_source_of_truth_parity() -> None:
-    """All 39 service commands stay 1:1 aligned across registry, service, daemon, CLI, and MCP catalog."""
-    assert len(COMMAND_SPECS) == 39
-    assert len(COMMAND_BY_METHOD) == 39
-    assert len(COMMAND_BY_CLI_PATH) == 39
-    assert len(COMMAND_BY_MCP_NAME) == 39
+    """All 40 service commands stay 1:1 aligned across registry, service, daemon, CLI, and MCP catalog."""
+    assert len(COMMAND_SPECS) == 40
+    assert len(COMMAND_BY_METHOD) == 40
+    assert len(COMMAND_BY_CLI_PATH) == 40
+    assert len(COMMAND_BY_MCP_NAME) == 40
 
     # Daemon dispatchable set derives directly from registry.
     assert ProfileDaemonServer._DISPATCHABLE_METHODS == DAEMON_DISPATCHABLE_METHODS
-    assert len(DAEMON_DISPATCHABLE_METHODS) == 39
+    assert len(DAEMON_DISPATCHABLE_METHODS) == 40
 
     # Safety allowlists remain strictly intact.
     assert IDEMPOTENT_DAEMON_METHODS == frozenset(
@@ -53,6 +53,7 @@ def test_command_registry_single_source_of_truth_parity() -> None:
             "read",
             "screenshot",
             "click",
+            "drag",
             "hover",
             "type_text",
             "press_key",
@@ -63,7 +64,7 @@ def test_command_registry_single_source_of_truth_parity() -> None:
         }
     )
     assert AGENT_CONTROL_COMMANDS == frozenset(
-        {"navigate", "snapshot", "read", "screenshot", "click", "hover", "type", "key", "scroll", "batch", "upload"}
+        {"navigate", "snapshot", "read", "screenshot", "click", "drag", "hover", "type", "key", "scroll", "batch", "upload"}
     )
 
     # Every registered command maps to a real BrowserService method and valid MCP parameter names.
@@ -79,12 +80,14 @@ def test_command_registry_single_source_of_truth_parity() -> None:
     # MCP static catalog matches registry 1:1.
     catalog_names = [item["name"] for item in get_tool_definitions()]
     assert catalog_names == [spec.mcp_name for spec in COMMAND_SPECS]
-    assert len(MCP_TOOL_CATALOG) == 39
+    assert len(MCP_TOOL_CATALOG) == 40
 
     # CLI parser accepts representative forms across top-level, overlay, recipe, and CLI-only commands.
     parser = build_parser()
-    ns_click = parser.parse_args(["click", "--ref", "e1", "--no-jitter", "--count", "2"])
-    assert ns_click.command == "click" and ns_click.ref == "e1" and ns_click.no_jitter is True
+    ns_click = parser.parse_args(["click", "--ref", "e1", "--no-jitter", "--count", "2", "--hold-ms", "1500"])
+    assert ns_click.command == "click" and ns_click.ref == "e1" and ns_click.no_jitter is True and ns_click.hold_ms == 1500
+    ns_drag = parser.parse_args(["drag", "--from-ref", "e2", "--dx", "180", "--duration-ms", "650", "--no-overshoot"])
+    assert ns_drag.command == "drag" and ns_drag.ref == "e2" and ns_drag.dx == 180.0 and ns_drag.duration_ms == 650 and ns_drag.no_overshoot is True
     ns_ov = parser.parse_args(["overlay", "start", "--no-click-takeover"])
     assert ns_ov.command == "overlay" and ns_ov.overlay_action == "start" and ns_ov.no_click_takeover is True
     ns_rec = parser.parse_args(["recipe", "run", "demo", "--var", "k=v", "--skip-gates", "--allow-irreversible"])
@@ -111,7 +114,7 @@ def test_command_registry_import_stays_zero_heavy_deps() -> None:
         timeout=15,
     )
     info = json.loads(cp.stdout.strip())
-    assert info["count"] == 39
+    assert info["count"] == 40
     assert info["service"] is False
     assert info["httpx"] is False
     assert info["websockets"] is False

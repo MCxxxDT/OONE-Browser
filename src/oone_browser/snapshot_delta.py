@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .errors import ErrorCode, InvalidArgsError, TargetNotFoundError
 from .models import ElementBounds, SnapshotElement, SnapshotPayload
+from .screenshot import parse_clip_spec
+
+if TYPE_CHECKING:
+    from .core.clock import Clock
+    from .core.transport import RawCdpSession
+    from .state_store import ProfileStateStore
 
 _REF_NUM_RE = re.compile(r"^@?e(\d+)$")
 
@@ -30,11 +38,127 @@ def can_compute_delta(
     if url_fingerprint and previous_snapshot.url_fingerprint and url_fingerprint != previous_snapshot.url_fingerprint:
         return False, "url_changed"
     prev_opts = previous_snapshot.scan_options
-    if current_scan_options and prev_opts:
+    if current_scan_options is not None and prev_opts is not None:
         for key in ("include_offscreen", "interactive_only"):
             if key in prev_opts and key in current_scan_options and bool(prev_opts[key]) != bool(current_scan_options[key]):
                 return False, "scan_options_changed"
+        for key in ("region", "selector"):
+            if prev_opts.get(key) != current_scan_options.get(key):
+                return False, "scan_options_changed"
     return True, None
+
+
+async def resolve_snapshot_scope_bounds(
+    session: RawCdpSession,
+    *,
+    region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
+    selector: str | None = None,
+    timeout: float = 1.5,
+) -> tuple[tuple[float, float, float, float] | None, dict[str, Any] | None]:
+    """Resolve optional `--region` or CSS `--selector` scope into CSS viewport bounds (zero Runtime.enable)."""
+    sel = str(selector or "").strip()
+    if region is not None and sel:
+        raise InvalidArgsError("Provide either --region or --selector, not both.")
+    if region is not None:
+        clip = parse_clip_spec(region)
+        assert clip is not None
+        bounds = (clip["x"], clip["y"], clip["width"], clip["height"])
+        norm = [round(v, 1) for v in bounds]
+        return bounds, {"type": "region", "bounds": norm}
+    if not sel:
+        return None, None
+
+    sel_json = json.dumps(sel, ensure_ascii=False)
+    expr = (
+        "(() => {"
+        "  let el;"
+        f"  try {{ el = document.querySelector({sel_json}); }}"
+        "  catch (e) { return JSON.stringify({invalid: true, error: String((e && e.message) || e)}); }"
+        "  if (!el) return JSON.stringify({found: false});"
+        "  const r = el.getBoundingClientRect();"
+        "  return JSON.stringify({found: true, x: r.left, y: r.top, width: r.width, height: r.height});"
+        "})()"
+    )
+    raw = await session.evaluate_isolated(expr, timeout=timeout)
+    parsed = json.loads(raw) if isinstance(raw, str) and raw else {}
+    if parsed.get("invalid"):
+        raise InvalidArgsError(f"Invalid CSS selector {sel!r}: {parsed.get('error') or 'syntax error'}")
+    if not parsed.get("found"):
+        raise TargetNotFoundError(
+            f"No element matched CSS selector {sel!r} for scoped snapshot.",
+            code=ErrorCode.STALE_TARGET,
+            details={"selector": sel},
+        )
+    w, h = float(parsed.get("width") or 0.0), float(parsed.get("height") or 0.0)
+    if w <= 0.0 or h <= 0.0:
+        raise TargetNotFoundError(
+            f"Element matched by CSS selector {sel!r} has zero visible bounds.",
+            code=ErrorCode.STALE_TARGET,
+            details={"selector": sel},
+        )
+    bounds = (float(parsed.get("x") or 0.0), float(parsed.get("y") or 0.0), w, h)
+    return bounds, {"type": "selector", "selector": sel, "bounds": [round(v, 1) for v in bounds]}
+
+
+def filter_elements_by_scope(
+    elements: list[SnapshotElement],
+    scope_bounds: tuple[float, float, float, float],
+) -> tuple[list[SnapshotElement], int]:
+    """Keep elements whose center falls inside `scope_bounds` or overlaps >= 35% of the element area."""
+    sx, sy, sw, sh = scope_bounds
+    sx2, sy2 = sx + sw, sy + sh
+    kept: list[SnapshotElement] = []
+    for el in elements:
+        b = el.bounds
+        if (sx - 2.0) <= b.center_x <= (sx2 + 2.0) and (sy - 2.0) <= b.center_y <= (sy2 + 2.0):
+            kept.append(el)
+            continue
+        ix = max(0.0, min(sx2, b.x + b.width) - max(sx, b.x))
+        iy = max(0.0, min(sy2, b.y + b.height) - max(sy, b.y))
+        el_area = max(1.0, b.width * b.height)
+        if (ix * iy) / el_area >= 0.35:
+            kept.append(el)
+    return kept, max(0, len(elements) - len(kept))
+
+
+async def capture_inline_snapshot_diff(
+    session: RawCdpSession,
+    store: ProfileStateStore,
+    *,
+    page_tab_count: int = 1,
+    clock: Clock | None = None,
+    max_elements: int = 120,
+) -> dict[str, Any]:
+    """Single-source post-action inline delta snapshot updating cached `@eN` refs in the same CDP session."""
+    from .snapshot import capture_ax_snapshot, serialize_snapshot_output
+
+    prev_snap = store.load_snapshot(target_id=session.tab_id)
+    payload = await capture_ax_snapshot(
+        session,
+        interactive_only=True,
+        include_offscreen=False,
+        max_elements=max_elements,
+        page_tab_count=page_tab_count,
+        clock=clock,
+        previous_snapshot=prev_snap,
+    )
+    store.save_snapshot(payload)
+    serialized = serialize_snapshot_output(
+        payload,
+        include_elements=False,
+        previous_snapshot=prev_snap,
+        since_requested="last",
+    )
+    out: dict[str, Any] = {
+        "snapshot_id": serialized["snapshot_id"],
+        "delta_mode": bool(serialized.get("delta_mode")),
+        "element_count": int(serialized.get("element_count") or 0),
+        "text": str(serialized.get("text") or ""),
+    }
+    for key in ("base_snapshot_id", "delta", "pua_spans"):
+        if serialized.get(key):
+            out[key] = serialized[key]
+    return out
 
 
 def _center_dist(a: ElementBounds, b: ElementBounds) -> float:
@@ -253,5 +377,8 @@ def compute_snapshot_delta(
 __all__ = [
     "assign_stable_refs",
     "can_compute_delta",
+    "capture_inline_snapshot_diff",
     "compute_snapshot_delta",
+    "filter_elements_by_scope",
+    "resolve_snapshot_scope_bounds",
 ]

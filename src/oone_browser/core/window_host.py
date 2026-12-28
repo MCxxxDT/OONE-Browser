@@ -475,6 +475,16 @@ class ChromeWindowHost:
                 return len(win_ids)
         return 0
 
+    async def async_unminimize_no_activate(self) -> bool:
+        """Quietly unminimize managed browser windows behind current apps without stealing focus."""
+        if self._platform_adapter is None and self._listening_pids_fn is None and not self._uses_default_vis_probe:
+            return False
+        adapter = self._platform_adapter or get_platform_adapter(
+            listening_pids_fn=self._listening_pids_fn or listening_pids_on_port
+        )
+        owned = self._owned_pids or None
+        return bool(await asyncio.to_thread(adapter.unminimize_no_activate, self._cdp_port, pids=owned))
+
     async def bring_to_front(
         self,
         *,
