@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
 
 from .command_registry import COMMAND_BY_MCP_NAME, COMMAND_SPECS, CommandSpec
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError
+from .mcp_minimal import MINIMAL_TOOL_CATALOG, register_minimal_mcp_tools
 
 if TYPE_CHECKING:
     from .service import BrowserService
@@ -144,8 +145,19 @@ def resolve_mcp_toolset_specs(toolsets: str | Sequence[str] = "all") -> tuple[Co
     return tuple(spec for spec in COMMAND_SPECS if spec.mcp_name in selected)
 
 
+def _is_minimal_toolset(toolsets: str | Sequence[str]) -> bool:
+    tokens = (
+        [t.strip().lower() for t in toolsets.split(",") if t.strip()]
+        if isinstance(toolsets, str)
+        else [str(t).strip().lower() for t in toolsets if str(t).strip()]
+    )
+    return tokens == ["minimal"]
+
+
 def get_tool_definitions(toolsets: str | Sequence[str] = "all") -> list[dict[str, str]]:
-    """Return static MCP tool metadata derived from the single-source command registry."""
+    """Return static MCP tool metadata derived from the single-source command registry (or 5-tool `minimal`)."""
+    if _is_minimal_toolset(toolsets):
+        return [dict(item) for item in MINIMAL_TOOL_CATALOG]
     return [{"name": spec.mcp_name, "description": spec.description} for spec in resolve_mcp_toolset_specs(toolsets)]
 
 
@@ -344,8 +356,9 @@ def create_mcp_server(
     *,
     toolsets: str | Sequence[str] = "all",
 ) -> Any:
-    """Create a FastMCP/MCPServer exposing selected registry toolsets (requires optional `[mcp]` extra)."""
-    specs = resolve_mcp_toolset_specs(toolsets)
+    """Create a FastMCP/MCPServer exposing selected registry toolsets (or ultra-thin 5-tool `minimal`)."""
+    minimal = _is_minimal_toolset(toolsets)
+    specs = () if minimal else resolve_mcp_toolset_specs(toolsets)
     server_cls, text_content_cls, image_content_cls = _load_mcp_server_class()
 
     if service is None:
@@ -355,6 +368,15 @@ def create_mcp_server(
     else:
         svc = service
     mcp = server_cls("oone-browser")
+
+    if minimal:
+        register_minimal_mcp_tools(
+            mcp,
+            svc,
+            text_content_cls=text_content_cls,
+            image_content_cls=image_content_cls,
+        )
+        return mcp
 
     for spec in specs:
         handler = _build_mcp_tool_handler(

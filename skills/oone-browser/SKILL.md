@@ -5,7 +5,7 @@ description: >-
   默认热守护低延迟、紧凑 AX 快照/增量回传/局部扫描省 Token、拟人键鼠拖拽与单进程 batch、
   多标签分槽隔离、原生零 DOM 覆盖层与零 Token 人工接管、0 Token 固定流程配方及 7×24 变化监听。
 metadata:
-  version: "0.12.2"
+  version: "0.13.0"
   owner: OONE
 ---
 
@@ -16,7 +16,7 @@ metadata:
 ## 极速低 Token 四板斧（默认首选）
 
 1. **开启精简文本回包（`-c` 砍掉 ~75% 回包词元）**：Agent 通过终端调用时一律加 `-c`（或 `--compact`，或在 shell 中预设 `OONE_BROWSER_COMPACT=1`），省掉冗余 JSON 外壳与转义税，完整保留 `@eN`、增量变化、接管恢复、弹窗、新标签与加密字体框（脚本解析需要标准 JSON 时不加 `-c` 或传 `--no-compact`）。
-2. **免手动默认热守护（~5× 提速）**：运行 `oone-browser -c start`（或任意已连接会话命令）会自动拉起本机轻量守护并复用热连接（无需手动 `daemon start`）；`stop` 时自动干净退出（`--no-daemon` 或 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可绕过）。接管 Chrome 136+ `chrome://inspect/#remote-debugging` 同样自动复用单连接（仅点 1 次“允许”）。MCP 优先用 `oone-browser mcp --toolsets core`。
+2. **免手动默认热守护（~5× 提速）**：运行 `oone-browser -c start`（或任意已连接会话命令）会自动拉起本机轻量守护并复用热连接（无需手动 `daemon start`）；`stop` 时自动干净退出（`--no-daemon` 或 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可绕过）。接管 Chrome 136+ `chrome://inspect/#remote-debugging` 同样自动复用单连接（仅点 1 次“允许”）。MCP 客户端优先用超薄 5 工具聚合模式 `oone-browser mcp --toolsets minimal`（比 `core` 再省 ~75% Schema 词元且默认精简文本回包、零冷启）。
 3. **操作顺带回传变化（`--with-diff` 砍半调用数）**：`click` / `drag` / `type` / `key` / `scroll` / `batch` 均支持 `--with-diff`，在同一次调用内返回结果 + `[PAGE DELTA]` 差异并刷新缓存 `@eN`，**不要在每次点击/输入后再单独补一次 `snapshot`**。
 4. **最小范围感知（能读不截、能增量不全量）**：
    - 首次全量 `snapshot` 后，同页观察一律 `snapshot --since last`（跨区 `@eN` 稳定并感知正文变化 `[CONTENT]`，省 80%–90% 词元）；只看弹窗/表单卡片时加 `--selector <css>` 或 `--region x,y,w,h`。
@@ -34,7 +34,9 @@ metadata:
   {"op": "drag", "ref": "e6", "dx": 180},
   {"op": "click", "ref": "e7", "hold_ms": 1500},
   {"op": "hover", "ref": "e8", "dwell_ms": 200},
-  {"op": "scroll_to_text", "ref": "e9", "contains": "目标条目", "max_scrolls": 12},
+  {"op": "scroll_to_text", "ref": "e9", "contains": "目标条目", "click_matched": true},
+  {"op": "click", "match": {"role": "button", "name_contains": "关闭"}, "optional": true},
+  {"op": "click", "match": {"role": "button", "name": "提交"}, "if_text": "就绪"},
   {"op": "upload", "file": "sample.txt", "selector": "input[type=file]"},
   {"op": "wait_text", "contains": "已完成", "timeout": 5},
   {"op": "wait", "seconds": 0.5},
@@ -43,7 +45,7 @@ metadata:
 ]
 ```
 
-> **字段铁律**：操作名固定为 `op`（非 `action`）；`scroll_to_text` 用 `contains`（非 `text`）；`wait` 用 `seconds`（非 `ms`）；语义锚点用 `match: {"role":"button","name_contains":"提交"}`；点击自然弹出新标签时可加 `follow_new_tab: true` 自动切入；子步失败中止时外层统一返回 `ok: false`。
+> **字段铁律**：操作名固定为 `op`（非 `action`）；`scroll_to_text` 用 `contains`（非 `text`，容器内自动防过冲步长，加 `click_matched: true` 找到即拟人点击）；`wait` 用 `seconds`（非 `ms`）；语义 `match` 默认开启 `auto_scroll: true`（跨屏不在视口时自动拟人滚入视野并重扫，无需因滚动拆批）；`optional: true` 遇未命中自动跳过不中断整批，`if_text`/`if_not_text` 按页面文字条件执行；点击弹出新标签可加 `follow_new_tab: true`；非可选子步失败时外层统一返回 `ok: false`。
 
 ## 核心操作与安全红线
 

@@ -270,6 +270,11 @@ class BatchStep(BaseModel):
     files: list[str] | str | None = Field(default=None, validation_alias=AliasChoices("files", "file"))
     selector: str | None = None
     max_scrolls: int = 12
+    click_matched: bool = False
+    optional: bool = False
+    if_text: str | list[str] | None = None
+    if_not_text: str | list[str] | None = None
+    auto_scroll: bool = True
     dialog_policy: DialogPolicy | None = None
     pace: PaceMode = "auto"
 

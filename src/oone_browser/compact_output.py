@@ -136,6 +136,9 @@ def _format_batch_steps(results: list[Any], lines: list[str]) -> None:
             err = item.get("error") if isinstance(item.get("error"), dict) else {}
             lines.append(f"  step#{idx} {op} ERR {err.get('code', 'ERROR')}: {err.get('message', '')}")
             continue
+        if item.get("ok") and item.get("skipped"):
+            lines.append(f"  step#{idx} {op} skipped({sdata.get('skipped_reason', 'optional')})")
+            continue
         if op in {"snapshot", "read"} and sdata.get("text"):
             lines.append(f"--- step#{idx} {op} ---")
             lines.append(str(sdata["text"]).strip())
@@ -143,7 +146,8 @@ def _format_batch_steps(results: list[Any], lines: list[str]) -> None:
         elif op == "screenshot" and sdata.get("path"):
             lines.append(f"  step#{idx} screenshot {sdata['path']} {sdata.get('width', 0)}x{sdata.get('height', 0)}")
         elif op == "scroll_to_text":
-            lines.append(f"  step#{idx} scroll_to_text found={sdata.get('found')} scrolls={sdata.get('scrolls', 0)}")
+            clk = " clicked" if sdata.get("clicked") else ""
+            lines.append(f"  step#{idx} scroll_to_text found={sdata.get('found')} scrolls={sdata.get('scrolls', 0)}{clk}")
         elif op == "upload":
             lines.append(f"  step#{idx} upload files={sdata.get('file_count', len(sdata.get('files') or []))}")
         elif op == "status":
