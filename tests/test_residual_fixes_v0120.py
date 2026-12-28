@@ -170,15 +170,15 @@ async def test_residual_1_read_reports_overlay_backdrop_flag() -> None:
 
 def test_residual_2_version_and_skill_docs_synchronized() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    assert __version__ == "0.12.0"
+    assert __version__ == "0.12.1"
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.12.0"' in pyproject
+    assert f'version = "{__version__}"' in pyproject
 
     skill_md = (repo_root / "skills" / "oone-browser" / "SKILL.md").read_text(encoding="utf-8")
     cli_ref = (repo_root / "skills" / "oone-browser" / "references" / "cli-reference.md").read_text(encoding="utf-8")
     watch_ref = (repo_root / "skills" / "oone-browser" / "references" / "watch-recipes.md").read_text(encoding="utf-8")
 
-    assert 'version: "0.12.0"' in skill_md
+    assert f'version: "{__version__}"' in skill_md
     for token in ("tab close", "hover", "--reset-pacing", "pua_spans", "follow_new_tab", "--initiator fetch,xhr"):
         assert token in skill_md
         assert token in cli_ref

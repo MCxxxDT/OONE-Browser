@@ -5,7 +5,7 @@ description: >-
   默认热守护低延迟、紧凑 AX 快照/增量回传/局部扫描省 Token、拟人键鼠拖拽与单进程 batch、
   多标签分槽隔离、原生零 DOM 覆盖层与零 Token 人工接管、0 Token 固定流程配方及 7×24 变化监听。
 metadata:
-  version: "0.12.0"
+  version: "0.12.1"
   owner: OONE
 ---
 

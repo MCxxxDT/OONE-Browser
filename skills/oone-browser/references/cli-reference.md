@@ -1,4 +1,4 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.12.0）
+# oone-browser CLI 与 MCP 全量参考手册（v0.12.1）
 
 > 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **40 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 

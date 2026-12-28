@@ -123,8 +123,8 @@ Rather than subjective star ratings, all OONE figures below come from our reprod
 | :--- | :--- | :--- |
 | **Anti-detection surface** | Stock browser (`--attach`), zero `--enable-automation`, static + runtime zero `Runtime.enable`/`Console.enable`/`Log.enable`/`Debugger.enable`, isolated-world eval, human-paced input & `NEW_TAB_BLOCKED` | Designed for personal-account co-piloting, not bulk scraping (no residential proxy rotation or CAPTCHA solvers) |
 | **Action accuracy** | Visual-order AX snapshot, disabled & occlusion hit-test guards, page-generation fence, post-input value-length verification (no secret echo) | Complex canvas/WebGL UIs still require optional `--clip` screenshot inspection |
-| **Token efficiency** | ~4.6 KB compact snapshot (72 controls), **~1.4 KB (~356 tokens) `--since` delta**, `read` text extraction + `pua_spans` tiny-crop bboxes, **0-token** Stage 3 recipes, `--toolsets core` cuts MCP schema overhead | Full 39-tool MCP mode exposes more schema tokens unless `--toolsets core` is selected |
-| **Latency & overhead** | Warm `daemon` / warm MCP reuses one CDP WS + cached `Page.enable` + cached `main_frame_id` & isolated world; ~55 ms offline snapshot / ~162 ms 3-step batch | Python cold CLI start (~360 ms p50 without `daemon`) is slower than native Rust binaries like `agent-browser` |
+| **Token efficiency** | ~4.6 KB compact snapshot (72 controls), **~1.4 KB (~356 tokens) `--since` delta**, inline `--with-diff` post-action deltas, scoped `--region`/`--selector` snapshots, `read` text extraction + `pua_spans` tiny-crop bboxes, **0-token** Stage 3 recipes, `--toolsets core` cuts MCP schema overhead | Full 40-tool MCP mode exposes more schema tokens unless `--toolsets core` is selected |
+| **Latency & overhead** | Default auto-warm `daemon` (auto-starts on `start`, auto-exits on `stop`) & warm MCP reuse one CDP WS + cached `Page.enable` + cached `main_frame_id` & isolated world; pipelined same-frame pointer bursts hit ~20% native Chromium coalescing | Python cold CLI start (~360 ms p50 with `--no-daemon`) is slower than native Rust binaries like `agent-browser` |
 | **Human takeover** | Click-to-stop, foreground double-`Esc`, draggable native capsule (Win/macOS), zero-token `await-resume` wait | Linux currently degrades gracefully without a native OS overlay |
 
 If you need a full DevTools debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
@@ -146,7 +146,7 @@ If you need a full DevTools debugger, use Chrome DevTools MCP. If you need paral
 
 ## Status
 
-Actively developed (`v0.12.0`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines, static AST zero-`Runtime.enable` guard) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
+Actively developed (`v0.12.1`); CI runs the full offline test suite, static correctness lint (`ruff`), and strict architecture/complexity gates (`C901 <= 15`, modules `<= 800` lines, static AST zero-`Runtime.enable` guard) on Windows, macOS, and Ubuntu, plus an opt-in real headless Chromium E2E smoke suite (`OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/`). Remaining open items: 30-second live demo GIF & optional PyPI publishing, and Linux native status banner (raw JS `console.log` capture is intentionally excluded to uphold zero `Runtime.enable` / `Console.enable`). Issues and PRs welcome.
 
 ## License & Trademark
 
