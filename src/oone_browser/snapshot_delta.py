@@ -155,9 +155,12 @@ async def capture_inline_snapshot_diff(
         "element_count": int(serialized.get("element_count") or 0),
         "text": str(serialized.get("text") or ""),
     }
-    for key in ("base_snapshot_id", "delta", "pua_spans"):
-        if serialized.get(key):
-            out[key] = serialized[key]
+    if serialized.get("base_snapshot_id"):
+        out["base_snapshot_id"] = serialized["base_snapshot_id"]
+    elif isinstance(serialized.get("delta"), dict) and serialized["delta"].get("fallback_reason"):
+        out["fallback_reason"] = serialized["delta"]["fallback_reason"]
+    if serialized.get("pua_spans"):
+        out["pua_spans"] = serialized["pua_spans"]
     return out
 
 

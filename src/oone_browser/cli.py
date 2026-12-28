@@ -18,6 +18,7 @@ from .command_registry import (
     IDEMPOTENT_DAEMON_METHODS,
     extract_cli_dispatch_params,
 )
+from .compact_output import format_compact_response, is_compact_output_enabled
 from .daemon_client import build_error_envelope_dict, try_daemon_forward_sync
 from .errors import EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
 from .paths import BrowserPaths
@@ -76,6 +77,21 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
         choices=["dismiss", "accept", "manual"],
         default=d_none,
         help="How to handle JS alert/confirm/prompt dialogs (default: dismiss; 'manual' fast-fails with JS_DIALOG_OPEN)",
+    )
+    parser.add_argument(
+        "-c",
+        "--compact",
+        dest="output_compact",
+        action="store_true",
+        default=d_none,
+        help="Ultra-compact LLM-friendly text output (or set OONE_BROWSER_COMPACT=1)",
+    )
+    parser.add_argument(
+        "--no-compact",
+        dest="output_compact",
+        action="store_false",
+        default=d_none,
+        help="Force standard JSON output envelope (overrides OONE_BROWSER_COMPACT)",
     )
 
 
@@ -618,13 +634,16 @@ async def execute_cli_args(
     return await _execute_parsed_args(args, service=service, stdin_text=stdin_text, ndjson_writer=ndjson_writer)
 
 
-def _write_json_dict(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+def _write_cli_output(payload: dict[str, Any], *, compact: bool) -> None:
+    if compact:
+        sys.stdout.write(format_compact_response(payload) + "\n")
+    else:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Console script entry point printing a single UTF-8 JSON envelope."""
+    """Console script entry point printing a single UTF-8 JSON envelope (or `--compact` text)."""
     _ensure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -645,8 +664,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             recoverable=exc.recoverable,
             details=exc.details,
         )
-        _write_json_dict(err_dict)
+        _write_cli_output(err_dict, compact=is_compact_output_enabled(None))
         return code
+
+    compact = is_compact_output_enabled(getattr(args, "output_compact", None))
 
     # Stdlib-only sync fast-path when a profile daemon is running (skips asyncio + pydantic).
     prepared: tuple[str, dict[str, Any]] | None = None
@@ -662,7 +683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recoverable=exc.recoverable,
             details=exc.details,
         )
-        _write_json_dict(err_dict)
+        _write_cli_output(err_dict, compact=compact)
         return code
 
     if prepared is not None and not bool(args.no_daemon):
@@ -677,7 +698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if sync_hit is not None:
             resp_dict, code = sync_hit
-            _write_json_dict(resp_dict)
+            _write_cli_output(resp_dict, compact=compact)
             return code
         skip_daemon_async = True
 
@@ -699,12 +720,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             message="Interrupted by user.",
             recoverable=True,
         )
-        _write_json_dict(err_dict)
+        _write_cli_output(err_dict, compact=compact)
         return 130
     if resp.command == "mcp":
         if not resp.ok:
             sys.stderr.write(resp.model_dump_json() + "\n")
             sys.stderr.flush()
+    elif compact:
+        _write_cli_output(resp.model_dump(), compact=True)
     else:
         sys.stdout.write(resp.model_dump_json() + "\n")
         sys.stdout.flush()

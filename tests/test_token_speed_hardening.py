@@ -197,5 +197,99 @@ def test_skill_md_slim_token_budget_and_essential_schema_hints() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     skill_md = (repo_root / "skills" / "oone-browser" / "SKILL.md").read_text(encoding="utf-8")
     assert len(skill_md) < 5800
-    for hint in ("--with-diff", "--selector", "--region", "scroll_to_text", "contains", "hold_ms", "dialog_policy", "seconds"):
+    for hint in ("-c", "--compact", "--with-diff", "--selector", "--region", "scroll_to_text", "contains", "hold_ms", "dialog_policy", "seconds"):
         assert hint in skill_md
+
+
+def test_compact_output_slims_payloads_and_preserves_all_safety_signals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oone_browser.cli import build_parser
+    from oone_browser.compact_output import format_compact_response, is_compact_output_enabled
+
+    # 1. Flag & env precedence: explicit --no-compact overrides OONE_BROWSER_COMPACT=1; -c works before or after subcommand.
+    parser = build_parser()
+    monkeypatch.setenv("OONE_BROWSER_COMPACT", "1")
+    assert is_compact_output_enabled(parser.parse_args(["status"]).output_compact) is True
+    assert is_compact_output_enabled(parser.parse_args(["--no-compact", "status"]).output_compact) is False
+    assert is_compact_output_enabled(parser.parse_args(["status", "--no-compact"]).output_compact) is False
+    monkeypatch.delenv("OONE_BROWSER_COMPACT", raising=False)
+    assert is_compact_output_enabled(parser.parse_args(["status"]).output_compact) is False
+    assert is_compact_output_enabled(parser.parse_args(["-c", "click", "--ref", "e1"]).output_compact) is True
+    assert is_compact_output_enabled(parser.parse_args(["click", "--ref", "e1", "-c"]).output_compact) is True
+
+    # 2. Compact snapshot drops JSON wrapper & escaping while keeping raw text and PUA bboxes.
+    snap_resp = {
+        "ok": True,
+        "command": "snapshot",
+        "profile": "default",
+        "data": {
+            "snapshot_id": "snap_abc123",
+            "delta_mode": True,
+            "base_snapshot_id": "snap_prev",
+            "url_fingerprint": "f" * 64,
+            "content_fingerprint": "c" * 64,
+            "text": '[PAGE DELTA] snap_prev->snap_abc123\n+ @e9 [button] "提交" (100,200 80x32)',
+            "pua_spans": [{"ref": "@e5", "raw_text": "\ue001", "bbox": [10, 20, 40, 18]}],
+        },
+        "meta": {"elapsed_ms": 88, "visibility": "visible_foreground", "ownership": "managed"},
+        "error": None,
+    }
+    raw_json_len = len(json.dumps(snap_resp, ensure_ascii=False, separators=(",", ":")))
+    compact_snap = format_compact_response(snap_resp)
+    assert len(compact_snap) < raw_json_len * 0.65
+    assert "# snap=snap_abc123 delta=snap_prev" in compact_snap
+    assert '+ @e9 [button] "提交"' in compact_snap
+    assert "[PUA]" in compact_snap and "[10,20,40,18]" in compact_snap
+
+    # 3. Safety alerts (paused_and_resumed, dialogs, new_tabs, main_world_fallback) are never dropped.
+    takeover_resp = {
+        "ok": True,
+        "command": "click",
+        "profile": "default",
+        "data": {
+            "paused_and_resumed": True,
+            "action_skipped_for_recheck": True,
+            "pause_reason": "user_takeover",
+            "waited_seconds": 12.5,
+            "current_page": {"url": "https://example.invalid/after"},
+        },
+        "meta": {
+            "dialogs_handled": [{"type": "confirm", "message": "Sure?", "action": "accept"}],
+            "new_tabs_opened": ["TAB-99"],
+            "main_world_fallback": True,
+        },
+        "error": None,
+    }
+    compact_takeover = format_compact_response(takeover_resp)
+    assert "[PAUSED_AND_RESUMED]" in compact_takeover
+    assert "action_skipped_for_recheck=true" in compact_takeover
+    assert "[DIALOGS]" in compact_takeover and "confirm:Sure?->accept" in compact_takeover
+    assert "[NEW_TABS] TAB-99" in compact_takeover
+    assert "[WARN] main_world_fallback=true" in compact_takeover
+
+    # 4. Batch error preserves failed step, code, message, and inline diff text.
+    batch_err = {
+        "ok": False,
+        "command": "batch",
+        "profile": "default",
+        "data": {
+            "total_steps": 4,
+            "completed_steps": 2,
+            "aborted_queue_count": 1,
+            "results": [
+                {"index": 0, "op": "click", "ok": True, "skipped": False, "data": {"x": 10, "y": 20}},
+                {"index": 1, "op": "type", "ok": True, "skipped": False, "data": {"chars": 5}},
+                {"index": 2, "op": "scroll_to_text", "ok": False, "skipped": False, "error": {"code": "ASSERTION_FAILED", "message": "not found"}},
+                {"index": 3, "op": "click", "ok": False, "skipped": True},
+            ],
+            "diff": {"snapshot_id": "snap_z", "delta_mode": False, "text": "[page] Latest\n@e1 button \"Retry\" [1,2,3,4]"},
+        },
+        "meta": {"elapsed_ms": 950},
+        "error": {"code": "ASSERTION_FAILED", "message": "not found", "details": {"needles": ["ROW #133"]}},
+    }
+    compact_err = format_compact_response(batch_err)
+    assert "ERR batch ASSERTION_FAILED: not found" in compact_err
+    assert "step#2 scroll_to_text ERR ASSERTION_FAILED" in compact_err
+    assert '@e1 button "Retry"' in compact_err
+

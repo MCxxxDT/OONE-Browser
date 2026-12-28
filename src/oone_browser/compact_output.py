@@ -1,0 +1,306 @@
+"""Pure-stdlib ultra-compact CLI response formatter for Coding Agents (`-c` / `--compact` / `OONE_BROWSER_COMPACT=1`).
+
+Preserves 100% of safety/control signals (`paused_and_resumed`, `dialogs_handled`,
+`new_tabs_opened`, `main_world_fallback`, `pua_spans`, error codes & exit codes) while
+eliminating ~70-80% of JSON envelope boilerplate and string-escaping token tax.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+
+def is_compact_output_enabled(explicit_flag: bool | None) -> bool:
+    """Resolve CLI compact mode from explicit `-c/--compact`/`--no-compact` flag or `OONE_BROWSER_COMPACT=1`."""
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    return os.getenv("OONE_BROWSER_COMPACT", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _fmt_num(val: Any) -> str:
+    if isinstance(val, float):
+        return str(int(val)) if val.is_integer() else f"{val:.1f}"
+    return str(val)
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _collect_meta_alerts(meta: dict[str, Any], data: dict[str, Any]) -> list[str]:
+    alerts: list[str] = []
+    if data.get("paused_and_resumed"):
+        cur = data.get("current_page") if isinstance(data.get("current_page"), dict) else {}
+        reason = data.get("pause_reason") or "user_takeover"
+        url = cur.get("url") or ""
+        alerts.append(
+            f"[PAUSED_AND_RESUMED] action_skipped_for_recheck=true reason={reason} "
+            f"waited={data.get('waited_seconds', 0)}s url={url} (re-snapshot before retrying)"
+        )
+    dialogs = meta.get("dialogs_handled")
+    if isinstance(dialogs, list) and dialogs:
+        items = [
+            f"{d.get('type', 'dialog')}:{str(d.get('message', ''))[:80]}->{d.get('action', '')}"
+            for d in dialogs
+            if isinstance(d, dict)
+        ]
+        if items:
+            alerts.append("[DIALOGS] " + "; ".join(items))
+    new_tabs = meta.get("new_tabs_opened")
+    if isinstance(new_tabs, list) and new_tabs:
+        alerts.append("[NEW_TABS] " + ",".join(str(t) for t in new_tabs))
+    if meta.get("main_world_fallback"):
+        alerts.append("[WARN] main_world_fallback=true")
+    return alerts
+
+
+def _append_pua_if_present(lines: list[str], obj: dict[str, Any]) -> None:
+    spans = obj.get("pua_spans")
+    if isinstance(spans, list) and spans:
+        lines.append("[PUA] " + _compact_json(spans))
+
+
+def _append_inline_diff(lines: list[str], data: dict[str, Any]) -> None:
+    diff = data.get("diff")
+    if not isinstance(diff, dict):
+        return
+    txt = str(diff.get("text") or "").strip()
+    if txt:
+        lines.append(txt)
+    _append_pua_if_present(lines, diff)
+
+
+def _fmt_click(data: dict[str, Any], elapsed_ms: int) -> str:
+    target = data.get("ref") or f"({_fmt_num(data.get('x'))},{_fmt_num(data.get('y'))})"
+    hold = f" hold={data['hold_ms']}ms" if data.get("hold_ms") else ""
+    return f"OK click {target} ({_fmt_num(data.get('x'))},{_fmt_num(data.get('y'))}){hold} {elapsed_ms}ms"
+
+
+def _fmt_drag(data: dict[str, Any], elapsed_ms: int) -> str:
+    return (
+        f"OK drag ({_fmt_num(data.get('from_x'))},{_fmt_num(data.get('from_y'))})"
+        f"->({_fmt_num(data.get('to_x'))},{_fmt_num(data.get('to_y'))}) "
+        f"{_fmt_num(data.get('distance_px'))}px {data.get('frames', 0)}f {elapsed_ms}ms"
+    )
+
+
+def _fmt_hover(data: dict[str, Any], elapsed_ms: int) -> str:
+    target = data.get("ref") or f"({_fmt_num(data.get('x'))},{_fmt_num(data.get('y'))})"
+    return f"OK hover {target} ({_fmt_num(data.get('x'))},{_fmt_num(data.get('y'))}) {elapsed_ms}ms"
+
+
+def _fmt_type(data: dict[str, Any], elapsed_ms: int) -> str:
+    ver = data.get("verification") if isinstance(data.get("verification"), dict) else {}
+    v_note = f" len:{ver.get('value_length_before')}->{ver.get('value_length_after')}" if ver.get("probed") else ""
+    return f"OK type {data.get('chars', 0)}ch{v_note} {elapsed_ms}ms"
+
+
+def _fmt_key(data: dict[str, Any], elapsed_ms: int) -> str:
+    mods = data.get("modifiers")
+    m_str = ("+" + "+".join(mods)) if isinstance(mods, list) and mods else (f"+{mods}" if mods else "")
+    return f"OK key {data.get('key', '')}{m_str} {elapsed_ms}ms"
+
+
+def _fmt_scroll(data: dict[str, Any], elapsed_ms: int) -> str:
+    flags = [k for k in ("at_top", "at_bottom") if data.get(k)]
+    if data.get("moved") is False:
+        flags.append("not_moved")
+    fl = (" [" + ",".join(flags) + "]") if flags else ""
+    return (
+        f"OK scroll dy={_fmt_num(data.get('actual_delta_y', data.get('delta_y')))} "
+        f"y:{_fmt_num(data.get('scroll_y_before'))}->{_fmt_num(data.get('scroll_y_after'))} "
+        f"({data.get('scroll_target', 'page')}){fl} {elapsed_ms}ms"
+    )
+
+
+_ACTION_FORMATTERS = {
+    "click": _fmt_click,
+    "drag": _fmt_drag,
+    "hover": _fmt_hover,
+    "type": _fmt_type,
+    "key": _fmt_key,
+    "scroll": _fmt_scroll,
+}
+
+
+def _format_batch_steps(results: list[Any], lines: list[str]) -> None:
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index", 0)
+        op = str(item.get("op") or "")
+        sdata = item.get("data") if isinstance(item.get("data"), dict) else {}
+        if not item.get("ok") and not item.get("skipped"):
+            err = item.get("error") if isinstance(item.get("error"), dict) else {}
+            lines.append(f"  step#{idx} {op} ERR {err.get('code', 'ERROR')}: {err.get('message', '')}")
+            continue
+        if op in {"snapshot", "read"} and sdata.get("text"):
+            lines.append(f"--- step#{idx} {op} ---")
+            lines.append(str(sdata["text"]).strip())
+            _append_pua_if_present(lines, sdata)
+        elif op == "screenshot" and sdata.get("path"):
+            lines.append(f"  step#{idx} screenshot {sdata['path']} {sdata.get('width', 0)}x{sdata.get('height', 0)}")
+        elif op == "scroll_to_text":
+            lines.append(f"  step#{idx} scroll_to_text found={sdata.get('found')} scrolls={sdata.get('scrolls', 0)}")
+        elif op == "upload":
+            lines.append(f"  step#{idx} upload files={sdata.get('file_count', len(sdata.get('files') or []))}")
+        elif op == "status":
+            lines.append(f"  step#{idx} status | {sdata.get('title', '')} | {sdata.get('url', '')}")
+
+
+def _fmt_start(data: dict[str, Any], meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    ov = data.get("overlay") if isinstance(data.get("overlay"), dict) else {}
+    ov_s = f" overlay={ov.get('running')}" if ov else ""
+    lines = [
+        f"OK start {data.get('ownership', meta.get('ownership', ''))} port={data.get('cdp_port', '')} "
+        f"tab={data.get('target_id', '')} vis={data.get('visibility', meta.get('visibility', ''))} "
+        f"tabs={data.get('page_tab_count', meta.get('page_tab_count', 0))}{ov_s} {elapsed_ms}ms",
+        f"  {data.get('title', '')} | {data.get('url', '')}",
+    ]
+    if data.get("fingerprint_risk_hint"):
+        lines.append(f"[HINT] {data['fingerprint_risk_hint']}")
+    return lines
+
+
+def _fmt_status(data: dict[str, Any], meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    vp = data.get("viewport") if isinstance(data.get("viewport"), dict) else {}
+    vp_s = f" vp={_fmt_num(vp.get('width', 0))}x{_fmt_num(vp.get('height', 0))}" if vp else ""
+    ctrl = f" control={data['control_status']}" if data.get("control_status") not in {None, "", "running"} else ""
+    return [
+        f"OK status connected={data.get('connected', True)} {meta.get('ownership', '')} "
+        f"port={data.get('cdp_port', '')} tab={data.get('target_id', '')} vis={meta.get('visibility', '')} "
+        f"tabs={meta.get('page_tab_count', 0)}{vp_s}{ctrl}",
+        f"  {data.get('title', '')} | {data.get('url', '')}",
+    ]
+
+
+def _fmt_tabs(data: dict[str, Any], _meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    tabs = data.get("tabs") if isinstance(data.get("tabs"), list) else []
+    lines = [f"OK tabs ({len(tabs)})"]
+    for t in tabs:
+        if isinstance(t, dict):
+            act = "*" if t.get("is_active") else " "
+            lines.append(f" {act} {t.get('target_id', '')} | {t.get('title', '')} | {t.get('url', '')}")
+    return lines
+
+
+def _fmt_stop(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    return [f"OK stop closed={data.get('closed', False)} detached={data.get('detached', False)} {elapsed_ms}ms"]
+
+
+def _fmt_screenshot(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    return [
+        f"OK screenshot {data.get('path', '')} {data.get('width', 0)}x{data.get('height', 0)} "
+        f"{data.get('format', '')} {data.get('bytes', 0)}B {elapsed_ms}ms"
+    ]
+
+
+def _fmt_navigate(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    return [
+        f"OK navigate {data.get('load_state', 'ok')} | {data.get('title', '')} | {data.get('url', '')} {elapsed_ms}ms"
+    ]
+
+
+def _fmt_snapshot(data: dict[str, Any], _meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    hdr = f"# snap={data.get('snapshot_id', '')}"
+    if data.get("delta_mode"):
+        hdr += f" delta={data.get('base_snapshot_id', '')}"
+    elif isinstance(data.get("delta"), dict) and data["delta"].get("fallback_reason"):
+        hdr += f" full({data['delta']['fallback_reason']})"
+    lines = [hdr]
+    if data.get("text"):
+        lines.append(str(data["text"]).strip())
+    _append_pua_if_present(lines, data)
+    return lines
+
+
+def _fmt_read(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    flags = [
+        lbl
+        for key, lbl in (("overlay_backdrop_detected", "OVERLAY_BACKDROP"), ("truncated", "truncated"))
+        if data.get(key)
+    ]
+    fl = (" [" + ",".join(flags) + "]") if flags else ""
+    lines = [f"OK read | {data.get('title', '')} | {data.get('url', '')}{fl} {elapsed_ms}ms"]
+    if data.get("text"):
+        lines.append(str(data["text"]).strip())
+    _append_pua_if_present(lines, data)
+    return lines
+
+
+def _fmt_batch(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    lines = [f"OK batch {data.get('completed_steps', 0)}/{data.get('total_steps', 0)} {elapsed_ms}ms"]
+    if isinstance(data.get("results"), list):
+        _format_batch_steps(data["results"], lines)
+    _append_inline_diff(lines, data)
+    return lines
+
+
+_COMMAND_FORMATTERS = {
+    "start": _fmt_start,
+    "status": _fmt_status,
+    "tabs": _fmt_tabs,
+    "stop": _fmt_stop,
+    "screenshot": _fmt_screenshot,
+    "navigate": _fmt_navigate,
+    "snapshot": _fmt_snapshot,
+    "read": _fmt_read,
+    "batch": _fmt_batch,
+}
+
+
+def _format_error_response(cmd: str, resp: dict[str, Any], data: dict[str, Any], alerts: list[str]) -> str:
+    err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
+    code = str(err.get("code") or "ERROR")
+    msg = str(err.get("message") or "")
+    lines = [*alerts, f"ERR {cmd} {code}: {msg}"]
+    details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    if details:
+        keep = {k: v for k, v in details.items() if k not in {"partial_results"} and v not in (None, "", [], {})}
+        if keep:
+            lines.append("  details=" + _compact_json(keep))
+    if cmd == "batch" and isinstance(data.get("results"), list):
+        lines.append(
+            f"  batch {data.get('completed_steps', 0)}/{data.get('total_steps', 0)} "
+            f"skipped={data.get('aborted_queue_count', 0)}"
+        )
+        _format_batch_steps(data["results"], lines)
+    _append_inline_diff(lines, data)
+    return "\n".join(lines)
+
+
+def format_compact_response(resp: dict[str, Any]) -> str:
+    """Format a standard CommandResponse dict into ultra-compact LLM-friendly plain text."""
+    cmd = str(resp.get("command") or "cli")
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    meta = resp.get("meta") if isinstance(resp.get("meta"), dict) else {}
+    elapsed_ms = int(meta.get("elapsed_ms") or 0)
+    alerts = _collect_meta_alerts(meta, data)
+
+    if not resp.get("ok"):
+        return _format_error_response(cmd, resp, data, alerts)
+    if data.get("paused_and_resumed"):
+        return "\n".join(alerts)
+
+    lines = list(alerts)
+    action_fn = _ACTION_FORMATTERS.get(cmd)
+    if action_fn is not None:
+        lines.append(action_fn(data, elapsed_ms))
+        _append_inline_diff(lines, data)
+        return "\n".join(lines)
+
+    cmd_fn = _COMMAND_FORMATTERS.get(cmd)
+    if cmd_fn is not None:
+        lines.extend(cmd_fn(data, meta, elapsed_ms))
+        return "\n".join(lines)
+
+    lines.append(f"OK {cmd} {_compact_json(data)}")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "format_compact_response",
+    "is_compact_output_enabled",
+]

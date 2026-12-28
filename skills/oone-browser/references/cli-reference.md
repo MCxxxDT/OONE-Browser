@@ -1,4 +1,4 @@
-# oone-browser CLI 与 MCP 全量参考手册（v0.12.1）
+# oone-browser CLI 与 MCP 全量参考手册（v0.12.2）
 
 > 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **40 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
 
@@ -9,6 +9,7 @@
 - `--data-dir <path>`：覆盖运行态根目录（也支持环境变量 `OONE_BROWSER_DATA_DIR`）。
 - `--fast`：跳过物理拟人等待（仅用于离线测试或显式低敏快模式）。
 - `--no-daemon`：绕过本机 profile 守护进程直接执行（默认 `start` 及活跃会话命令会自动拉起轻量热守护加速并在 `stop` 后自动退出；设环境变量 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可全局关闭自动守护）。
+- `-c` / `--compact`（或环境变量 `OONE_BROWSER_COMPACT=1`）：面向 Coding Agent 的超精简无转义文本输出（可砍掉约 70%–80% 命令行回包词元，同时完整保留人工接管恢复、弹窗处理、新标签、加密字体框与错误码）；传入 `--no-compact` 可强制切回标准 JSON 信封。
 - `--on-pause <wait|fail>`：遇到用户人工介入暂停时，默认 `wait`（释放锁并零 Token 静默等待交还，不断对话）；传入 `fail` 则立即返回退出码 `13`。
 - `--pause-wait-timeout <seconds>`：`--on-pause wait` 最大静默等待时长（默认 `600` 秒）。
 - `--dialog-policy <dismiss|accept|manual>`：遇到网页原生 `alert`/`confirm`/`prompt` 弹窗时的处置策略（默认 `dismiss` 毫秒级自动取消并脱敏上报弹窗内容；`manual` 立即报错 `JS_DIALOG_OPEN` 退出码 `13` 绝不卡死）。

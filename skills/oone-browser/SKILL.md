@@ -5,7 +5,7 @@ description: >-
   默认热守护低延迟、紧凑 AX 快照/增量回传/局部扫描省 Token、拟人键鼠拖拽与单进程 batch、
   多标签分槽隔离、原生零 DOM 覆盖层与零 Token 人工接管、0 Token 固定流程配方及 7×24 变化监听。
 metadata:
-  version: "0.12.1"
+  version: "0.12.2"
   owner: OONE
 ---
 
@@ -13,11 +13,12 @@ metadata:
 
 坚持**原厂 Chrome/Edge/Brave/Arc + 零 `Runtime.enable` 隔离世界 + 原生拟人键鼠 + 极致速度与低 Token**。配套独立拟人输入规范见 [`skills/human-browser-input/`](../human-browser-input/SKILL.md)。
 
-## 极速低 Token 三板斧（默认首选）
+## 极速低 Token 四板斧（默认首选）
 
-1. **免手动默认热守护（~10× 提速）**：运行 `oone-browser start`（或针对已连接会话的任意命令）会自动拉起本机轻量守护并复用热连接，后续每条命令直走纯标准库快路径（无需手动 `daemon start`）；`stop` 时自动干净退出（`--no-daemon` 或 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可绕过）。接管 Chrome 136+ `chrome://inspect/#remote-debugging` 同样自动复用单连接（仅需点 1 次“允许”）。MCP 客户端优先用 `oone-browser mcp --toolsets core`。
-2. **操作顺带回传变化（`--with-diff` 砍半调用数）**：`click` / `drag` / `type` / `key` / `scroll` / `batch` 均支持 `--with-diff`，在同一次调用内返回结果 + `[PAGE DELTA]` 差异并刷新缓存 `@eN`，**不要在每次点击/输入后再单独补一次 `snapshot`**。
-3. **最小范围感知（能读不截、能增量不全量）**：
+1. **开启精简文本回包（`-c` 砍掉 ~75% 回包词元）**：Agent 通过终端调用时一律加 `-c`（或 `--compact`，或在 shell 中预设 `OONE_BROWSER_COMPACT=1`），省掉冗余 JSON 外壳与转义税，完整保留 `@eN`、增量变化、接管恢复、弹窗、新标签与加密字体框（脚本解析需要标准 JSON 时不加 `-c` 或传 `--no-compact`）。
+2. **免手动默认热守护（~5× 提速）**：运行 `oone-browser -c start`（或任意已连接会话命令）会自动拉起本机轻量守护并复用热连接（无需手动 `daemon start`）；`stop` 时自动干净退出（`--no-daemon` 或 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可绕过）。接管 Chrome 136+ `chrome://inspect/#remote-debugging` 同样自动复用单连接（仅点 1 次“允许”）。MCP 优先用 `oone-browser mcp --toolsets core`。
+3. **操作顺带回传变化（`--with-diff` 砍半调用数）**：`click` / `drag` / `type` / `key` / `scroll` / `batch` 均支持 `--with-diff`，在同一次调用内返回结果 + `[PAGE DELTA]` 差异并刷新缓存 `@eN`，**不要在每次点击/输入后再单独补一次 `snapshot`**。
+4. **最小范围感知（能读不截、能增量不全量）**：
    - 首次全量 `snapshot` 后，同页观察一律 `snapshot --since last`（跨区 `@eN` 稳定并感知正文变化 `[CONTENT]`，省 80%–90% 词元）；只看弹窗/表单卡片时加 `--selector <css>` 或 `--region x,y,w,h`。
    - 读正文/详情栏/表格优先 `read --region x,y,w,h`；仅在 Canvas、验证码或排版核验时 `screenshot --clip x,y,w,h --format jpeg --quality 85`。
    - 出现 `font_obfuscation_detected: true` 时，直接拿返回的 `pua_spans[*].bbox` 传给 `screenshot --clip` 微裁识图，切勿整页截屏。
@@ -57,17 +58,17 @@ metadata:
 ## 常用命令与退出码速查
 
 ```powershell
-oone-browser start --managed --url "https://example.com"  # 自动起热守护
-oone-browser status && oone-browser tabs && oone-browser tab close <id>
-oone-browser snapshot --selector "#main"                  # 首次或局部扫描
-oone-browser click --ref e3 --with-diff                   # 点击并顺带返回增量
-oone-browser drag --ref e6 --dx 180 --with-diff           # 拟人滑块/拖放
-oone-browser click --ref e7 --hold-ms 1500 --with-diff    # 长按+手部微漂移
-oone-browser hover --ref e5 && oone-browser wait --reset-pacing
-oone-browser batch --steps-file steps.json --with-diff
-oone-browser read --region 410,65,830,680 --max-chars 3000
-oone-browser logs --initiator fetch,xhr --exclude-url "track,apm" --limit 30
-oone-browser stop                                         # 关托管窗并自动停守护
+oone-browser -c start --managed --url "https://example.com"  # 自动起热守护 + 精简回包
+oone-browser -c status && oone-browser -c tabs && oone-browser -c tab close <id>
+oone-browser -c snapshot --selector "#main"                  # 首次或局部扫描
+oone-browser -c click --ref e3 --with-diff                   # 点击并顺带返回增量
+oone-browser -c drag --ref e6 --dx 180 --with-diff           # 拟人滑块/拖放
+oone-browser -c click --ref e7 --hold-ms 1500 --with-diff    # 长按+手部微漂移
+oone-browser -c hover --ref e5 && oone-browser -c wait --reset-pacing
+oone-browser -c batch --steps-file steps.json --with-diff
+oone-browser -c read --region 410,65,830,680 --max-chars 3000
+oone-browser -c logs --initiator fetch,xhr --exclude-url "track,apm" --limit 30
+oone-browser -c stop                                         # 关托管窗并自动停守护
 ```
 
 - **响应结构**：单一 UTF-8 JSON `{ok, command, profile, data, meta, error}`；原生 JS 弹窗默认 `--dialog-policy dismiss` 毫秒级取消并在 `meta.dialogs_handled` 上报。

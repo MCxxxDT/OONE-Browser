@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.12.1"
+__version__ = "0.12.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # errors
