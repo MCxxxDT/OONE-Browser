@@ -76,6 +76,61 @@ def resolve_overlay_hold_seconds(default: float = 60.0) -> float:
     return max(1.0, min(300.0, float(default)))
 
 
+def resolve_cursor_hold_seconds(default: float = 6.0) -> float:
+    """Post-action floating cursor hold window (overridable via `OONE_BROWSER_CURSOR_HOLD_SECONDS`)."""
+    raw = os.getenv("OONE_BROWSER_CURSOR_HOLD_SECONDS", "").strip()
+    if raw:
+        with suppress(ValueError):
+            return max(0.5, min(60.0, float(raw)))
+    return max(0.5, min(60.0, float(default)))
+
+
+class OverlayCursorHold:
+    """Keep the floating Agent cursor visible briefly after actions with a smooth fade-out."""
+
+    def __init__(self, *, hold_seconds: float = 6.0, fade_seconds: float = 1.5) -> None:
+        self._default_hold = max(0.5, float(hold_seconds))
+        self._fade_seconds = max(0.1, min(float(fade_seconds), self._default_hold * 0.5))
+        self._visible: bool = False
+        self._hold_until: float = 0.0
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    def on_cursor(self, now_mono: float) -> None:
+        """Show cursor at full opacity and refresh its post-action hold deadline."""
+        self._visible = True
+        self._hold_until = max(self._hold_until, now_mono + self._default_hold)
+
+    def on_lease_release(self, now_mono: float, *, hold_seconds: float) -> None:
+        """Keep the last cursor visible briefly after command completion instead of wiping immediately."""
+        if not self._visible:
+            return
+        eff = min(max(0.0, float(hold_seconds)), self._default_hold)
+        if eff <= 0.0:
+            self.hide()
+            return
+        self._hold_until = now_mono + eff
+
+    def hide(self) -> None:
+        self._visible = False
+        self._hold_until = 0.0
+
+    def alpha(self, now_mono: float) -> float:
+        """Return current cursor opacity in [0.0, 1.0], automatically hiding once the hold expires."""
+        if not self._visible:
+            return 0.0
+        remaining = self._hold_until - now_mono
+        if remaining <= 0.0:
+            self._visible = False
+            self._hold_until = 0.0
+            return 0.0
+        if remaining >= self._fade_seconds:
+            return 1.0
+        return max(0.0, min(1.0, remaining / self._fade_seconds))
+
+
 class OverlayVisibilityLease:
     """Active-lease visibility state machine so overlays appear ONLY while an Agent controls or awaits handoff."""
 

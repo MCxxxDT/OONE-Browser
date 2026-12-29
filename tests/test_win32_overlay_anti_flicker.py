@@ -184,3 +184,117 @@ def test_paused_overlay_stays_visible_after_lease_expiry(
     assert app._overlay_shown is True
     assert ("PostQuitMessage", 0) not in u.calls
     assert ("ShowWindow", 300) not in u.calls
+
+
+def test_cursor_hold_preserves_visibility_then_fades_smoothly() -> None:
+    """Post-action cursor hold must keep cursor solid briefly, fade out, and hide immediately on 0s/hide."""
+    from oone_browser.overlay.protocol import OverlayCursorHold
+
+    hold = OverlayCursorHold(hold_seconds=6.0, fade_seconds=1.5)
+    assert hold.visible is False
+    assert hold.alpha(10.0) == 0.0
+
+    hold.on_cursor(10.0)
+    assert hold.visible is True
+    assert hold.alpha(10.0) == 1.0
+
+    # Command finishes 0.3s later with 60s overlay hold -> cursor keeps capped 6.0s post-action hold.
+    hold.on_lease_release(10.3, hold_seconds=60.0)
+    assert hold.visible is True
+    assert hold.alpha(14.5) == 1.0  # Solid hold phase (1.8s left >= 1.5s fade window)
+    mid_alpha = hold.alpha(15.55)  # 0.75s remaining -> 50% smooth fade
+    assert 0.45 <= mid_alpha <= 0.55
+    assert hold.visible is True
+
+    # Past deadline -> hides automatically.
+    assert hold.alpha(16.4) == 0.0
+    assert hold.visible is False
+
+    # Zero-second lease release hides immediately.
+    hold.on_cursor(20.0)
+    hold.on_lease_release(20.1, hold_seconds=0.0)
+    assert hold.visible is False
+    assert hold.alpha(20.1) == 0.0
+
+
+def test_overlay_cursor_survives_lease_release_and_hides_on_wait_pause_or_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fast click/hover lease release must not wipe the floating Agent cursor instantly."""
+    app, u = _make_app(tmp_path, monkeypatch)
+    u.IsWindow = lambda _h: True  # type: ignore[attr-defined]
+    u.IsIconic = lambda _h: False  # type: ignore[attr-defined]
+    u.ShowWindow = lambda hwnd, cmd: u.calls.append(("ShowWindow", hwnd))  # type: ignore[attr-defined]
+    u.PostQuitMessage = lambda _c: u.calls.append(("PostQuitMessage", 0))  # type: ignore[attr-defined]
+    u.GetForegroundWindow = lambda: 0  # type: ignore[attr-defined]
+    app._find_target_chrome_hwnd = lambda: 100  # type: ignore[method-assign]
+    app._read_chrome_geometry = lambda _h: ((100, 50, 900, 700), (100, 50, 900, 700))  # type: ignore[method-assign]
+    app._running = True
+
+    # 1. Cursor arrives during action, then lease releases immediately (hold=60s).
+    app._apply_udp_message({"type": "cursor", "x": 220.0, "y": 180.0, "label": "正在点击目标"}, ("127.0.0.1", 1))
+    app._apply_udp_message({"type": "lease", "active": False, "waiting": False, "hold_seconds": 60.0}, ("127.0.0.1", 1))
+    assert app._cursor_visible is True
+    assert app._cursor_alpha == 1.0
+
+    # 2. Entering takeover wait hides cursor immediately.
+    app._apply_udp_message({"type": "lease", "active": False, "waiting": True, "ttl_seconds": 12.0}, ("127.0.0.1", 1))
+    assert app._cursor_visible is False
+    assert app._cursor_alpha == 0.0
+
+    # 3. Entering paused control state hides cursor immediately.
+    app._apply_udp_message({"type": "cursor", "x": 300.0, "y": 200.0}, ("127.0.0.1", 1))
+    assert app._cursor_visible is True
+    app._apply_udp_message({"type": "control", "status": "paused"}, ("127.0.0.1", 1))
+    assert app._cursor_visible is False
+
+    # 4. Expired cursor triggers one clean glow redraw on tick to clear the last frame.
+    app._control_status = "running"
+    app._apply_udp_message({"type": "cursor", "x": 300.0, "y": 200.0}, ("127.0.0.1", 1))
+    app._cursor_hold._hold_until = 0.0  # Force expired
+    app._tick_count = 1
+    u.calls.clear()
+    app._on_tick()
+    assert app._cursor_visible is False
+    assert ("redraw_glow", 200) in u.calls
+
+
+def test_windows_ports_netstat_and_native_merge_ipv4_and_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows listening-PID probes must support both IPv4 (127.0.0.1) and IPv6 ([::1]) listeners."""
+    import os
+    import socket
+
+    from oone_browser.platform import ports as ports_mod
+
+    sample_netstat = (
+        "  Proto  Local Address          Foreign Address        State           PID\n"
+        "  TCP    127.0.0.1:9222         0.0.0.0:0              LISTENING       1111\n"
+        "  TCP    [::1]:9222             [::]:0                 LISTENING       2222\n"
+        "  UDP    [::1]:9222             *:*                                    3333\n"
+    )
+    monkeypatch.setattr(ports_mod.subprocess, "check_output", lambda *a, **kw: sample_netstat)
+    ok, pids = ports_mod._query_windows_netstat_pids(9222)
+    assert ok is True
+    assert pids == {1111, 2222}
+
+    if os.name == "nt":
+        # Live kernel verification: real IPv6 loopback listener MUST resolve to os.getpid() via AF_INET6 table.
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as srv:
+            srv.bind(("::1", 0))
+            srv.listen(1)
+            v6_port = int(srv.getsockname()[1])
+            ok_live, live_pids = ports_mod._query_windows_listening_pids_native(v6_port)
+            assert ok_live is True
+            assert os.getpid() in live_pids
+
+        seen_families: list[int] = []
+
+        def _fake_family(_iphlpapi: object, af_family: int, _row_cls: type, _port: int) -> tuple[bool, set[int]]:
+            seen_families.append(af_family)
+            return True, ({1111} if af_family == 2 else {2222})
+
+        monkeypatch.setattr(ports_mod, "_query_windows_tcp_table_family", _fake_family)
+        ok_native, pids_native = ports_mod._query_windows_listening_pids_native(9222)
+        assert ok_native is True
+        assert seen_families == [2, 23]
+        assert pids_native == {1111, 2222}

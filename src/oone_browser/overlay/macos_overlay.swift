@@ -70,6 +70,8 @@ final class OverlayRuntimeState {
     var controlStatus: String = "running" // running | paused | aborted
     var actionLabel: String = "Agent 正在控制"
     var cursorVisible: Bool = false
+    var cursorHoldUntil: TimeInterval = 0
+    var cursorAlpha: CGFloat = 0.0
     var cursorCssX: CGFloat = 0
     var cursorCssY: CGFloat = 0
     var viewportW: CGFloat = 1280
@@ -119,6 +121,42 @@ final class OverlayRuntimeState {
 
     func isTakeoverArmed(_ now: TimeInterval) -> Bool {
         return now < activeUntil || now < holdUntil
+    }
+
+    func showCursor(now: TimeInterval, holdSeconds: TimeInterval = 6.0) {
+        cursorVisible = true
+        cursorAlpha = 1.0
+        cursorHoldUntil = max(cursorHoldUntil, now + max(0.5, holdSeconds))
+    }
+
+    func releaseCursorHold(now: TimeInterval, holdSeconds: TimeInterval) {
+        guard cursorVisible else { return }
+        let eff = min(max(0.0, holdSeconds), 6.0)
+        if eff <= 0.0 {
+            hideCursor()
+            return
+        }
+        cursorHoldUntil = now + eff
+    }
+
+    func hideCursor() {
+        cursorVisible = false
+        cursorHoldUntil = 0
+        cursorAlpha = 0.0
+    }
+
+    func updateCursorAlpha(now: TimeInterval) {
+        if controlStatus == "paused" || !cursorVisible {
+            hideCursor()
+            return
+        }
+        let remaining = cursorHoldUntil - now
+        if remaining <= 0.0 {
+            hideCursor()
+            return
+        }
+        let fadeWindow: TimeInterval = 1.5
+        cursorAlpha = remaining >= fadeWindow ? 1.0 : CGFloat(max(0.0, min(1.0, remaining / fadeWindow)))
     }
 }
 
@@ -225,14 +263,15 @@ final class GlowOverlayView: NSView {
         rimPath.stroke()
 
         // Draw floating Agent cursor + status label pill when active
-        if !isPaused && st.cursorVisible {
+        if !isPaused && st.cursorVisible && st.cursorAlpha > 0.01 {
+            let ca = st.cursorAlpha
             let contentTop = max(0, h - st.viewportH)
             let cx = min(max(4, st.cursorCssX), w - 4)
             let cy = min(max(4, contentTop + st.cursorCssY), h - 4)
 
             // Soft cyan radial halo behind tip
             let haloColors = [
-                CGColor(colorSpace: colorSpace, components: [0.22, 0.75, 1.0, 0.42])!,
+                CGColor(colorSpace: colorSpace, components: [0.22, 0.75, 1.0, 0.42 * ca])!,
                 CGColor(colorSpace: colorSpace, components: [0.22, 0.75, 1.0, 0.0])!,
             ] as CFArray
             if let radial = CGGradient(colorsSpace: colorSpace, colors: haloColors, locations: [0.0, 1.0]) {
@@ -257,9 +296,9 @@ final class GlowOverlayView: NSView {
             arrow.line(to: CGPoint(x: cx + 14.5, y: cy + 14.0))
             arrow.close()
 
-            NSColor(white: 0.08, alpha: 0.96).setFill()
+            NSColor(white: 0.08, alpha: 0.96 * ca).setFill()
             arrow.fill()
-            NSColor.white.setStroke()
+            NSColor(white: 1.0, alpha: ca).setStroke()
             arrow.lineWidth = 1.6
             arrow.stroke()
 
@@ -267,7 +306,7 @@ final class GlowOverlayView: NSView {
             let label = st.actionLabel.isEmpty ? "Agent 正在操作" : st.actionLabel
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.white,
+                .foregroundColor: NSColor(white: 1.0, alpha: ca),
             ]
             let textSize = (label as NSString).size(withAttributes: attrs)
             let pillW = textSize.width + 20
@@ -279,9 +318,9 @@ final class GlowOverlayView: NSView {
 
             let pillRect = NSRect(x: px, y: py, width: pillW, height: pillH)
             let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 13, yRadius: 13)
-            NSColor(red: 0.08, green: 0.10, blue: 0.16, alpha: 0.88).setFill()
+            NSColor(red: 0.08, green: 0.10, blue: 0.16, alpha: 0.88 * ca).setFill()
             pillPath.fill()
-            NSColor(red: 0.28, green: 0.72, blue: 1.0, alpha: 0.55).setStroke()
+            NSColor(red: 0.28, green: 0.72, blue: 1.0, alpha: 0.55 * ca).setStroke()
             pillPath.lineWidth = 1.0
             pillPath.stroke()
 
@@ -674,11 +713,12 @@ final class MacOverlayCoordinator: NSObject {
                 state.activeUntil = 0
                 state.waitingUntil = max(state.waitingUntil, now + max(1.0, ttl))
                 state.holdUntil = 0
+                state.hideCursor()
             } else {
                 state.activeUntil = 0
                 state.waitingUntil = 0
                 state.holdUntil = hold > 0 ? (now + hold) : 0
-                state.cursorVisible = false
+                state.releaseCursorHold(now: now, holdSeconds: hold)
             }
             glowView.needsDisplay = true
             pillView.needsDisplay = true
@@ -689,7 +729,7 @@ final class MacOverlayCoordinator: NSObject {
             if let x = obj["x"] as? Double, let y = obj["y"] as? Double {
                 state.cursorCssX = CGFloat(x)
                 state.cursorCssY = CGFloat(y)
-                state.cursorVisible = true
+                state.showCursor(now: nowC)
             }
             if let lbl = obj["label"] as? String, !lbl.isEmpty {
                 state.actionLabel = lbl
@@ -712,6 +752,7 @@ final class MacOverlayCoordinator: NSObject {
                 state.controlStatus = st
                 if st == "paused" {
                     state.actionLabel = "已由您接管（暂停中）"
+                    state.hideCursor()
                 } else if st == "running" {
                     state.actionLabel = "Agent 正在控制"
                     state.lastResumeMonotonic = ProcessInfo.processInfo.systemUptime
@@ -755,10 +796,11 @@ final class MacOverlayCoordinator: NSObject {
     private func tick() {
         state.pulsePhase += 0.14
         let now = ProcessInfo.processInfo.systemUptime
+        state.updateCursorAlpha(now: now)
         if !state.isLeaseVisible(now) {
             if state.targetVisible {
                 state.targetVisible = false
-                state.cursorVisible = false
+                state.hideCursor()
                 glowWindow.orderOut(nil)
                 pillWindow.orderOut(nil)
             }

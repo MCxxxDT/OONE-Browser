@@ -21,44 +21,23 @@ from typing import Any
 from ..paths import BrowserPaths
 from ..state_store import ProfileStateStore
 from .protocol import (
-    DoubleEscapeDetector,
-    OverlayVisibilityLease,
-    get_pid_start_time,
-    remove_overlay_info,
-    resolve_overlay_hold_seconds,
-    write_overlay_info,
+    DoubleEscapeDetector, OverlayCursorHold, OverlayVisibilityLease,
+    get_pid_start_time, remove_overlay_info, resolve_cursor_hold_seconds,
+    resolve_overlay_hold_seconds, write_overlay_info,
 )
 from .win32_gdiplus import (
-    GA_ROOT as _GA_ROOT,
-    GdiplusStartupInput as _GdiplusStartupInput,
-    HOOKPROC as _HOOKPROC,
-    MA_NOACTIVATE as _MA_NOACTIVATE,
-    MSLLHOOKSTRUCT as _MSLLHOOKSTRUCT,
-    SW_HIDE as _SW_HIDE,
-    SWP_NOACTIVATE as _SWP_NOACTIVATE,
-    SWP_SHOWWINDOW as _SWP_SHOWWINDOW,
-    VK_ESCAPE as _VK_ESCAPE,
-    WDA_EXCLUDEFROMCAPTURE as _WDA_EXCLUDEFROMCAPTURE,
-    WH_MOUSE_LL as _WH_MOUSE_LL,
-    WM_APP_CLICK_PAUSE as _WM_APP_CLICK_PAUSE,
-    WM_DESTROY as _WM_DESTROY,
-    WM_LBUTTONDOWN as _WM_LBUTTONDOWN,
-    WM_LBUTTONUP as _WM_LBUTTONUP,
-    WM_MOUSEACTIVATE as _WM_MOUSEACTIVATE,
-    WM_MOUSELEAVE as _WM_MOUSELEAVE,
-    WM_MOUSEMOVE as _WM_MOUSEMOVE,
-    WM_RBUTTONDOWN as _WM_RBUTTONDOWN,
-    WM_TIMER as _WM_TIMER,
-    WNDCLASSEXW as _WNDCLASSEXW,
-    WNDPROC as _WNDPROC,
-    WS_EX_LAYERED as _WS_EX_LAYERED,
-    WS_EX_NOACTIVATE as _WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW as _WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT as _WS_EX_TRANSPARENT,
-    WS_POPUP as _WS_POPUP,
-    Win32GdiPlusApi as _Win32GdiPlusApi,
-    is_pid_alive_win32 as _is_pid_alive_win32,
-    wintypes,
+    GA_ROOT as _GA_ROOT, GdiplusStartupInput as _GdiplusStartupInput,
+    HOOKPROC as _HOOKPROC, MA_NOACTIVATE as _MA_NOACTIVATE, MSLLHOOKSTRUCT as _MSLLHOOKSTRUCT,
+    SW_HIDE as _SW_HIDE, SWP_NOACTIVATE as _SWP_NOACTIVATE, SWP_SHOWWINDOW as _SWP_SHOWWINDOW,
+    VK_ESCAPE as _VK_ESCAPE, WDA_EXCLUDEFROMCAPTURE as _WDA_EXCLUDEFROMCAPTURE,
+    WH_MOUSE_LL as _WH_MOUSE_LL, WM_APP_CLICK_PAUSE as _WM_APP_CLICK_PAUSE,
+    WM_DESTROY as _WM_DESTROY, WM_LBUTTONDOWN as _WM_LBUTTONDOWN, WM_LBUTTONUP as _WM_LBUTTONUP,
+    WM_MOUSEACTIVATE as _WM_MOUSEACTIVATE, WM_MOUSELEAVE as _WM_MOUSELEAVE,
+    WM_MOUSEMOVE as _WM_MOUSEMOVE, WM_RBUTTONDOWN as _WM_RBUTTONDOWN, WM_TIMER as _WM_TIMER,
+    WNDCLASSEXW as _WNDCLASSEXW, WNDPROC as _WNDPROC, WS_EX_LAYERED as _WS_EX_LAYERED,
+    WS_EX_NOACTIVATE as _WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW as _WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT as _WS_EX_TRANSPARENT, WS_POPUP as _WS_POPUP,
+    Win32GdiPlusApi as _Win32GdiPlusApi, is_pid_alive_win32 as _is_pid_alive_win32, wintypes,
 )
 from .win32_window import (
     compute_viewport_and_notch_layout as _compute_viewport_and_notch_win32,
@@ -118,7 +97,8 @@ class WindowsOverlayApp:
         # Live runtime state
         self._control_status: str = "running"
         self._action_label: str = "Agent 正在控制"
-        self._cursor_visible: bool = False
+        self._cursor_hold = OverlayCursorHold(hold_seconds=resolve_cursor_hold_seconds())
+        self._cursor_alpha: float = 0.0
         self._cursor_css_x: float = 0.0
         self._cursor_css_y: float = 0.0
         self._viewport_w: float = 1280.0
@@ -153,6 +133,19 @@ class WindowsOverlayApp:
         self._pill_wndproc_cb = _WNDPROC(self._pill_wndproc)
         self._hook_cb = _HOOKPROC(self._low_level_mouse_proc)
 
+    @property
+    def _cursor_visible(self) -> bool:
+        return self._cursor_hold.visible
+
+    @_cursor_visible.setter
+    def _cursor_visible(self, value: bool) -> None:
+        if value:
+            self._cursor_hold.on_cursor(time.monotonic())
+            self._cursor_alpha = 1.0
+        else:
+            self._cursor_hold.hide()
+            self._cursor_alpha = 0.0
+
     def _enable_dpi_awareness(self) -> None:
         with suppress(Exception):
             fn = getattr(self._api.user32, "SetProcessDpiAwarenessContext", None)
@@ -179,6 +172,8 @@ class WindowsOverlayApp:
                 self._control_status = dec.status
                 if dec.status == "paused":
                     self._action_label = "已由您接管（暂停中）"
+                    self._cursor_hold.hide()
+                    self._cursor_alpha = 0.0
                 elif dec.status == "running":
                     self._action_label = "Agent 正在控制"
                     self._last_resume_mono = time.monotonic()
@@ -224,6 +219,7 @@ class WindowsOverlayApp:
                 "control_status": self._control_status,
                 "pulse_phase": self._pulse_phase,
                 "cursor_visible": self._cursor_visible,
+                "cursor_alpha": self._cursor_alpha,
                 "cursor_css_x": self._cursor_css_x,
                 "cursor_css_y": self._cursor_css_y,
                 "frame_rect": self._frame_rect,
@@ -255,6 +251,15 @@ class WindowsOverlayApp:
         pl, pt, pw, ph = self._pill_rect_screen
         self._api.commit_layered_surface(self._pill_hwnd, pl, pt, pw, ph, self._draw_pill_surface)
 
+    def _enter_paused_state(self, now: float, *, reason: str, chrome_hwnd: int | None = None) -> None:
+        self._store.set_control_status("paused", reason=reason)
+        self._control_status = "paused"
+        self._action_label = "已接管 · 待交回"
+        self._cursor_hold.hide()
+        self._cursor_alpha = 0.0
+        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
+        self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, udp_dirty=True)
+
     def _handle_primary_button(self) -> None:
         now = time.monotonic()
         if self._control_status == "paused":
@@ -263,12 +268,9 @@ class WindowsOverlayApp:
             self._action_label = "Agent 正在恢复"
             self._last_resume_mono = now
             self._lease.on_lease(now, active=False, waiting=False, hold_seconds=self._default_hold_seconds)
+            self._position_pill_for_frame(update_glow=True, udp_dirty=True)
         else:
-            self._store.set_control_status("paused", reason="user_takeover_button")
-            self._control_status = "paused"
-            self._action_label = "已接管 · 待交回"
-            self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
-        self._position_pill_for_frame(update_glow=True, udp_dirty=True)
+            self._enter_paused_state(now, reason="user_takeover_button")
 
     def _handle_abort_button(self) -> None:
         self._store.set_control_status("aborted", reason="user_aborted_button")
@@ -278,12 +280,8 @@ class WindowsOverlayApp:
     def _is_window_chrome_click(self, screen_x: int, screen_y: int) -> bool:
         """Return True for min/max/close/caption/border clicks so backgrounding never pauses the Agent."""
         return _is_window_chrome_click_win32(
-            self._api.user32,
-            self._target_hwnd,
-            frame_rect=self._frame_rect,
-            scale=self._get_scale_for_hwnd(self._target_hwnd),
-            screen_x=screen_x,
-            screen_y=screen_y,
+            self._api.user32, self._target_hwnd, frame_rect=self._frame_rect,
+            scale=self._get_scale_for_hwnd(self._target_hwnd), screen_x=screen_x, screen_y=screen_y,
         )
 
     def _handle_user_clicked_browser(self, screen_x: int | None = None, screen_y: int | None = None) -> None:
@@ -294,11 +292,7 @@ class WindowsOverlayApp:
             return
         if screen_x is not None and screen_y is not None and self._is_window_chrome_click(screen_x, screen_y):
             return
-        self._store.set_control_status("paused", reason="user_clicked_browser")
-        self._control_status = "paused"
-        self._action_label = "已接管 · 待交回"
-        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
-        self._position_pill_for_frame(update_glow=True, udp_dirty=True)
+        self._enter_paused_state(now, reason="user_clicked_browser")
 
     def _hit_test_pill(self, lx: int, ly: int) -> str:
         px, py, pw, ph = self._primary_btn_local
@@ -437,26 +431,35 @@ class WindowsOverlayApp:
             self._request_exit()
             return False, True
         if kind == "lease":
-            self._lease.on_lease(
-                time.monotonic(),
-                active=bool(msg.get("active")),
-                waiting=bool(msg.get("waiting")),
-                ttl_seconds=float(msg.get("ttl_seconds") or 90.0),
-                hold_seconds=float(
-                    msg.get("hold_seconds") if msg.get("hold_seconds") is not None else self._default_hold_seconds
-                ),
+            now = time.monotonic()
+            active = bool(msg.get("active"))
+            waiting = bool(msg.get("waiting"))
+            hold_s = float(
+                msg.get("hold_seconds") if msg.get("hold_seconds") is not None else self._default_hold_seconds
             )
-            if not bool(msg.get("active")) and not bool(msg.get("waiting")):
-                self._cursor_visible = False
+            self._lease.on_lease(
+                now,
+                active=active,
+                waiting=waiting,
+                ttl_seconds=float(msg.get("ttl_seconds") or 90.0),
+                hold_seconds=hold_s,
+            )
+            if waiting:
+                self._cursor_hold.hide()
+                self._cursor_alpha = 0.0
+            elif not active:
+                self._cursor_hold.on_lease_release(now, hold_seconds=hold_s)
             return True, False
         if kind in {"cursor", "action"}:
+            now = time.monotonic()
             if kind == "cursor" and "x" in msg and "y" in msg:
                 self._cursor_css_x = float(msg["x"])
                 self._cursor_css_y = float(msg["y"])
-                self._cursor_visible = True
+                self._cursor_hold.on_cursor(now)
+                self._cursor_alpha = 1.0
             if msg.get("label"):
                 self._action_label = str(msg["label"])[:32]
-            self._lease.on_activity(time.monotonic(), hold_seconds=self._default_hold_seconds)
+            self._lease.on_activity(now, hold_seconds=self._default_hold_seconds)
             return True, False
         if kind == "viewport":
             self._apply_udp_viewport(msg)
@@ -483,6 +486,8 @@ class WindowsOverlayApp:
         self._control_status = status
         if status == "paused":
             self._action_label = "已由您接管（暂停中）"
+            self._cursor_hold.hide()
+            self._cursor_alpha = 0.0
         elif status == "running":
             self._action_label = "Agent 正在控制"
             self._last_resume_mono = time.monotonic()
@@ -585,11 +590,7 @@ class WindowsOverlayApp:
                     triggered = self._esc_detector.feed(True, now)
                     self._esc_detector.feed(False, now)
                 if triggered:
-                    self._control_status = "paused"
-                    self._action_label = "已接管 · 待交回"
-                    self._store.set_control_status("paused", reason="user_double_esc")
-                    self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
-                    self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, udp_dirty=True)
+                    self._enter_paused_state(now, reason="user_double_esc", chrome_hwnd=chrome_hwnd)
                 return
         self._last_esc_fg_hwnd = 0
         self._esc_detector.reset()
@@ -606,6 +607,14 @@ class WindowsOverlayApp:
 
         now = time.monotonic()
         paused = self._control_status == "paused"
+        was_cursor_vis = self._cursor_hold.visible
+        if paused:
+            self._cursor_hold.hide()
+            self._cursor_alpha = 0.0
+        else:
+            self._cursor_alpha = self._cursor_hold.alpha(now)
+        if was_cursor_vis and not self._cursor_hold.visible:
+            udp_dirty = True
         lease_visible = self._lease.is_visible(now) or paused
         if not paused and self._lease.should_auto_exit(now):
             self._request_exit()
@@ -735,19 +744,12 @@ class WindowsOverlayApp:
             self._mouse_hook = int(self._api.user32.SetWindowsHookExW(_WH_MOUSE_LL, self._hook_cb, 0, 0) or 0)
 
         write_overlay_info(
-            self._paths,
-            self._profile,
+            self._paths, self._profile,
             {
-                "profile": self._profile,
-                "pid": os.getpid(),
-                "pid_start_time": get_pid_start_time(os.getpid()),
-                "backend": "windows_win32",
-                "udp_port": self._udp_port,
-                "cdp_port": self._cdp_port,
-                "token": self._token,
-                "click_to_takeover": bool(self._mouse_hook),
-                "capture_excluded": bool(self._capture_excluded_applied),
-                "double_esc_takeover": True,
+                "profile": self._profile, "pid": os.getpid(), "pid_start_time": get_pid_start_time(os.getpid()),
+                "backend": "windows_win32", "udp_port": self._udp_port, "cdp_port": self._cdp_port,
+                "token": self._token, "click_to_takeover": bool(self._mouse_hook),
+                "capture_excluded": bool(self._capture_excluded_applied), "double_esc_takeover": True,
             },
         )
 

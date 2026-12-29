@@ -11,8 +11,58 @@ import socket
 import subprocess
 
 
+def _query_windows_tcp_table_family(
+    iphlpapi: object,
+    af_family: int,
+    row_cls: type,
+    port_int: int,
+) -> tuple[bool, set[int]]:
+    import ctypes
+    from ctypes import wintypes
+
+    tcp_table_owner_pid_listener = 3
+    buf_size = wintypes.DWORD(0)
+    rc = iphlpapi.GetExtendedTcpTable(  # type: ignore[attr-defined]
+        None,
+        ctypes.byref(buf_size),
+        False,
+        af_family,
+        tcp_table_owner_pid_listener,
+        0,
+    )
+    if rc not in (0, 122) or buf_size.value < 4:  # 122 = ERROR_INSUFFICIENT_BUFFER
+        return False, set()
+
+    buf = (ctypes.c_ubyte * buf_size.value)()
+    rc = iphlpapi.GetExtendedTcpTable(  # type: ignore[attr-defined]
+        ctypes.byref(buf),
+        ctypes.byref(buf_size),
+        False,
+        af_family,
+        tcp_table_owner_pid_listener,
+        0,
+    )
+    if rc != 0:
+        return False, set()
+
+    num_entries = int(ctypes.c_uint32.from_buffer(buf, 0).value)
+    row_size = ctypes.sizeof(row_cls)
+    pids: set[int] = set()
+    offset = 4
+    for _ in range(num_entries):
+        if offset + row_size > buf_size.value:
+            break
+        row = row_cls.from_buffer(buf, offset)
+        offset += row_size
+        # dwLocalPort stores the 16-bit port in network byte order in the low 16 bits.
+        local_port = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
+        if local_port == port_int and int(row.dwOwningPid) > 0:
+            pids.add(int(row.dwOwningPid))
+    return True, pids
+
+
 def _query_windows_listening_pids_native(port_int: int) -> tuple[bool, set[int]]:
-    """Zero-subprocess Win32 `GetExtendedTcpTable` lookup (<1ms vs ~250ms for `netstat`)."""
+    """Zero-subprocess Win32 `GetExtendedTcpTable` lookup across IPv4 + IPv6 (<1ms vs ~250ms `netstat`)."""
     if os.name != "nt":
         return False, set()
     try:
@@ -20,8 +70,6 @@ def _query_windows_listening_pids_native(port_int: int) -> tuple[bool, set[int]]
         from ctypes import wintypes
 
         iphlpapi = ctypes.windll.iphlpapi
-        af_inet = 2
-        tcp_table_owner_pid_listener = 3
 
         class _MibTcpRowOwnerPid(ctypes.Structure):
             _fields_ = [
@@ -33,44 +81,23 @@ def _query_windows_listening_pids_native(port_int: int) -> tuple[bool, set[int]]
                 ("dwOwningPid", wintypes.DWORD),
             ]
 
-        buf_size = wintypes.DWORD(0)
-        rc = iphlpapi.GetExtendedTcpTable(
-            None,
-            ctypes.byref(buf_size),
-            False,
-            af_inet,
-            tcp_table_owner_pid_listener,
-            0,
-        )
-        if rc not in (0, 122) or buf_size.value < 4:  # 122 = ERROR_INSUFFICIENT_BUFFER
-            return False, set()
+        class _MibTcp6RowOwnerPid(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD),
+                ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD),
+                ("dwState", wintypes.DWORD),
+                ("dwOwningPid", wintypes.DWORD),
+            ]
 
-        buf = (ctypes.c_ubyte * buf_size.value)()
-        rc = iphlpapi.GetExtendedTcpTable(
-            ctypes.byref(buf),
-            ctypes.byref(buf_size),
-            False,
-            af_inet,
-            tcp_table_owner_pid_listener,
-            0,
-        )
-        if rc != 0:
+        ok4, pids4 = _query_windows_tcp_table_family(iphlpapi, 2, _MibTcpRowOwnerPid, port_int)
+        ok6, pids6 = _query_windows_tcp_table_family(iphlpapi, 23, _MibTcp6RowOwnerPid, port_int)
+        if not ok4 and not ok6:
             return False, set()
-
-        num_entries = int(ctypes.c_uint32.from_buffer(buf, 0).value)
-        row_size = ctypes.sizeof(_MibTcpRowOwnerPid)
-        pids: set[int] = set()
-        offset = 4
-        for _ in range(num_entries):
-            if offset + row_size > buf_size.value:
-                break
-            row = _MibTcpRowOwnerPid.from_buffer(buf, offset)
-            offset += row_size
-            # dwLocalPort stores the 16-bit port in network byte order in the low 16 bits.
-            local_port = socket.ntohs(int(row.dwLocalPort) & 0xFFFF)
-            if local_port == port_int and int(row.dwOwningPid) > 0:
-                pids.add(int(row.dwOwningPid))
-        return True, pids
+        return True, (pids4 | pids6)
     except (AttributeError, OSError, ValueError, TypeError):
         return False, set()
 
@@ -79,7 +106,7 @@ def _query_windows_netstat_pids(port_int: int) -> tuple[bool, set[int]]:
     win_enc = locale.getpreferredencoding(False) or "utf-8"
     try:
         out = subprocess.check_output(
-            ["netstat", "-ano", "-p", "tcp"],
+            ["netstat", "-ano"],
             encoding=win_enc,
             errors="ignore",
             timeout=2,
@@ -92,7 +119,7 @@ def _query_windows_netstat_pids(port_int: int) -> tuple[bool, set[int]]:
     target = str(port_int)
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) < 5 or parts[1].rsplit(":", 1)[-1] != target:
+        if len(parts) < 5 or parts[0].upper() != "TCP" or parts[1].rsplit(":", 1)[-1] != target:
             continue
         is_listening = "LISTENING" in line or (parts[2].endswith(":0") and parts[-1].isdigit())
         if not is_listening:

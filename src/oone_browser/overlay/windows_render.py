@@ -258,6 +258,10 @@ def _draw_viewport_ambient_glow(
         gp.GdipDeletePath(clip_path)
 
 
+def _scale_alpha(alpha: int, factor: float) -> int:
+    return max(0, min(255, int(round(alpha * factor))))
+
+
 def _draw_cursor_micro_tag(
     api: Win32GdiPlusApi,
     gfx: ctypes.c_void_p,
@@ -268,6 +272,7 @@ def _draw_cursor_micro_tag(
     h: int,
     scale: float,
     label: str,
+    alpha_scale: float = 1.0,
 ) -> None:
     gp = api.gdiplus
     fam = api.get_font_family()
@@ -302,20 +307,28 @@ def _draw_cursor_micro_tag(
             for spread, dy, alpha in ((5.0, 3.8, 7), (3.2, 2.4, 14), (1.6, 1.2, 22)):
                 sp = spread * scale
                 sh = api.make_rounded_path(px - sp, py + dy * scale - sp * 0.4, pill_w + sp * 2.0, pill_h + sp * 1.4, rad + sp * 0.8)
-                _fill_solid_path(api, gfx, sh, argb(alpha, 10, 20, 48))
+                _fill_solid_path(api, gfx, sh, argb(_scale_alpha(alpha, alpha_scale), 10, 20, 48))
                 gp.GdipDeletePath(sh)
 
             p_path = api.make_rounded_path(px, py, pill_w, pill_h, rad)
             p_rect = RectF(px, py, pill_w, pill_h)
-            _fill_gradient_path(api, gfx, p_path, p_rect, argb(244, 18, 22, 32), argb(252, 9, 12, 18), angle=90.0)
-            _stroke_path(api, gfx, p_path, argb(70, 120, 175, 255), max(1.0, 1.0 * scale))
+            _fill_gradient_path(
+                api, gfx, p_path, p_rect,
+                argb(_scale_alpha(244, alpha_scale), 18, 22, 32),
+                argb(_scale_alpha(252, alpha_scale), 9, 12, 18),
+                angle=90.0,
+            )
+            _stroke_path(api, gfx, p_path, argb(_scale_alpha(70, alpha_scale), 120, 175, 255), max(1.0, 1.0 * scale))
             gp.GdipDeletePath(p_path)
 
             dot_d = 5.2 * scale
-            _fill_ellipse(api, gfx, argb(255, 96, 165, 250), px + 9.0 * scale, py + (pill_h - dot_d) / 2.0, dot_d, dot_d)
+            _fill_ellipse(
+                api, gfx, argb(_scale_alpha(255, alpha_scale), 96, 165, 250),
+                px + 9.0 * scale, py + (pill_h - dot_d) / 2.0, dot_d, dot_d,
+            )
 
             tb = ctypes.c_void_p()
-            if gp.GdipCreateSolidFill(argb(248, 244, 248, 255), ctypes.byref(tb)) == 0 and tb.value:
+            if gp.GdipCreateSolidFill(argb(_scale_alpha(248, alpha_scale), 244, 248, 255), ctypes.byref(tb)) == 0 and tb.value:
                 trect = RectF(px + 18.0 * scale, py - 0.3 * scale, pill_w - 22.0 * scale, pill_h)
                 gp.GdipDrawString(gfx, label, len(label), font, ctypes.byref(trect), fmt, tb)
                 gp.GdipDeleteBrush(tb)
@@ -336,6 +349,9 @@ def _draw_agent_cursor(
     scale: float,
     state: dict[str, Any],
 ) -> None:
+    alpha_scale = max(0.0, min(1.0, float(state.get("cursor_alpha", 1.0))))
+    if alpha_scale <= 0.01:
+        return
     gp = api.gdiplus
     fl, ft, _fw, _fh = state["frame_rect"]
     cl, ct, cw, ch = state["client_rect"]
@@ -355,7 +371,7 @@ def _draw_agent_cursor(
 
     _fill_radial_glow(
         api, gfx, cx=cx + 2.0 * scale, cy=cy + 3.0 * scale, rx=19.0 * scale, ry=19.0 * scale,
-        center_col=argb(72, 96, 165, 250), edge_col=argb(0, 96, 165, 250),
+        center_col=argb(_scale_alpha(72, alpha_scale), 96, 165, 250), edge_col=argb(0, 96, 165, 250),
     )
 
     def _cursor_pts(ox: float, oy: float) -> Any:
@@ -371,22 +387,23 @@ def _draw_agent_cursor(
 
     for ox, oy, a in ((1.8 * scale, 2.8 * scale, 24), (0.9 * scale, 1.5 * scale, 40)):
         sb = ctypes.c_void_p()
-        if gp.GdipCreateSolidFill(argb(a, 6, 12, 26), ctypes.byref(sb)) == 0 and sb.value:
+        if gp.GdipCreateSolidFill(argb(_scale_alpha(a, alpha_scale), 6, 12, 26), ctypes.byref(sb)) == 0 and sb.value:
             gp.GdipFillPolygon(gfx, sb, _cursor_pts(ox, oy), 7, 0)
             gp.GdipDeleteBrush(sb)
 
     pts = _cursor_pts(0.0, 0.0)
     fill_b = ctypes.c_void_p()
-    if gp.GdipCreateSolidFill(argb(248, 12, 16, 26), ctypes.byref(fill_b)) == 0 and fill_b.value:
+    if gp.GdipCreateSolidFill(argb(_scale_alpha(248, alpha_scale), 12, 16, 26), ctypes.byref(fill_b)) == 0 and fill_b.value:
         gp.GdipFillPolygon(gfx, fill_b, pts, 7, 0)
         gp.GdipDeleteBrush(fill_b)
     out_p = ctypes.c_void_p()
-    if gp.GdipCreatePen1(argb(255, 255, 255, 255), max(1.3, 1.5 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
+    if gp.GdipCreatePen1(argb(_scale_alpha(255, alpha_scale), 255, 255, 255), max(1.3, 1.5 * scale), 2, ctypes.byref(out_p)) == 0 and out_p.value:
         gp.GdipDrawPolygon(gfx, out_p, pts, 7)
         gp.GdipDeletePen(out_p)
 
     _draw_cursor_micro_tag(
-        api, gfx, cx=cx, cy=cy, w=w, h=h, scale=scale, label=str(state.get("action_label") or "工作中...")
+        api, gfx, cx=cx, cy=cy, w=w, h=h, scale=scale,
+        label=str(state.get("action_label") or "工作中..."), alpha_scale=alpha_scale,
     )
 
 
