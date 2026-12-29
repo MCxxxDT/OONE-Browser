@@ -170,7 +170,7 @@ async def test_residual_1_read_reports_overlay_backdrop_flag() -> None:
 
 def test_residual_2_version_and_skill_docs_synchronized() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    assert __version__ == "0.13.0"
+    assert __version__ == "0.14.0"
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{__version__}"' in pyproject
 

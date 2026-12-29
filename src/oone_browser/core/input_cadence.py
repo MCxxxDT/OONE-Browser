@@ -88,15 +88,32 @@ def sample_mouse_burst_delay(
     p = max(0.0, min(1.0, float(progress)))
     if is_drag:
         if p <= 0.18 or p >= 0.80:
-            return sample_lognormal_delay(0.022, 0.32, 0.010, 0.048, rng=rng)
-        return sample_lognormal_delay(0.014, 0.34, 0.006, 0.032, rng=rng)
-    if p <= 0.14:
-        return sample_lognormal_delay(0.0065, 0.34, 0.0028, 0.016, rng=rng)
-    if p >= 0.62:
-        return sample_lognormal_delay(0.0108, 0.36, 0.0045, 0.025, rng=rng)
+            return sample_lognormal_delay(0.020, 0.32, 0.009, 0.044, rng=rng)
+        return sample_lognormal_delay(0.012, 0.34, 0.005, 0.028, rng=rng)
+    if p <= 0.16:
+        return sample_lognormal_delay(0.0082, 0.34, 0.0035, 0.018, rng=rng)
+    if p >= 0.70:
+        return sample_lognormal_delay(0.0115, 0.36, 0.0045, 0.026, rng=rng)
     if burst_size >= 2:
-        return sample_lognormal_delay(0.0078, 0.40, 0.0028, 0.022, rng=rng)
+        return sample_lognormal_delay(0.0068, 0.38, 0.0028, 0.018, rng=rng)
     return sample_mouse_step_delay(p, rng=rng)
+
+
+def fitts_move_duration_seconds(
+    dist: float,
+    target_width: float = 40.0,
+    *,
+    rng: random.Random | None = None,
+) -> float:
+    """Compute Fitts's Law movement duration MT = a + b * log2(D/W + 1) targeting human 4.0-7.5 bits/s."""
+    r = rng or random
+    d = max(1.0, float(dist))
+    w = max(14.0, float(target_width) if target_width and target_width > 4.0 else 40.0)
+    index_of_difficulty = math.log2(d / w + 1.0)
+    intercept = r.uniform(0.045, 0.075)
+    slope = r.uniform(0.085, 0.130)
+    raw = intercept + slope * index_of_difficulty
+    return max(0.075, min(0.520, raw))
 
 
 def bezier_mouse_path(
@@ -106,7 +123,7 @@ def bezier_mouse_path(
     *,
     rng: random.Random | None = None,
 ) -> list[tuple[float, float]]:
-    """Generate a high-entropy smooth cubic Bezier mouse path (no >70px teleports) ending strictly at `end`."""
+    """Generate a curved, right-skewed cubic Bezier mouse path (straightness ~0.92-0.96, max step <50px)."""
     r = rng or random
     sx, sy = float(start[0]), float(start[1])
     ex, ey = float(end[0]), float(end[1])
@@ -116,20 +133,26 @@ def bezier_mouse_path(
         return [(round(ex, 1), round(ey, 1))]
 
     if steps is None:
-        # Keep right-skewed peak step (~1.8x mean step) comfortably below 55px even on 900px+ moves.
-        min_safe = math.ceil(dist / 22.0)
-        n_steps = max(10, min(52, max(min_safe, int(dist / 30.0) + r.randint(8, 11))))
+        # Keep right-skewed peak step strictly below 50px while preserving varied step counts across runs.
+        min_safe = math.ceil(dist / 20.0)
+        n_steps = max(10, min(48, max(min_safe, int(dist / 32.0) + 7) + r.randint(0, 4)))
     else:
         n_steps = max(2, int(steps))
     nx, ny = -dy / dist, dx / dist
-    spread = min(84.0, max(6.0, dist * r.uniform(0.10, 0.20)))
+    # Natural human wrist/arm C-arc curvature (82% single-sided, 18% mild S-arc) keeping straightness ~0.92-0.96.
+    spread = min(165.0, max(16.0, dist * r.uniform(0.22, 0.36)))
     sign1 = r.choice((-1.0, 1.0))
-    sign2 = sign1 if r.random() < 0.6 else -sign1
-    dev1 = sign1 * r.uniform(spread * 0.25, spread)
-    dev2 = sign2 * r.uniform(spread * 0.15, spread * 0.85)
-    t1 = r.uniform(0.18, 0.44)
-    t2 = r.uniform(0.56, 0.84)
-    skew = 0.64 + 0.07 * ((t1 - 0.18) / 0.26)
+    sign2 = sign1 if r.random() < 0.82 else -sign1
+    dev1 = sign1 * r.uniform(spread * 0.62, spread)
+    dev2 = sign2 * r.uniform(spread * 0.50, spread * 0.96)
+    t1 = r.uniform(0.20, 0.40)
+    t2 = r.uniform(0.60, 0.82)
+    # Mild right-skew (peak velocity u ~ 0.34-0.42) avoids both symmetric 0.50 and unnatural early 0.12 spike.
+    skew = 0.74 + 0.08 * ((t1 - 0.20) / 0.20)
+    # Subtle organic hand tremor orthogonal to motion (fades smoothly to 0 at endpoints).
+    tremor_amp = min(2.2, max(0.55, dist * 0.004))
+    tremor_phase = r.uniform(0.0, 2.0 * math.pi)
+    tremor_freq = r.uniform(2.2, 4.2)
 
     do_overshoot = steps is None and dist >= 140.0 and r.random() < 0.25
     if do_overshoot:
@@ -144,10 +167,12 @@ def bezier_mouse_path(
 
     pts: list[tuple[float, float]] = []
     for i in range(1, n_steps + 1):
-        t = sigma_lognormal_progress(i / n_steps, skew=skew)
+        u = i / n_steps
+        t = sigma_lognormal_progress(u, skew=skew)
         mt = 1.0 - t
-        bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * tx
-        by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ty
+        sway = math.sin(math.pi * u) * math.sin(tremor_phase + u * math.pi * tremor_freq) * tremor_amp
+        bx = (mt**3) * sx + 3.0 * (mt**2) * t * c1x + 3.0 * mt * (t**2) * c2x + (t**3) * tx + nx * sway
+        by = (mt**3) * sy + 3.0 * (mt**2) * t * c1y + 3.0 * mt * (t**2) * c2y + (t**3) * ty + ny * sway
         pts.append((round(bx, 1), round(by, 1)))
 
     if do_overshoot:
@@ -316,7 +341,7 @@ def sample_mouse_step_delay(
 
 def sample_hover_dwell_seconds(*, rng: random.Random | None = None) -> float:
     """Natural pre-click hover dwell pause after cursor arrives on target before `mousePressed`."""
-    return sample_lognormal_delay(0.036, 0.35, 0.018, 0.115, rng=rng)
+    return sample_lognormal_delay(0.052, 0.30, 0.028, 0.115, rng=rng)
 
 
 def _char_class(ch: str) -> str:

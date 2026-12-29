@@ -672,3 +672,118 @@ async def wait_for_page_text(
         await sleep_fn(step)
         if float(clk.monotonic()) <= before:
             wall_elapsed += step
+
+
+_SELECTOR_TEXT_JS_TEMPLATE = r"""
+(() => {
+  const sel = __SEL_JSON__;
+  const el = document.querySelector(sel);
+  if (!el) return JSON.stringify({ found: false, text: '' });
+  const raw = String(el.innerText || el.textContent || '').replace(/\r\n/g, '\n');
+  const lines = raw.split('\n').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  return JSON.stringify({ found: true, text: lines.join('\n') });
+})()
+"""
+
+
+async def _read_scoped_change_text(
+    session: RawCdpSession,
+    *,
+    selector: str | None,
+    region: str | dict[str, Any] | list[float] | None,
+    max_chars: int,
+    timeout: float,
+) -> str:
+    if selector and str(selector).strip():
+        expr = _SELECTOR_TEXT_JS_TEMPLATE.replace("__SEL_JSON__", json.dumps(str(selector).strip()))
+        raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
+        if isinstance(raw, str) and raw.startswith("{"):
+            with suppress(json.JSONDecodeError):
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and obj.get("found"):
+                    return redact_text(str(obj.get("text") or ""))[:max_chars]
+        return ""
+    res = await read_page_text(
+        session,
+        region=region,
+        full_page=False,
+        max_chars=max_chars,
+        redact=True,
+        timeout=timeout,
+    )
+    return str(res.get("text") or "")
+
+
+def _compute_added_lines(before_text: str, after_text: str) -> list[str]:
+    prev_set = {ln.strip() for ln in before_text.splitlines() if ln.strip()}
+    return [ln.strip() for ln in after_text.splitlines() if ln.strip() and ln.strip() not in prev_set]
+
+
+async def wait_for_page_change(
+    session: RawCdpSession,
+    *,
+    selector: str | None = None,
+    region: str | dict[str, Any] | list[float] | None = None,
+    baseline_text: str | None = None,
+    timeout: float = 15.0,
+    poll_interval: float = 0.15,
+    max_chars: int = 4000,
+    clock: Clock | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict[str, Any]:
+    """Zero-LLM isolated-world wait (up to 660s soak) returning immediately when a selector/region text changes."""
+    clk = clock or DEFAULT_CLOCK
+    total_timeout = max(0.1, min(660.0, float(timeout)))
+    fast_step = max(0.05, min(0.5, float(poll_interval)))
+    soak_step = max(fast_step, 0.35)
+    start_mono = float(clk.monotonic())
+    deadline = start_mono + total_timeout
+    wall_elapsed = 0.0
+    polls = 0
+
+    if baseline_text is None:
+        base = await _read_scoped_change_text(
+            session, selector=selector, region=region, max_chars=max_chars, timeout=min(3.0, total_timeout)
+        )
+    else:
+        base = str(baseline_text)
+
+    last_text = base
+    while True:
+        polls += 1
+        cur = await _read_scoped_change_text(
+            session, selector=selector, region=region, max_chars=max_chars, timeout=min(3.0, total_timeout)
+        )
+        last_text = cur
+        if cur != base:
+            elapsed = max(0.0, float(clk.monotonic()) - start_mono)
+            added = _compute_added_lines(base, cur)
+            return {
+                "changed": True,
+                "timed_out": False,
+                "waited_seconds": round(elapsed, 3),
+                "polls": polls,
+                "selector": selector,
+                "region": parse_clip_spec(region) if region is not None else None,
+                "added_lines": added[:40],
+                "char_count": len(cur),
+                "text": cur,
+            }
+        elapsed_now = max(0.0, float(clk.monotonic()) - start_mono)
+        if float(clk.monotonic()) >= deadline or wall_elapsed >= total_timeout:
+            return {
+                "changed": False,
+                "timed_out": True,
+                "waited_seconds": round(max(elapsed_now, wall_elapsed), 3),
+                "polls": polls,
+                "selector": selector,
+                "region": parse_clip_spec(region) if region is not None else None,
+                "added_lines": [],
+                "char_count": len(last_text),
+                "text": last_text,
+            }
+        step = soak_step if max(elapsed_now, wall_elapsed) >= 5.0 else fast_step
+        before = float(clk.monotonic())
+        await sleep_fn(step)
+        if float(clk.monotonic()) <= before:
+            wall_elapsed += step

@@ -9,7 +9,7 @@ from typing import Any
 from ..hooks import ActionEvent, enforce_control_gate
 from ..models import CommandResponse, DialogPolicy, PauseBehavior
 from ..overlay import is_auto_overlay_enabled
-from ..page_read import read_page_text
+from ..page_read import read_page_text, wait_for_page_change
 from ..screenshot import ImageFormat, capture_screenshot
 from ..snapshot import capture_ax_snapshot, serialize_snapshot_output
 
@@ -362,6 +362,57 @@ class SessionServiceMixin:
 
         return await self._run_command(
             command="read",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def wait_change(
+        self: Any,
+        *,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        selector: str | None = None,
+        region: str | dict[str, Any] | list[float] | None = None,
+        baseline_text: str | None = None,
+        timeout: float = 15.0,
+        max_chars: int = 4000,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Zero-LLM isolated-world wait returning immediately when a selector/region text changes."""
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="wait_change")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                target_id=target_id,
+                dialog_policy=dialog_policy,
+            ) as (_store, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await wait_for_page_change(
+                    session,
+                    selector=selector,
+                    region=region,
+                    baseline_text=baseline_text,
+                    timeout=timeout,
+                    max_chars=max_chars,
+                    clock=self._clock,
+                )
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="wait_change",
             profile=profile,
             use_lock=True,
             fn=_op,

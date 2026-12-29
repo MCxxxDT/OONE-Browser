@@ -37,7 +37,7 @@ from .hooks import (
 )
 from .models import OwnershipMode, PaceMode, PacingSnapshot, SnapshotElement, WindowVisibilityState
 from .session_manager import read_page_fence
-from .snapshot import resolve_ref_target
+from .snapshot import resolve_live_backend_node_bounds, resolve_ref_target
 from .state_store import ProfileStateStore
 
 
@@ -126,7 +126,7 @@ class ActionExecutor:
         if pace in {"none", "brisk"} or fast:
             return 0.0
         if in_batch and pace == "auto":
-            beat = round(gauss_delay(0.09, 0.24, rng=self._rng), 3)
+            beat = round(gauss_delay(0.065, 0.115, rng=self._rng), 3)
             if beat > 0:
                 await self._sleep_fn(beat)
             return beat
@@ -137,6 +137,9 @@ class ActionExecutor:
             if state.pacing.last_action_at_utc > 0.0
             else 999.0
         )
+        # In interactive `auto` mode, an LLM turn pause (>=1.2s) already happened — never stack artificial stalls.
+        if pace == "auto" and elapsed >= 1.2:
+            return 0.0
         wait_s = compute_burst_throttle_wait(
             now_ts,
             state.pacing.last_action_at_utc,
@@ -161,9 +164,6 @@ class ActionExecutor:
                 min(4.5, calculate_reading_delay(char_hint, fast_mode=False, rng=r) * 0.45),
                 3,
             )
-        elif pace == "auto" and elapsed >= 1.5:
-            # Macro Agent thinking gap already happened — avoid stacking artificial fixed sleep on top.
-            wait_s = 0.0 if wait_s < 0.8 else wait_s
 
         total_wait = round(wait_s + soft_rest + stealth_dwell, 3)
         if total_wait > 0:
@@ -190,6 +190,38 @@ class ActionExecutor:
         )
         store.record_pacing(updated)
         return info
+
+    async def _refresh_drifted_elem_bounds(
+        self,
+        session: RawCdpSession,
+        store: ProfileStateStore,
+        elem: SnapshotElement,
+        live_fence: dict[str, Any] | None,
+    ) -> SnapshotElement:
+        """Refresh live viewport bounds on every `@eN` action so dynamic DOM reflows or small scrolls never drift."""
+        if elem.backend_node_id > 0:
+            fresh_box = await resolve_live_backend_node_bounds(session, elem.backend_node_id)
+            if fresh_box is not None:
+                return elem.model_copy(update={"bounds": fresh_box})
+        if not live_fence:
+            return elem
+        snap = store.load_snapshot(target_id=session.tab_id) or store.load_snapshot()
+        if snap is None:
+            return elem
+        dsx = float(live_fence.get("scroll_x") or 0.0) - float(snap.scroll_x or 0.0)
+        dsy = float(live_fence.get("scroll_y") or 0.0) - float(snap.scroll_y or 0.0)
+        if abs(dsx) < 2.0 and abs(dsy) < 2.0:
+            return elem
+        b = elem.bounds
+        shifted = b.model_copy(
+            update={
+                "x": round(b.x - dsx, 1),
+                "y": round(b.y - dsy, 1),
+                "center_x": round(b.center_x - dsx, 1),
+                "center_y": round(b.center_y - dsy, 1),
+            }
+        )
+        return elem.model_copy(update={"bounds": shifted})
 
     async def _resolve_target_box(
         self,
@@ -219,6 +251,7 @@ class ActionExecutor:
                 active_target_id=session.tab_id,
                 live_fence=live_fence,
             )
+            elem = await self._refresh_drifted_elem_bounds(session, store, elem, live_fence)
             if not allow_offscreen_ref and (elem.bounds.center_x < 0 or elem.bounds.center_y < 0):
                 raise TargetNotFoundError(
                     f"Target {elem.ref} center ({elem.bounds.center_x}, {elem.bounds.center_y}) is outside the viewport; scroll into view or pass --force.",
@@ -283,17 +316,17 @@ class ActionExecutor:
                 target_y=before_y,
             )
         )
-        before_tabs = await self._list_page_target_ids(session) if track_tabs else []
+        before_tabs = await self._list_page_target_ids(session) if (track_tabs and not in_batch) else []
         self._notify_action(command, overlay_label)
-        lease = store.acquire_suppression_lease(reason=command, ttl_seconds=lease_ttl)
+        lease = None if in_batch else store.acquire_suppression_lease(reason=command, ttl_seconds=lease_ttl)
         try:
             hi = self._make_human_input(session, fast=eff_fast, profile=profile, command=command)
             result_data, after_x, after_y = await run_fn(hi)
-            if track_tabs:
+            if track_tabs and not in_batch:
                 after_tabs = await self._list_page_target_ids(session)
                 result_data["page_tab_count"] = len(after_tabs)
                 result_data["new_tabs_opened"] = [tid for tid in after_tabs if tid not in before_tabs]
-            pacing_info = self._commit_after_action(store, session, fast=eff_fast)
+            pacing_info = {} if in_batch else self._commit_after_action(store, session, fast=eff_fast)
             await self._observer.emit(
                 ActionEvent(
                     event_type="action.after",
@@ -321,7 +354,8 @@ class ActionExecutor:
             )
             raise
         finally:
-            store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
+            if lease is not None:
+                store.release_suppression_lease(lease, trailing_seconds=self._quiet_tail_seconds)
 
     async def click(
         self,

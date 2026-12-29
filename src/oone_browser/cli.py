@@ -212,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--toolsets",
         default="all",
-        help="Comma-separated MCP toolset groups to expose (all, core, files, control, overlay, recipes, state)",
+        help="MCP toolset preset or comma-separated groups (all, minimal [standalone 5-tool preset], core, files, control, overlay, recipes, state)",
     )
 
     return parser
@@ -634,6 +634,19 @@ async def execute_cli_args(
     return await _execute_parsed_args(args, service=service, stdin_text=stdin_text, ndjson_writer=ndjson_writer)
 
 
+def _sniff_compact_flag(raw_argv: Sequence[str]) -> bool | None:
+    """Scan raw CLI tokens for `-c`/`--compact`/`--no-compact` so parse errors still honor compact output."""
+    explicit: bool | None = None
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        if tok in {"-c", "--compact"}:
+            explicit = True
+        elif tok == "--no-compact":
+            explicit = False
+    return explicit
+
+
 def _write_cli_output(payload: dict[str, Any], *, compact: bool) -> None:
     if compact:
         sys.stdout.write(format_compact_response(payload) + "\n")
@@ -664,7 +677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recoverable=exc.recoverable,
             details=exc.details,
         )
-        _write_cli_output(err_dict, compact=is_compact_output_enabled(None))
+        _write_cli_output(err_dict, compact=is_compact_output_enabled(_sniff_compact_flag(raw_argv)))
         return code
 
     compact = is_compact_output_enabled(getattr(args, "output_compact", None))

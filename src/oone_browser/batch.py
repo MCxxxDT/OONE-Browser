@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .actions import ActionExecutor
 from .batch_flow import check_step_text_condition, resolve_batch_match_element, run_scroll_to_text
 from .core.clock import Clock, DEFAULT_CLOCK
+from .core.human_input import is_fast_mode
 from .core.redaction import redact_mapping, redact_text
 from .core.transport import RawCdpSession
 from .core.window_host import ChromeWindowHost
@@ -26,7 +27,7 @@ from .models import (
     OwnershipMode,
     WindowVisibilityState,
 )
-from .page_read import assert_page_text, read_page_text, wait_for_page_text
+from .page_read import assert_page_text, read_page_text, wait_for_page_change, wait_for_page_text
 from .screenshot import capture_screenshot
 from .session_manager import read_sanitized_page_info
 from .snapshot import capture_ax_snapshot, serialize_snapshot_output
@@ -204,6 +205,26 @@ async def _op_wait_text(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _S
         full_page=step.full_page,
         case_sensitive=step.case_sensitive,
         timeout=wait_to,
+        clock=ctx.clock,
+    )
+    return data, 0.0, None
+
+
+async def _op_wait_change(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _StepOutcome:
+    wait_to = (
+        float(step.timeout)
+        if step.timeout is not None
+        else float(step.seconds)
+        if step.seconds is not None
+        else 15.0
+    )
+    data = await wait_for_page_change(
+        ctx.session,
+        selector=step.selector,
+        region=step.region if step.region is not None else step.clip,
+        baseline_text=step.text,
+        timeout=wait_to,
+        max_chars=step.max_chars,
         clock=ctx.clock,
     )
     return data, 0.0, None
@@ -432,6 +453,7 @@ _BATCH_OP_HANDLERS: dict[str, Any] = {
     "read": _op_read,
     "assert_text": _op_assert_text,
     "wait_text": _op_wait_text,
+    "wait_change": _op_wait_change,
     "click": _op_click,
     "drag": _op_drag,
     "hover": _op_hover,
@@ -468,15 +490,76 @@ async def _track_new_tabs_and_follow(
     step: BatchStep,
     step_data: dict[str, Any],
     all_new_tabs: list[str],
+    known_tabs: set[str],
 ) -> None:
     opened_this_step = [str(tid) for tid in (step_data.get("new_tabs_opened") or ()) if tid]
+    if step.follow_new_tab and not opened_this_step:
+        cur_pages = await session.get_page_targets()
+        for t in cur_pages:
+            tid = str(t.get("targetId") or "")
+            if tid and tid not in known_tabs:
+                known_tabs.add(tid)
+                opened_this_step.append(tid)
     for tid in opened_this_step:
+        known_tabs.add(tid)
         if tid not in all_new_tabs:
             all_new_tabs.append(tid)
     if step.follow_new_tab and opened_this_step:
         follow_tid = opened_this_step[-1]
         await session.attach_target_id(follow_tid)
         step_data["followed_tab_id"] = follow_tid
+
+
+def _append_aborted_remaining(
+    steps: list[BatchStep],
+    start_idx: int,
+    results: list[BatchStepResult],
+) -> int:
+    aborted = 0
+    for rem_idx in range(start_idx, len(steps)):
+        aborted += 1
+        results.append(BatchStepResult(index=rem_idx, op=steps[rem_idx].op, ok=False, skipped=True))
+    return aborted
+
+
+async def _run_single_batch_step(
+    ctx: _BatchRunContext,
+    step: BatchStep,
+    idx: int,
+    all_new_tabs: list[str],
+    known_tabs: set[str],
+) -> tuple[BatchStepResult, float, dict[str, Any] | None]:
+    step_t0 = time.monotonic()
+    handler = _BATCH_OP_HANDLERS.get(step.op)
+    if handler is None:
+        raise InvalidArgsError(f"Unsupported batch op: {step.op}")
+    cond_ok, cond_reason = await check_step_text_condition(ctx, step)
+    if not cond_ok:
+        return (
+            BatchStepResult(
+                index=idx,
+                op=step.op,
+                ok=True,
+                skipped=True,
+                data={"skipped_reason": cond_reason},
+                elapsed_ms=int((time.monotonic() - step_t0) * 1000),
+            ),
+            0.0,
+            None,
+        )
+    step_data, paced_wait, pacing_info = await _invoke_step_with_policy(ctx, handler, step, idx)
+    await _track_new_tabs_and_follow(ctx.session, step, step_data, all_new_tabs, known_tabs)
+    return (
+        BatchStepResult(
+            index=idx,
+            op=step.op,
+            ok=True,
+            data=step_data,
+            elapsed_ms=int((time.monotonic() - step_t0) * 1000),
+        ),
+        float(paced_wait),
+        pacing_info,
+    )
 
 
 async def execute_batch_on_session(
@@ -494,7 +577,7 @@ async def execute_batch_on_session(
     stop_on_error: bool = True,
     clock: Clock | None = None,
 ) -> tuple[dict[str, Any], float, dict[str, Any] | None]:
-    """Execute a multi-step batch over one open CDP session, halting immediately on pause/abort."""
+    """Execute a multi-step batch over one open CDP session, reusing one focus & lease scope."""
     ctx = _BatchRunContext(
         session=session,
         store=store,
@@ -511,96 +594,74 @@ async def execute_batch_on_session(
     total_paced_wait = 0.0
     last_pacing_info: dict[str, Any] | None = None
     all_new_tabs: list[str] = []
+    known_tabs = {str(t.get("targetId") or "") for t in await session.get_page_targets() if t.get("targetId")}
     completed = 0
     aborted_queue_count = 0
     nack_reason = ""
-
-    for idx, step in enumerate(steps):
-        step_t0 = time.monotonic()
-        try:
-            handler = _BATCH_OP_HANDLERS.get(step.op)
-            if handler is None:
-                raise InvalidArgsError(f"Unsupported batch op: {step.op}")
-            cond_ok, cond_reason = await check_step_text_condition(ctx, step)
-            if not cond_ok:
-                completed += 1
-                results.append(
-                    BatchStepResult(
-                        index=idx,
-                        op=step.op,
-                        ok=True,
-                        skipped=True,
-                        data={"skipped_reason": cond_reason},
-                        elapsed_ms=int((time.monotonic() - step_t0) * 1000),
-                    )
-                )
-                continue
-            step_data, paced_wait, pacing_info = await _invoke_step_with_policy(ctx, handler, step, idx)
-            total_paced_wait += float(paced_wait)
-            if pacing_info is not None:
-                last_pacing_info = pacing_info
-            await _track_new_tabs_and_follow(session, step, step_data, all_new_tabs)
-            completed += 1
-            results.append(
-                BatchStepResult(
-                    index=idx,
-                    op=step.op,
-                    ok=True,
-                    data=step_data,
-                    elapsed_ms=int((time.monotonic() - step_t0) * 1000),
-                )
-            )
-        except ControlBlockedError as exc:
-            # Flush remaining queued steps (NACK) and attach partial progress for zero-token wait-for-resume.
-            exc.details["completed_steps"] = completed
-            exc.details["total_steps"] = len(steps)
-            exc.details["failed_step_index"] = idx
-            exc.details["aborted_queue_count"] = max(0, len(steps) - idx)
-            exc.details["nack_reason"] = exc.code.value
-            exc.details["partial_results"] = [r.model_dump() for r in results]
-            raise
-        except OoneBrowserError as exc:
-            if step.optional:
-                completed += 1
-                results.append(
-                    BatchStepResult(
-                        index=idx,
-                        op=step.op,
-                        ok=True,
-                        skipped=True,
-                        data={
-                            "skipped_reason": exc.code.value,
-                            "skipped_message": redact_text(exc.message),
-                        },
-                        elapsed_ms=int((time.monotonic() - step_t0) * 1000),
-                    )
-                )
-                continue
-            safe_details = redact_mapping(exc.details)
-            results.append(
-                BatchStepResult(
-                    index=idx,
-                    op=step.op,
-                    ok=False,
-                    error=ErrorPayload(
-                        code=exc.code.value,
-                        message=redact_text(exc.message),
-                        recoverable=exc.recoverable,
-                        details=safe_details if isinstance(safe_details, dict) else {},
-                    ),
-                    elapsed_ms=int((time.monotonic() - step_t0) * 1000),
-                )
-            )
-            if stop_on_error or exc.code in {ErrorCode.STALE_TARGET, ErrorCode.ASSERTION_FAILED}:
-                nack_reason = exc.code.value
-                for rem_idx in range(idx + 1, len(steps)):
-                    aborted_queue_count += 1
+    batch_fast = is_fast_mode(fast)
+    eff_fast = executor._make_human_input(session, fast=batch_fast, profile=profile, command="batch")
+    batch_lease = store.acquire_suppression_lease(reason="batch", ttl_seconds=max(120.0, len(steps) * 15.0))
+    try:
+        async with eff_fast.ensure_input_focus():
+            for idx, step in enumerate(steps):
+                step_t0 = time.monotonic()
+                try:
+                    res, paced_wait, pacing_info = await _run_single_batch_step(ctx, step, idx, all_new_tabs, known_tabs)
+                    total_paced_wait += paced_wait
+                    if pacing_info:
+                        last_pacing_info = pacing_info
+                    completed += 1
+                    results.append(res)
+                except ControlBlockedError as exc:
+                    exc.details["completed_steps"] = completed
+                    exc.details["total_steps"] = len(steps)
+                    exc.details["failed_step_index"] = idx
+                    exc.details["aborted_queue_count"] = max(0, len(steps) - idx)
+                    exc.details["nack_reason"] = exc.code.value
+                    exc.details["partial_results"] = [r.model_dump() for r in results]
+                    raise
+                except OoneBrowserError as exc:
+                    if step.optional:
+                        completed += 1
+                        results.append(
+                            BatchStepResult(
+                                index=idx,
+                                op=step.op,
+                                ok=True,
+                                skipped=True,
+                                data={"skipped_reason": exc.code.value, "skipped_message": redact_text(exc.message)},
+                                elapsed_ms=int((time.monotonic() - step_t0) * 1000),
+                            )
+                        )
+                        continue
+                    safe_details = redact_mapping(exc.details)
                     results.append(
-                        BatchStepResult(index=rem_idx, op=steps[rem_idx].op, ok=False, skipped=True)
+                        BatchStepResult(
+                            index=idx,
+                            op=step.op,
+                            ok=False,
+                            error=ErrorPayload(
+                                code=exc.code.value,
+                                message=redact_text(exc.message),
+                                recoverable=exc.recoverable,
+                                details=safe_details if isinstance(safe_details, dict) else {},
+                            ),
+                            elapsed_ms=int((time.monotonic() - step_t0) * 1000),
+                        )
                     )
-                break
+                    if stop_on_error or exc.code in {ErrorCode.STALE_TARGET, ErrorCode.ASSERTION_FAILED}:
+                        nack_reason = exc.code.value
+                        aborted_queue_count += _append_aborted_remaining(steps, idx + 1, results)
+                        break
+    finally:
+        if completed > 0:
+            last_pacing_info = executor._commit_after_action(store, session, fast=batch_fast)
+        store.release_suppression_lease(batch_lease, trailing_seconds=executor._quiet_tail_seconds)
 
     pages_final = await session.get_page_targets()
+    all_new_tabs.extend(
+        tid for t in pages_final if (tid := str(t.get("targetId") or "")) and tid not in known_tabs and tid not in all_new_tabs
+    )
     win_count = await host.async_count_visible_windows(session=session)
     payload: dict[str, Any] = {
         "total_steps": len(steps),

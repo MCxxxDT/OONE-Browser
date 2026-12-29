@@ -331,6 +331,21 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
     return null;
   };
 
+  const isClosedShadowHost = (el, item) => {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.shadowRoot) return false;
+    if (el.childElementCount > 0 || String(el.textContent || '').trim()) return false;
+    if (isHiddenTree(el, window) || isCoveringOverlay(el)) return false;
+    const r = el.getBoundingClientRect();
+    const rArea = Math.max(1, r.width * r.height);
+    if (rArea >= vw * vh * 0.45) return false;
+    const ix1 = item.x, iy1 = item.y, ix2 = item.x + item.w, iy2 = item.y + item.h;
+    const itemArea = Math.max(1, item.w * item.h);
+    const ox = Math.max(0, Math.min(ix2, r.right) - Math.max(ix1, r.left));
+    const oy = Math.max(0, Math.min(iy2, r.bottom) - Math.max(iy1, r.top));
+    return (ox * oy) / itemArea >= 0.85;
+  };
+
   const matchAtPoint = (px, py, item) => {
     if (px < 0 || py < 0 || px >= vw || py >= vh) return { keep: true, clean: '', overlay: false };
     const stack = collectElementsAtPoint(document, px, py);
@@ -340,6 +355,9 @@ _AX_VISIBILITY_AUDIT_JS_TEMPLATE = (
       if (!el || el === document.body || el === document.documentElement) break;
       const hit = matchSingleLayer(el, item);
       if (hit) return hit;
+      if (isClosedShadowHost(el, item)) {
+        return { keep: true, clean: '', overlay: false };
+      }
       if (isRealVisualBlocker(el, window, vw, vh)) {
         return { keep: false, clean: '', overlay: isCoveringOverlay(el) };
       }

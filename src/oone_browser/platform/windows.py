@@ -176,6 +176,16 @@ class WindowsPlatformAdapter:
         return resolve_port_pids(port, pids, self._listening_pids_fn)
 
     def find_profile_browser_processes(self, profile_dir: Path) -> list[ProfileProcessInfo]:
+        # Skip cold PowerShell/WMI process scan when the profile dir has never been initialized on disk.
+        if self._process_list_fn is _query_windows_chromium_processes_sync:
+            if not profile_dir.exists():
+                return []
+            has_markers = any(
+                (profile_dir / name).exists()
+                for name in ("SingletonLock", "Lockfile", "Local State", "Default")
+            )
+            if not has_markers:
+                return []
         matches: list[ProfileProcessInfo] = []
         for proc in self._process_list_fn():
             cmd = str(proc.get("CommandLine") or "")

@@ -187,20 +187,21 @@ class ProfileStateStore:
     def _now_ts(self) -> float:
         return float(self._clock.now().timestamp())
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        # isolation_level=None keeps autocommit so WAL PRAGMA runs outside any implicit transaction.
+        # isolation_level=None keeps autocommit; set WAL only during initialize() to avoid per-read header locks.
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        if init_wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def initialize(self) -> None:
         if self._initialized and self._db_path.exists():
             return
-        conn = self._connect()
+        conn = self._connect(init_wal=True)
         try:
             conn.executescript(_SCHEMA_SQL)
             # Seamless forward migration for existing state.db files created by Phase 1.

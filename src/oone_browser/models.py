@@ -202,6 +202,7 @@ class BatchStep(BaseModel):
         "read",
         "assert_text",
         "wait_text",
+        "wait_change",
         "click",
         "drag",
         "hover",

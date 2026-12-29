@@ -298,8 +298,8 @@ async def run_scroll_to_text(
         return out, round(c_wait, 3), c_info
 
     step_dy = _auto_scroll_step_dy(step, region)
-    default_limit = 35 if (step.delta_y is None and isinstance(region, (list, tuple))) else 12
-    limit = max(1, min(60, int(step.max_scrolls if step.max_scrolls != 12 else default_limit)))
+    default_limit = 65 if (step.delta_y is None and isinstance(region, (list, tuple))) else 12
+    limit = max(1, min(120, int(step.max_scrolls if step.max_scrolls != 12 else default_limit)))
     total_wait = 0.0
     total_dy = 0.0
     last_info: dict[str, Any] | None = None

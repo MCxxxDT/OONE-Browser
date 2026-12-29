@@ -347,7 +347,7 @@ async def execute_session_start(
             managed_only=managed_only,
         )
 
-    if not target.reused_existing:
+    if not target.reused_existing and explicit_http is not None:
         await _ensure_no_duplicate_managed_profile(
             mgr, profile=profile, profile_dir=profile_dir, requested_port=target.cdp_port
         )

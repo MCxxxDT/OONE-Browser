@@ -16,6 +16,7 @@ from .clock import Clock, DEFAULT_CLOCK
 from .input_cadence import (
     bezier_drag_path,
     bezier_mouse_path,
+    fitts_move_duration_seconds,
     jitter_point_in_box,
     maybe_sample_typo_char,
     mouse_burst_group_size,
@@ -220,15 +221,24 @@ class HumanInput:
             end_progress = idx / total_pts
             bursts.append((chunk, end_progress))
 
-        custom_waits: list[float] | None = None
+        custom_deadlines: list[float] | None = None
         if duration_s is not None and duration_s > 0 and bursts:
-            weights = [1.55 if (p <= 0.18 or p >= 0.80) else 1.0 for _, p in bursts]
-            w_sum = sum(weights) or 1.0
-            custom_waits = [max(0.004, duration_s * (w / w_sum)) for w in weights]
+            r = self._rng or random
+            raw_w = [
+                (1.22 if p <= 0.16 else (1.38 if p >= 0.72 else 0.78)) * r.uniform(0.75, 1.30)
+                for _, p in bursts
+            ]
+            w_sum = sum(raw_w) or 1.0
+            acc = 0.0
+            custom_deadlines = []
+            for w in raw_w:
+                acc += duration_s * (w / w_sum)
+                custom_deadlines.append(acc)
 
+        t_start = float(self._clock.monotonic())
         last_x, last_y = pts[-1]
         for b_idx, (chunk, progress) in enumerate(bursts):
-            if b_idx % 3 == 0:
+            if b_idx % 4 == 0:
                 await self._check_control()
             calls = [
                 (
@@ -241,16 +251,24 @@ class HumanInput:
             last_x, last_y = chunk[-1]
             self._session.cursor_pos = (last_x, last_y)
             self._emit_cursor(last_x, last_y, label)
-            wait_s = (
-                custom_waits[b_idx]
-                if custom_waits is not None
-                else sample_mouse_burst_delay(progress, len(chunk), is_drag=is_drag, rng=self._rng)
-            )
-            await self._pause(wait_s)
+            if custom_deadlines is not None:
+                elapsed = max(0.0, float(self._clock.monotonic()) - t_start)
+                wait_s = custom_deadlines[b_idx] - elapsed
+                if wait_s > 0.002:
+                    await self._pause(wait_s)
+            else:
+                wait_s = sample_mouse_burst_delay(progress, len(chunk), is_drag=is_drag, rng=self._rng)
+                await self._pause(wait_s)
         return (last_x, last_y)
 
-    async def move(self, x: float, y: float) -> tuple[float, float]:
-        """Move cursor along a cubic Bezier curve from the last persisted cursor position."""
+    async def move(
+        self,
+        x: float,
+        y: float,
+        *,
+        target_width: float = 40.0,
+    ) -> tuple[float, float]:
+        """Move cursor along a Fitts-paced curved Bezier trajectory from last persisted cursor position."""
         r = self._rng or random
         cur = self._session.cursor_pos
         if cur is not None:
@@ -259,7 +277,8 @@ class HumanInput:
             start = (round(r.uniform(120.0, 480.0), 1), round(r.uniform(100.0, 320.0), 1))
 
         target = (round(float(x), 1), round(float(y), 1))
-        if math.hypot(target[0] - start[0], target[1] - start[1]) < 1.0:
+        dist = math.hypot(target[0] - start[0], target[1] - start[1])
+        if dist < 1.0:
             # Emit a subtle 2-point settle approach so fresh progressive frames precede clicks.
             angle = r.uniform(0.0, 2.0 * math.pi)
             nudge = r.uniform(1.2, 2.4)
@@ -267,10 +286,14 @@ class HumanInput:
                 (round(max(0.0, target[0] + math.cos(angle) * nudge), 1), round(max(0.0, target[1] + math.sin(angle) * nudge), 1)),
                 target,
             ]
+            move_dur = None
         else:
             pts = bezier_mouse_path(start, target, rng=self._rng)
+            move_dur = fitts_move_duration_seconds(dist, target_width=target_width, rng=self._rng)
 
-        await self._dispatch_mouse_path(pts, label="正在移动光标", button="none", buttons=0, is_drag=False)
+        await self._dispatch_mouse_path(
+            pts, label="正在移动光标", button="none", buttons=0, is_drag=False, duration_s=move_dur
+        )
         self._session.cursor_pos = target
         return target
 
@@ -370,9 +393,10 @@ class HumanInput:
             else (round(float(x), 1), round(float(y), 1))
         )
         total_clicks = max(1, int(click_count))
+        eff_w = min(width, height) if (width > 4.0 and height > 4.0) else max(width, height, 40.0)
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
-            await self.move(tx, ty)
+            await self.move(tx, ty, target_width=eff_w)
             self._emit_cursor(tx, ty, "正在长按目标" if hold_val > 0 else "正在点击目标")
             await self._pause(sample_hover_dwell_seconds(rng=self._rng))
             for idx in range(1, total_clicks + 1):

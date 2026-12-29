@@ -1,4 +1,4 @@
-"""Ultra-thin 5-tool aggregated MCP toolset (`--toolsets minimal`) with ~75% smaller schema & compact output."""
+"""Ultra-thin 5-tool aggregated MCP toolset (`--toolsets minimal`) with ~69% smaller schema & compact output."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ MINIMAL_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     },
     {
         "name": "browser_perceive",
-        "description": "Inspect page zero-Runtime.enable: snapshot (--since/--selector/--region), read, or screenshot.",
+        "description": "Inspect page zero-Runtime.enable: snapshot, read, screenshot, or wait_change (zero-polling diff wait).",
     },
     {
         "name": "browser_act",
@@ -95,15 +95,16 @@ async def _dispatch_act(svc: BrowserService, action: str, kw: dict[str, Any]) ->
         "on_pause": "wait",
         "dialog_policy": kw["dialog_policy"],
     }
+    eff_diff = bool(kw["with_diff"]) if kw["with_diff"] is not None else (action not in {"scroll", "hover", "wait"})
     if action == "click":
         return await svc.click(
             ref=kw["ref"], x=kw["x"], y=kw["y"], hold_ms=int(kw["hold_ms"] or 0),
-            force=bool(kw["force"]), pace=kw["pace"], with_diff=bool(kw["with_diff"]), **common,
+            force=bool(kw["force"]), pace=kw["pace"], with_diff=eff_diff, **common,
         )
     if action == "drag":
         return await svc.drag(
             ref=kw["ref"], x=kw["x"], y=kw["y"], to_ref=kw["to_ref"], dx=kw["dx"], dy=kw["dy"],
-            force=bool(kw["force"]), pace=kw["pace"], with_diff=bool(kw["with_diff"]), **common,
+            force=bool(kw["force"]), pace=kw["pace"], with_diff=eff_diff, **common,
         )
     if action == "hover":
         return await svc.hover(ref=kw["ref"], x=kw["x"], y=kw["y"], pace=kw["pace"], **common)
@@ -112,25 +113,25 @@ async def _dispatch_act(svc: BrowserService, action: str, kw: dict[str, Any]) ->
             raise InvalidArgsError("type requires text.")
         return await svc.type_text(
             text=kw["text"], ref=kw["ref"], x=kw["x"], y=kw["y"], clear_first=bool(kw["clear_first"]),
-            force=bool(kw["force"]), pace=kw["pace"], with_diff=bool(kw["with_diff"]), **common,
+            force=bool(kw["force"]), pace=kw["pace"], with_diff=eff_diff, **common,
         )
     if action == "key":
         if not kw["key"]:
             raise InvalidArgsError("key requires key.")
         return await svc.press_key(
-            key=kw["key"], modifiers=kw["modifiers"], pace=kw["pace"], with_diff=bool(kw["with_diff"]), **common,
+            key=kw["key"], modifiers=kw["modifiers"], pace=kw["pace"], with_diff=eff_diff, **common,
         )
     if action == "scroll":
         if kw["dy"] is None:
             raise InvalidArgsError("scroll requires dy.")
         return await svc.scroll(
             delta_y=float(kw["dy"]), ref=kw["ref"], x=kw["x"], y=kw["y"],
-            pace=kw["pace"], with_diff=bool(kw["with_diff"]), **common,
+            pace=kw["pace"], with_diff=eff_diff, **common,
         )
     if action == "batch":
         if not kw["steps"]:
             raise InvalidArgsError("batch requires non-empty steps list.")
-        return await svc.batch(kw["steps"], with_diff=bool(kw["with_diff"]), **common)
+        return await svc.batch(kw["steps"], with_diff=eff_diff, **common)
     if action == "wait":
         return await svc.wait(
             seconds=kw["seconds"], reset_pacing=bool(kw["reset_pacing"]), profile=kw["profile"],
@@ -252,14 +253,16 @@ def register_minimal_mcp_tools(
 
     @mcp.tool(name="browser_perceive")
     async def browser_perceive(
-        action: Annotated[Literal["snapshot", "read", "screenshot"], Field(description="Perception op")],
+        action: Annotated[Literal["snapshot", "read", "screenshot", "wait_change"], Field(description="Perception op")],
         since: Annotated[str | None, Field(description="Delta baseline ('last' or snap_id)")] = None,
-        region: Annotated[str | None, Field(description="CSS region 'x,y,w,h'")] = None,
+        region: Annotated[str | list[float] | dict[str, Any] | None, Field(description="CSS region 'x,y,w,h' or [x,y,w,h]")] = None,
         selector: Annotated[str | None, Field(description="CSS selector scope")] = None,
-        clip: Annotated[str | None, Field(description="Screenshot crop 'x,y,w,h'")] = None,
+        clip: Annotated[str | list[float] | dict[str, Any] | None, Field(description="Screenshot crop 'x,y,w,h' or [x,y,w,h]")] = None,
         full_page: Annotated[bool, Field(description="Full scrollable page")] = False,
         max_elements: Annotated[int, Field(description="Max snapshot elements")] = 120,
         max_chars: Annotated[int, Field(description="Max read chars")] = 4000,
+        baseline_text: Annotated[str | None, Field(description="Optional prior text baseline for wait_change")] = None,
+        timeout: Annotated[float, Field(description="wait_change timeout s (up to 660s)")] = 15.0,
         image_format: Annotated[Literal["png", "jpeg"], Field(description="Image format")] = "jpeg",
         include_image: Annotated[bool, Field(description="Return inline image")] = True,
         target_id: Annotated[str | None, Field(description="Tab ID")] = None,
@@ -267,7 +270,7 @@ def register_minimal_mcp_tools(
         profile: Annotated[str, Field(description="Profile name")] = "default",
         compact: Annotated[bool, Field(description="Return compact text")] = True,
     ) -> Any:
-        """Inspect page zero-Runtime.enable: snapshot (--since/--selector/--region), read, or screenshot."""
+        """Inspect page zero-Runtime.enable: snapshot, read, screenshot, or wait_change (zero-polling diff wait)."""
         if action == "snapshot":
             resp = await svc.snapshot(
                 since=since, region=region, selector=selector, max_elements=max_elements,
@@ -277,6 +280,12 @@ def register_minimal_mcp_tools(
         if action == "read":
             resp = await svc.read(
                 region=region, full_page=full_page, max_chars=max_chars,
+                target_id=target_id, port=port, profile=profile, on_pause="wait",
+            )
+            return _format_mcp_reply(resp, compact=compact)
+        if action == "wait_change":
+            resp = await svc.wait_change(
+                selector=selector, region=region, baseline_text=baseline_text, timeout=timeout, max_chars=max_chars,
                 target_id=target_id, port=port, profile=profile, on_pause="wait",
             )
             return _format_mcp_reply(resp, compact=compact)
@@ -304,7 +313,7 @@ def register_minimal_mcp_tools(
         hold_ms: Annotated[int, Field(description="Hold click ms")] = 0,
         clear_first: Annotated[bool, Field(description="Clear before typing")] = False,
         steps: Annotated[list[dict[str, Any]] | None, Field(description="Batch steps (supports optional/if_text/click_matched/match)")] = None,
-        with_diff: Annotated[bool, Field(description="Attach post-action AX delta")] = True,
+        with_diff: Annotated[bool | None, Field(description="Post-action AX delta (default true for click/type/batch, false for scroll)")] = None,
         force: Annotated[bool, Field(description="Bypass occlusion/disabled guard")] = False,
         pace: Annotated[Literal["auto", "brisk", "stealth", "none"], Field(description="Cadence")] = "auto",
         dialog_policy: Annotated[Literal["dismiss", "accept", "manual"] | None, Field(description="JS dialog policy")] = None,

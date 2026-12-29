@@ -28,7 +28,7 @@ from .snapshot_delta import (
     filter_elements_by_scope,
     resolve_snapshot_scope_bounds,
 )
-from .snapshot_dom import collect_dom_supplement_info, merge_dom_supplement
+from .snapshot_dom import collect_dom_supplement_full, merge_dom_supplement
 from .state_store import ProfileStateStore
 
 INTERACTIVE_AX_ROLES: frozenset[str] = frozenset(
@@ -135,6 +135,44 @@ def _quad_to_bounds(quad: Any) -> ElementBounds | None:
     )
 
 
+async def resolve_live_backend_node_bounds(
+    session: RawCdpSession,
+    backend_node_id: int,
+    *,
+    timeout: float = 1.5,
+) -> ElementBounds | None:
+    """Read fresh CSS viewport box for a single `backendNodeId` via CDP DOM.getBoxModel / DOM.getContentQuads."""
+    if backend_node_id <= 0:
+        return None
+    with suppress(Exception):
+        res = await session.send(
+            "DOM.getBoxModel",
+            {"backendNodeId": int(backend_node_id)},
+            session_id=session.sid,
+            timeout=timeout,
+        )
+        model = res.get("model")
+        if isinstance(model, dict):
+            for key in ("border", "padding", "content", "margin"):
+                bounds = _quad_to_bounds(model.get(key))
+                if bounds is not None:
+                    return bounds
+    with suppress(Exception):
+        res = await session.send(
+            "DOM.getContentQuads",
+            {"backendNodeId": int(backend_node_id)},
+            session_id=session.sid,
+            timeout=timeout,
+        )
+        quads = res.get("quads")
+        if isinstance(quads, list):
+            for q in quads:
+                bounds = _quad_to_bounds(q)
+                if bounds is not None:
+                    return bounds
+    return None
+
+
 async def _resolve_backend_node_bounds(
     session: RawCdpSession,
     backend_node_id: int,
@@ -144,33 +182,7 @@ async def _resolve_backend_node_bounds(
 ) -> ElementBounds | None:
     """Read exact CSS viewport box via CDP DOM.getBoxModel / DOM.getContentQuads (zero JS)."""
     async with sem:
-        with suppress(Exception):
-            res = await session.send(
-                "DOM.getBoxModel",
-                {"backendNodeId": int(backend_node_id)},
-                session_id=session.sid,
-                timeout=timeout,
-            )
-            model = res.get("model")
-            if isinstance(model, dict):
-                for key in ("border", "padding", "content", "margin"):
-                    bounds = _quad_to_bounds(model.get(key))
-                    if bounds is not None:
-                        return bounds
-        with suppress(Exception):
-            res = await session.send(
-                "DOM.getContentQuads",
-                {"backendNodeId": int(backend_node_id)},
-                session_id=session.sid,
-                timeout=timeout,
-            )
-            quads = res.get("quads")
-            if isinstance(quads, list):
-                for q in quads:
-                    bounds = _quad_to_bounds(q)
-                    if bounds is not None:
-                        return bounds
-        return None
+        return await resolve_live_backend_node_bounds(session, backend_node_id, timeout=timeout)
 
 
 def _is_in_viewport(bounds: ElementBounds, vp_w: float, vp_h: float) -> bool:
@@ -451,10 +463,10 @@ async def capture_ax_snapshot(
     )
 
     clk = clock or DEFAULT_CLOCK
-    page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected) = await asyncio.gather(
+    page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected, visual_targets) = await asyncio.gather(
         read_sanitized_page_info(session, timeout=min(4.0, timeout)),
         session.get_all_frame_ids(timeout=min(3.0, timeout)),
-        collect_dom_supplement_info(
+        collect_dom_supplement_full(
             session,
             include_offscreen=include_offscreen,
             timeout=min(2.5, timeout),
@@ -543,6 +555,13 @@ async def capture_ax_snapshot(
         overlay_detected=overlay_detected,
         occluded_count=occluded_count,
     )
+    if visual_targets:
+        vis_parts = []
+        for vt in visual_targets:
+            kind = str(vt.get("kind") or "visual")
+            lbl = f' "{vt["label"]}"' if vt.get("label") else ""
+            vis_parts.append(f"{kind}{lbl} [{vt.get('x', 0)},{vt.get('y', 0)},{vt.get('w', 0)},{vt.get('h', 0)}]")
+        compact_text = f"{compact_text}\n[VISUAL] " + "; ".join(vis_parts)
     pua_info = detect_pua_font_obfuscation(compact_text)
     if pua_info["detected"]:
         compact_text = (

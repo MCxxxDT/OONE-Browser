@@ -42,7 +42,7 @@ def _collect_meta_alerts(meta: dict[str, Any], data: dict[str, Any]) -> list[str
     dialogs = meta.get("dialogs_handled")
     if isinstance(dialogs, list) and dialogs:
         items = [
-            f"{d.get('type', 'dialog')}:{str(d.get('message', ''))[:80]}->{d.get('action', '')}"
+            f"{d.get('type', 'dialog')}:{str(d.get('message', ''))[:80]}->{d.get('policy_applied') or d.get('action', '')}"
             for d in dialogs
             if isinstance(d, dict)
         ]
@@ -66,6 +66,14 @@ def _append_inline_diff(lines: list[str], data: dict[str, Any]) -> None:
     diff = data.get("diff")
     if not isinstance(diff, dict):
         return
+    snap_id = str(diff.get("snapshot_id") or "")
+    if snap_id:
+        hdr = f"# snap={snap_id}"
+        if diff.get("delta_mode") and diff.get("base_snapshot_id"):
+            hdr += f" delta={diff['base_snapshot_id']}"
+        elif diff.get("fallback_reason"):
+            hdr += f" full({diff['fallback_reason']})"
+        lines.append(hdr)
     txt = str(diff.get("text") or "").strip()
     if txt:
         lines.append(txt)
@@ -125,33 +133,75 @@ _ACTION_FORMATTERS = {
 }
 
 
+def _fmt_batch_text_op(idx: Any, op: str, sdata: dict[str, Any], _ms: int, lines: list[str]) -> None:
+    if sdata.get("text"):
+        lines.append(f"--- step#{idx} {op} ---")
+        lines.append(str(sdata["text"]).strip())
+        _append_pua_if_present(lines, sdata)
+    else:
+        lines.append(f"  step#{idx} {op} ok")
+
+
+def _fmt_batch_screenshot(idx: Any, _op: str, sdata: dict[str, Any], _ms: int, lines: list[str]) -> None:
+    w = sdata.get("image_width", sdata.get("width", 0))
+    h = sdata.get("image_height", sdata.get("height", 0))
+    lines.append(f"  step#{idx} screenshot {sdata.get('path', '')} {w}x{h}")
+
+
+def _fmt_batch_wait_change(idx: Any, _op: str, sdata: dict[str, Any], _ms: int, lines: list[str]) -> None:
+    lines.append(f"  step#{idx} wait_change changed={sdata.get('changed', False)} {sdata.get('waited_seconds', 0)}s")
+    added = sdata.get("added_lines")
+    if isinstance(added, list) and added:
+        lines.append("    + " + " | ".join(str(a) for a in added[:10]))
+
+
+_BATCH_STEP_HANDLERS = {
+    "snapshot": _fmt_batch_text_op,
+    "read": _fmt_batch_text_op,
+    "screenshot": _fmt_batch_screenshot,
+    "wait_change": _fmt_batch_wait_change,
+    "scroll_to_text": lambda i, _o, d, _m, out: out.append(
+        f"  step#{i} scroll_to_text found={d.get('found')} scrolls={d.get('scrolls', 0)}"
+        + (" clicked" if d.get("clicked") else "")
+    ),
+    "upload": lambda i, _o, d, _m, out: out.append(
+        f"  step#{i} upload files={d.get('file_count', len(d.get('files') or []))}"
+    ),
+    "status": lambda i, _o, d, _m, out: out.append(
+        f"  step#{i} status | {d.get('title', '')} | {d.get('url', '')}"
+    ),
+    "wait": lambda i, _o, d, _m, out: out.append(f"  step#{i} wait {d.get('slept_seconds', 0)}s"),
+    "assert_text": lambda i, _o, d, _m, out: out.append(f"  step#{i} assert_text matched={d.get('matched', True)}"),
+    "wait_text": lambda i, _o, d, _m, out: out.append(
+        f"  step#{i} wait_text matched={d.get('matched', True)} {d.get('waited_seconds', 0)}s"
+    ),
+}
+
+
 def _format_batch_steps(results: list[Any], lines: list[str]) -> None:
     for item in results:
         if not isinstance(item, dict):
             continue
         idx = item.get("index", 0)
         op = str(item.get("op") or "")
+        step_ms = int(item.get("elapsed_ms") or 0)
         sdata = item.get("data") if isinstance(item.get("data"), dict) else {}
         if not item.get("ok") and not item.get("skipped"):
             err = item.get("error") if isinstance(item.get("error"), dict) else {}
             lines.append(f"  step#{idx} {op} ERR {err.get('code', 'ERROR')}: {err.get('message', '')}")
             continue
-        if item.get("ok") and item.get("skipped"):
-            lines.append(f"  step#{idx} {op} skipped({sdata.get('skipped_reason', 'optional')})")
+        if item.get("skipped"):
+            reason = sdata.get("skipped_reason") or ("optional" if item.get("ok") else "aborted")
+            lines.append(f"  step#{idx} {op} skipped({reason})")
             continue
-        if op in {"snapshot", "read"} and sdata.get("text"):
-            lines.append(f"--- step#{idx} {op} ---")
-            lines.append(str(sdata["text"]).strip())
-            _append_pua_if_present(lines, sdata)
-        elif op == "screenshot" and sdata.get("path"):
-            lines.append(f"  step#{idx} screenshot {sdata['path']} {sdata.get('width', 0)}x{sdata.get('height', 0)}")
-        elif op == "scroll_to_text":
-            clk = " clicked" if sdata.get("clicked") else ""
-            lines.append(f"  step#{idx} scroll_to_text found={sdata.get('found')} scrolls={sdata.get('scrolls', 0)}{clk}")
-        elif op == "upload":
-            lines.append(f"  step#{idx} upload files={sdata.get('file_count', len(sdata.get('files') or []))}")
-        elif op == "status":
-            lines.append(f"  step#{idx} status | {sdata.get('title', '')} | {sdata.get('url', '')}")
+        step_fn = _BATCH_STEP_HANDLERS.get(op)
+        if step_fn is not None:
+            step_fn(idx, op, sdata, step_ms, lines)
+        elif op in _ACTION_FORMATTERS:
+            summary = _ACTION_FORMATTERS[op](sdata, step_ms).removeprefix("OK ")
+            lines.append(f"  step#{idx} {summary}")
+        else:
+            lines.append(f"  step#{idx} {op} ok {step_ms}ms")
 
 
 def _fmt_start(data: dict[str, Any], meta: dict[str, Any], elapsed_ms: int) -> list[str]:
@@ -195,15 +245,27 @@ def _fmt_stop(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> l
 
 
 def _fmt_screenshot(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    w = data.get("image_width", data.get("width", 0))
+    h = data.get("image_height", data.get("height", 0))
     return [
-        f"OK screenshot {data.get('path', '')} {data.get('width', 0)}x{data.get('height', 0)} "
+        f"OK screenshot {data.get('path', '')} {w}x{h} "
         f"{data.get('format', '')} {data.get('bytes', 0)}B {elapsed_ms}ms"
     ]
 
 
 def _fmt_navigate(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    if data.get("partial"):
+        ready = str(data.get("ready_state") or data.get("completion_status") or "loading")
+        state_lbl = f"partial({ready})"
+    else:
+        state_lbl = str(
+            data.get("completion_status")
+            or data.get("ready_state")
+            or data.get("load_state")
+            or "ok"
+        )
     return [
-        f"OK navigate {data.get('load_state', 'ok')} | {data.get('title', '')} | {data.get('url', '')} {elapsed_ms}ms"
+        f"OK navigate {state_lbl} | {data.get('title', '')} | {data.get('url', '')} {elapsed_ms}ms"
     ]
 
 
@@ -234,6 +296,20 @@ def _fmt_read(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> l
     return lines
 
 
+def _fmt_wait_change(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    changed = bool(data.get("changed"))
+    waited = data.get("waited_seconds", 0)
+    hdr = f"OK wait_change changed={changed} waited={waited}s {elapsed_ms}ms"
+    lines = [hdr]
+    added = data.get("added_lines") if isinstance(data.get("added_lines"), list) else []
+    if added:
+        lines.append("[ADDED]")
+        lines.extend(str(ln) for ln in added[:30])
+    elif data.get("text"):
+        lines.append(str(data["text"]).strip())
+    return lines
+
+
 def _fmt_batch(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
     lines = [f"OK batch {data.get('completed_steps', 0)}/{data.get('total_steps', 0)} {elapsed_ms}ms"]
     if isinstance(data.get("results"), list):
@@ -251,6 +327,7 @@ _COMMAND_FORMATTERS = {
     "navigate": _fmt_navigate,
     "snapshot": _fmt_snapshot,
     "read": _fmt_read,
+    "wait_change": _fmt_wait_change,
     "batch": _fmt_batch,
 }
 

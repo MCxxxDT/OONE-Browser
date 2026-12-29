@@ -232,24 +232,43 @@ def validate_recipe_definition(recipe: RecipeDefinition) -> RecipeDefinition:
     return recipe.model_copy(update={"variables": discovered_vars})
 
 
+_COMPATIBLE_ANCHOR_ROLES: dict[str, frozenset[str]] = {
+    "button": frozenset({"button", "clickable", "link", "menuitem", "tab", "generic"}),
+    "clickable": frozenset({"clickable", "button", "link", "menuitem", "tab", "generic"}),
+    "link": frozenset({"link", "button", "clickable", "menuitem", "tab"}),
+    "switch": frozenset({"switch", "checkbox", "radio", "button"}),
+    "checkbox": frozenset({"checkbox", "switch", "radio"}),
+    "textbox": frozenset({"textbox", "searchbox", "combobox"}),
+    "combobox": frozenset({"combobox", "listbox", "textbox", "button"}),
+}
+
+
 def resolve_anchor_in_snapshot(
     snapshot: SnapshotPayload,
     anchor: RecipeAnchor,
 ) -> tuple[SnapshotElement | None, str, int]:
-    """Deterministically resolve a semantic AX anchor; never guesses when ambiguous or missing."""
+    """Deterministically resolve a semantic AX anchor; falls back to compatible interactive roles if exact role misses."""
     want_role = anchor.role.strip().lower()
     want_name = anchor.name.strip()
     want_sub = anchor.name_contains.strip().lower()
 
-    matches: list[SnapshotElement] = []
-    for el in snapshot.elements:
-        if want_role and el.role.strip().lower() != want_role:
-            continue
-        if want_name and el.name.strip() != want_name:
-            continue
-        if want_sub and want_sub not in el.name.lower():
-            continue
-        matches.append(el)
+    def _collect(allowed_roles: frozenset[str] | None) -> list[SnapshotElement]:
+        found: list[SnapshotElement] = []
+        for el in snapshot.elements:
+            if allowed_roles is not None and el.role.strip().lower() not in allowed_roles:
+                continue
+            if want_name and el.name.strip() != want_name:
+                continue
+            if want_sub and want_sub not in el.name.lower():
+                continue
+            found.append(el)
+        return found
+
+    matches = _collect(frozenset({want_role}) if want_role else None)
+    if not matches and want_role and (want_name or want_sub):
+        compat = _COMPATIBLE_ANCHOR_ROLES.get(want_role)
+        if compat is not None:
+            matches = _collect(compat)
 
     count = len(matches)
     if count == 0:

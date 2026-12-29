@@ -117,13 +117,44 @@ _COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def resolve_mcp_toolset_specs(toolsets: str | Sequence[str] = "all") -> tuple[CommandSpec, ...]:
-    """Resolve `toolsets` ('all', 'core', comma-separated groups, or exact mcp_names) to ordered CommandSpecs."""
-    tokens = (
+def _parse_toolset_tokens(toolsets: str | Sequence[str]) -> list[str]:
+    return (
         [t.strip().lower() for t in toolsets.split(",") if t.strip()]
         if isinstance(toolsets, str)
         else [str(t).strip().lower() for t in toolsets if str(t).strip()]
     )
+
+
+def _valid_toolset_groups() -> list[str]:
+    return ["all", "minimal", *sorted(MCP_TOOLSET_GROUPS)]
+
+
+def _is_minimal_toolset(toolsets: str | Sequence[str]) -> bool:
+    tokens = _parse_toolset_tokens(toolsets)
+    if "minimal" not in tokens:
+        return False
+    if len(tokens) > 1:
+        raise InvalidArgsError(
+            "MCP toolset 'minimal' is a standalone 5-tool aggregated preset and cannot be combined with other toolsets (pass '--toolsets minimal' alone).",
+            details={
+                "conflicting_toolsets": tokens,
+                "valid_groups": _valid_toolset_groups(),
+            },
+        )
+    return True
+
+
+def resolve_mcp_toolset_specs(toolsets: str | Sequence[str] = "all") -> tuple[CommandSpec, ...]:
+    """Resolve `toolsets` ('all', 'core', comma-separated groups, or exact mcp_names) to ordered CommandSpecs."""
+    tokens = _parse_toolset_tokens(toolsets)
+    if "minimal" in tokens:
+        raise InvalidArgsError(
+            "MCP toolset 'minimal' is a standalone 5-tool aggregated preset and cannot be combined with other toolsets (pass '--toolsets minimal' alone).",
+            details={
+                "conflicting_toolsets": tokens,
+                "valid_groups": _valid_toolset_groups(),
+            },
+        )
     if not tokens or "all" in tokens:
         return COMMAND_SPECS
 
@@ -137,21 +168,13 @@ def resolve_mcp_toolset_specs(toolsets: str | Sequence[str] = "all") -> tuple[Co
         else:
             unknown.append(tok)
     if unknown:
-        valid = ", ".join(["all", *sorted(MCP_TOOLSET_GROUPS)])
+        valid_groups = _valid_toolset_groups()
+        valid = ", ".join(valid_groups)
         raise InvalidArgsError(
             f"Unknown MCP toolset(s): {', '.join(unknown)}. Valid groups: {valid} (or exact browser_* tool names).",
-            details={"unknown_toolsets": unknown, "valid_groups": ["all", *sorted(MCP_TOOLSET_GROUPS)]},
+            details={"unknown_toolsets": unknown, "valid_groups": valid_groups},
         )
     return tuple(spec for spec in COMMAND_SPECS if spec.mcp_name in selected)
-
-
-def _is_minimal_toolset(toolsets: str | Sequence[str]) -> bool:
-    tokens = (
-        [t.strip().lower() for t in toolsets.split(",") if t.strip()]
-        if isinstance(toolsets, str)
-        else [str(t).strip().lower() for t in toolsets if str(t).strip()]
-    )
-    return tokens == ["minimal"]
 
 
 def get_tool_definitions(toolsets: str | Sequence[str] = "all") -> list[dict[str, str]]:

@@ -21,8 +21,7 @@ __all__ = [
     "audit_ax_elements_visibility_detailed",
     "bounds_contains_center",
     "bounds_overlap_ratio",
-    "collect_dom_clickable_supplement",
-    "collect_dom_supplement_bundle",
+    "collect_dom_supplement_full",
     "collect_dom_supplement_info",
     "merge_dom_supplement",
 ]
@@ -498,11 +497,29 @@ _DOM_SUPPLEMENT_JS_TEMPLATE = (
     }
   }
 
+  const visualTargets = [];
+  if (document.body) {
+    const visuals = document.body.querySelectorAll('canvas, svg');
+    for (let vi = 0; vi < Math.min(visuals.length, 48) && visualTargets.length < 8; vi++) {
+      const v = visuals[vi];
+      const tag = String(v.tagName || '').toLowerCase();
+      if (tag === 'svg' && v.closest && v.closest('button, a, [role="button"], header, nav')) continue;
+      if (isHiddenTree(v, window)) continue;
+      const vr = clipToAncestors(v.getBoundingClientRect(), v, window);
+      if (!vr || !inVp(vr) || vr.width < (tag === 'canvas' ? 40 : 64) || vr.height < (tag === 'canvas' ? 20 : 24)) continue;
+      if (vr.width >= vw * 0.85 && vr.height >= vh * 0.70) continue;
+      if (!isTopmostInDoc(document, window, v, vr, vw, vh)) continue;
+      const lbl = String(v.getAttribute('aria-label') || v.getAttribute('data-lab-target') || v.id || '').trim().slice(0, 40);
+      visualTargets.push({ kind: tag, x: Math.round(vr.left), y: Math.round(vr.top), w: Math.round(vr.width), h: Math.round(vr.height), label: lbl });
+    }
+  }
+
   return JSON.stringify({
     clickables,
     cards,
     content_sample: textParts.join('\n'),
     overlay_detected: overlayDetected,
+    visual_targets: visualTargets,
   });
 })()
 """
@@ -544,37 +561,25 @@ def _is_in_viewport(bounds: ElementBounds, vp_w: float, vp_h: float) -> bool:
 
 def _parse_dom_box(item: dict[str, Any], *, min_w: float, min_h: float) -> ElementBounds | None:
     try:
-        x, y = float(item["x"]), float(item["y"])
-        w, h = float(item["w"]), float(item["h"])
+        x, y, w, h = float(item["x"]), float(item["y"]), float(item["w"]), float(item["h"])
     except (TypeError, ValueError, KeyError):
         return None
     if w < min_w or h < min_h:
         return None
     return ElementBounds(
-        x=round(x, 1),
-        y=round(y, 1),
-        width=round(w, 1),
-        height=round(h, 1),
-        center_x=round(x + w / 2.0, 1),
-        center_y=round(y + h / 2.0, 1),
+        x=round(x, 1), y=round(y, 1), width=round(w, 1), height=round(h, 1),
+        center_x=round(x + w / 2.0, 1), center_y=round(y + h / 2.0, 1),
     )
 
 
 def _find_duplicate_existing(
-    elements: list[SnapshotElement],
-    cand_bounds: ElementBounds,
-    cand_text: str,
+    elements: list[SnapshotElement], cand_bounds: ElementBounds, cand_text: str,
 ) -> SnapshotElement | None:
     low_txt = cand_text.lower()
     for ex in elements:
-        dist_center = abs(ex.bounds.center_x - cand_bounds.center_x) + abs(
-            ex.bounds.center_y - cand_bounds.center_y
-        )
+        dist_center = abs(ex.bounds.center_x - cand_bounds.center_x) + abs(ex.bounds.center_y - cand_bounds.center_y)
         ov = bounds_overlap_ratio(ex.bounds, cand_bounds)
-        same_size = (
-            abs(ex.bounds.width - cand_bounds.width) <= 6.0
-            and abs(ex.bounds.height - cand_bounds.height) <= 6.0
-        )
+        same_size = abs(ex.bounds.width - cand_bounds.width) <= 6.0 and abs(ex.bounds.height - cand_bounds.height) <= 6.0
         if same_size and ov >= 0.85 and dist_center <= 8.0:
             return ex
         if dist_center <= 16.0 or ov >= 0.65:
@@ -584,21 +589,17 @@ def _find_duplicate_existing(
     return None
 
 
-def _is_duplicate_of_existing(
-    elements: list[SnapshotElement],
-    cand_bounds: ElementBounds,
-    cand_text: str,
-) -> bool:
+def _is_duplicate_of_existing(elements: list[SnapshotElement], cand_bounds: ElementBounds, cand_text: str) -> bool:
     return _find_duplicate_existing(elements, cand_bounds, cand_text) is not None
 
 
-async def collect_dom_supplement_info(
+async def collect_dom_supplement_full(
     session: RawCdpSession,
     *,
     include_offscreen: bool,
     timeout: float = 2.5,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool]:
-    """Read-only isolated-world DOM scan returning `(clickables, cards, content_fp, overlay_detected)`."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool, list[dict[str, Any]]]:
+    """Read-only isolated-world DOM scan returning `(clickables, cards, content_fp, overlay_detected, visual_targets)`."""
     expr = _DOM_SUPPLEMENT_JS_TEMPLATE.replace(
         "__INCLUDE_OFFSCREEN__", "true" if include_offscreen else "false"
     )
@@ -612,34 +613,22 @@ async def collect_dom_supplement_info(
                 sample = str(parsed.get("content_sample") or "").strip()
                 fp = hashlib.sha256(sample.encode("utf-8")).hexdigest()[:12] if sample else ""
                 overlay_detected = bool(parsed.get("overlay_detected"))
-                return clickables, cards, fp, overlay_detected
-    return [], [], "", False
+                visual_targets = [v for v in (parsed.get("visual_targets") or ()) if isinstance(v, dict)]
+                return clickables, cards, fp, overlay_detected, visual_targets
+    return [], [], "", False, []
 
 
-async def collect_dom_supplement_bundle(
+async def collect_dom_supplement_info(
     session: RawCdpSession,
     *,
     include_offscreen: bool,
     timeout: float = 2.5,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Backwards-compatible 3-tuple wrapper returning `(clickables, cards, content_fp)`."""
-    clickables, cards, fp, _ov = await collect_dom_supplement_info(
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool]:
+    """Read-only isolated-world DOM scan returning `(clickables, cards, content_fp, overlay_detected)`."""
+    clickables, cards, fp, overlay_detected, _visuals = await collect_dom_supplement_full(
         session, include_offscreen=include_offscreen, timeout=timeout
     )
-    return clickables, cards, fp
-
-
-async def collect_dom_clickable_supplement(
-    session: RawCdpSession,
-    *,
-    include_offscreen: bool,
-    timeout: float = 2.5,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Backwards-compatible wrapper returning `(clickables, cards)`."""
-    clickables, cards, _fp, _ov = await collect_dom_supplement_info(
-        session, include_offscreen=include_offscreen, timeout=timeout
-    )
-    return clickables, cards
+    return clickables, cards, fp, overlay_detected
 
 
 def _parse_and_sort_cards(dom_cards: list[dict[str, Any]]) -> list[tuple[dict[str, Any], ElementBounds]]:
@@ -763,7 +752,7 @@ def _append_clickable_cards(
             and len(ex.name) >= len(txt) * 0.65
             for ex in elements
         )
-        if covered or _is_duplicate_of_existing(elements, cb, txt):
+        if covered or _find_duplicate_existing(elements, cb, txt) is not None:
             continue
         elements.append(
             SnapshotElement(ref="", role="card", name=txt, bounds=cb, focusable=True)

@@ -114,6 +114,7 @@ class SessionManager:
         self._keep_warm_sessions = bool(keep_warm_sessions)
         self._warm_sessions: dict[str, _WarmSessionEntry] = {}
         self._warm_locks: dict[str, asyncio.Lock] = {}
+        self._stores: dict[str, ProfileStateStore] = {}
         self._probe_ports: tuple[int, ...] = tuple(int(p) for p in probe_ports if int(p) > 0)
         self._command_timeout = float(command_timeout)
 
@@ -125,12 +126,17 @@ class SessionManager:
         return lock
 
     def make_store(self, profile: str) -> ProfileStateStore:
+        cached = self._stores.get(profile)
+        if cached is not None:
+            return cached
         self._paths.ensure_profile_dirs(profile)
-        return ProfileStateStore(
+        store = ProfileStateStore(
             self._paths.state_db_path(profile),
             profile=profile,
             clock=self._clock,
         )
+        self._stores[profile] = store
+        return store
 
     def make_session(self, cdp_http: str) -> RawCdpSession:
         return RawCdpSession(

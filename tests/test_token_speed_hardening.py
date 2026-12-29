@@ -255,7 +255,7 @@ def test_compact_output_slims_payloads_and_preserves_all_safety_signals(
             "current_page": {"url": "https://example.invalid/after"},
         },
         "meta": {
-            "dialogs_handled": [{"type": "confirm", "message": "Sure?", "action": "accept"}],
+            "dialogs_handled": [{"type": "confirm", "message": "Sure?", "policy_applied": "accept"}],
             "new_tabs_opened": ["TAB-99"],
             "main_world_fallback": True,
         },
