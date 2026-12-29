@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 MINIMAL_TOOL_CATALOG: tuple[dict[str, str], ...] = (
     {
         "name": "browser_session",
-        "description": "Manage browser lifecycle & tabs: start, status, stop, tabs, select_tab, close_tab, navigate.",
+        "description": "Manage browser lifecycle, profiles, multi-window Spaces & tabs: start, status, profiles, space_start, spaces, space_finish, stop, tabs, select_tab, close_tab, navigate.",
     },
     {
         "name": "browser_perceive",
@@ -57,8 +57,31 @@ def _err_reply(command: str, profile: str, exc: InvalidArgsError, *, compact: bo
     return format_compact_response(payload) if compact else payload
 
 
+async def _dispatch_space_session(svc: BrowserService, action: str, kw: dict[str, Any]) -> Any:
+    prof, port = kw["profile"], kw["port"]
+    if action == "profiles":
+        return await svc.profiles()
+    if action == "spaces":
+        return await svc.spaces(profile=prof)
+    if not kw["space"]:
+        raise InvalidArgsError(f"{action} requires space.")
+    if action == "space_start":
+        return await svc.space_start(
+            name=kw["space"],
+            profile=prof,
+            url=kw["url"],
+            port=port,
+            attach_only=bool(kw["attach_only"]),
+            managed_only=bool(kw["managed_only"]),
+            overlay=kw["overlay"],
+        )
+    return await svc.space_finish(name=kw["space"], profile=prof, keep=bool(kw["keep"]))
+
+
 async def _dispatch_session(svc: BrowserService, action: str, kw: dict[str, Any]) -> Any:
     prof, port, tid = kw["profile"], kw["port"], kw["target_id"]
+    if action in {"profiles", "space_start", "spaces", "space_finish"}:
+        return await _dispatch_space_session(svc, action, kw)
     if action == "start":
         return await svc.start(
             url=kw["url"],
@@ -245,9 +268,11 @@ def register_minimal_mcp_tools(
 
     @mcp.tool(name="browser_session")
     async def browser_session(
-        action: Annotated[Literal["start", "status", "stop", "tabs", "select_tab", "close_tab", "navigate"], Field(description="Lifecycle op")],
+        action: Annotated[Literal["start", "status", "profiles", "space_start", "spaces", "space_finish", "stop", "tabs", "select_tab", "close_tab", "navigate"], Field(description="Lifecycle op")],
         url: Annotated[str | None, Field(description="URL for start/navigate")] = None,
         target_id: Annotated[str | None, Field(description="Tab ID")] = None,
+        space: Annotated[str | None, Field(description="Isolated Space name")] = None,
+        keep: Annotated[bool, Field(description="Keep Space tabs on finish")] = False,
         managed_only: Annotated[bool, Field(description="Launch isolated managed browser")] = False,
         attach_only: Annotated[bool, Field(description="Attach existing CDP only")] = False,
         overlay: Annotated[bool | None, Field(description="Toggle OS overlay")] = None,
@@ -256,7 +281,7 @@ def register_minimal_mcp_tools(
         profile: Annotated[str, Field(description="Profile name")] = "default",
         compact: Annotated[bool, Field(description="Return compact text")] = True,
     ) -> Any:
-        """Manage browser lifecycle & tabs: start, status, stop, tabs, select_tab, close_tab, navigate."""
+        """Manage browser lifecycle, profiles, multi-window Spaces & tabs: start, status, profiles, space_start, spaces, space_finish, stop, tabs, select_tab, close_tab, navigate."""
         try:
             resp = await _dispatch_session(svc, action, locals())
             return _format_mcp_reply(resp, compact=compact)

@@ -34,6 +34,7 @@ class OverlayBackend(Protocol):
         profile: str,
         cdp_port: int,
         target_pids: list[int],
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 4.0,
     ) -> dict[str, Any]: ...
@@ -97,24 +98,28 @@ class OverlayManager:
         profile: str = "default",
         cdp_port: int,
         target_pids: list[int],
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 4.0,
     ) -> dict[str, Any]:
         with acquire_overlay_start_lock(self._paths, profile, timeout=max(4.0, float(wait_timeout) + 2.0)):
             existing = ping_overlay_udp(self._paths, profile, timeout=0.4)
             if existing is not None:
-                if target_pids:
-                    self.notify_target(profile, target_pids)
+                if target_pids or int(target_hwnd or 0) > 0:
+                    self.notify_target(profile, target_pids, hwnd=int(target_hwnd or 0) or None)
                 return {**existing, "started_new": False}
 
-            return self._backend.launch(
-                paths=self._paths,
-                profile=profile,
-                cdp_port=cdp_port,
-                target_pids=target_pids,
-                auto_takeover_on_click=auto_takeover_on_click,
-                wait_timeout=wait_timeout,
-            )
+            launch_kwargs: dict[str, Any] = {
+                "paths": self._paths,
+                "profile": profile,
+                "cdp_port": cdp_port,
+                "target_pids": target_pids,
+                "auto_takeover_on_click": auto_takeover_on_click,
+                "wait_timeout": wait_timeout,
+            }
+            if int(target_hwnd or 0) > 0:
+                launch_kwargs["target_hwnd"] = int(target_hwnd)
+            return self._backend.launch(**launch_kwargs)
 
     def stop(self, profile: str = "default") -> dict[str, Any]:
         return stop_overlay_udp(self._paths, profile)
@@ -184,6 +189,9 @@ class OverlayManager:
             },
         )
 
-    def notify_target(self, profile: str, pids: list[int]) -> bool:
+    def notify_target(self, profile: str, pids: list[int], *, hwnd: int | None = None) -> bool:
         clean = [int(p) for p in pids if int(p) > 0]
-        return self._emit(profile, "target", {"pids": clean})
+        payload: dict[str, Any] = {"pids": clean}
+        if hwnd is not None and int(hwnd) > 0:
+            payload["hwnd"] = int(hwnd)
+        return self._emit(profile, "target", payload)

@@ -603,38 +603,41 @@ async def execute_session_status(
     from contextlib import suppress
 
     from .models import ViewportMetrics
+    from .profile_inventory import build_stopped_resume_hint, inspect_profile_persistence
     from .session_manager import _normalize_cdp_http
 
     store = mgr.make_store(profile)
     state = store.load_state()
+    persistence = inspect_profile_persistence(mgr._paths, profile)
     explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
     target_http = explicit_http or state.cdp_http
     target_port = explicit_port or state.cdp_port
     suppressed, supp_rem = store.is_suppressed_now()
 
     if not target_http or target_port <= 0 or not await mgr._is_cdp_reachable(target_http):
-        return (
-            {
-                "running": False,
-                "cdp_http": target_http,
-                "cdp_port": target_port,
-                "ownership": state.ownership,
-                "visibility": "unknown",
-                "target_id": state.active_target_id,
-                "url": "",
-                "title": "",
-                "viewport": ViewportMetrics().model_dump(),
-                "page_tab_count": 0,
-                "window_count": 0,
-                "suppressed": suppressed,
-                "suppression_remaining_seconds": supp_rem,
-                "control_status": state.control_status,
-                "control_reason": state.control_reason,
-                "pacing": state.pacing.model_dump(),
-            },
-            "unknown",
-            state.ownership,
-        )
+        stopped_payload: dict[str, Any] = {
+            "running": False,
+            "cdp_http": target_http,
+            "cdp_port": target_port,
+            "ownership": state.ownership,
+            "visibility": "unknown",
+            "target_id": state.active_target_id,
+            "url": "",
+            "title": "",
+            "viewport": ViewportMetrics().model_dump(),
+            "page_tab_count": 0,
+            "window_count": 0,
+            "suppressed": suppressed,
+            "suppression_remaining_seconds": supp_rem,
+            "control_status": state.control_status,
+            "control_reason": state.control_reason,
+            "pacing": state.pacing.model_dump(),
+            **persistence,
+        }
+        hint = build_stopped_resume_hint(persistence, profile=profile)
+        if hint:
+            stopped_payload["resume_hint"] = hint
+        return stopped_payload, "unknown", state.ownership
 
     ownership: OwnershipMode = (
         state.ownership
@@ -698,6 +701,7 @@ async def execute_session_status(
         "control_status": state.control_status,
         "control_reason": state.control_reason,
         "pacing": state.pacing.model_dump(),
+        **persistence,
     }
     return data, visibility, ownership
 

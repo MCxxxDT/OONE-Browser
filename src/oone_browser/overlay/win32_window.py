@@ -157,8 +157,12 @@ def pick_active_browser_hwnd(
     user32: Any,
     target_pids: set[int],
     current_hwnd: int,
+    *,
+    pinned_hwnd: int = 0,
 ) -> int:
-    """Select the best visible/foreground primary browser HWND across multi-window sessions."""
+    """Select the best visible/foreground primary browser HWND (or strictly track `pinned_hwnd` for Spaces)."""
+    if pinned_hwnd > 0:
+        return int(pinned_hwnd) if user32.IsWindow(pinned_hwnd) else 0
     from ..platform.windows import enum_win32_primary_browser_hwnds
 
     ok, hwnds = enum_win32_primary_browser_hwnds(target_pids)

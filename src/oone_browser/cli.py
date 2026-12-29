@@ -21,7 +21,7 @@ from .command_registry import (
 from .compact_output import format_compact_response, is_compact_output_enabled
 from .daemon_client import build_error_envelope_dict, try_daemon_forward_sync
 from .errors import EXIT_CODE_BY_ERROR, ErrorCode, InvalidArgsError, OoneBrowserError
-from .paths import BrowserPaths
+from .paths import BrowserPaths, make_space_profile_name
 
 if TYPE_CHECKING:
     from .models import CommandResponse
@@ -55,6 +55,7 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
     d_pause = argparse.SUPPRESS if suppress_defaults else "wait"
     d_pwait = argparse.SUPPRESS if suppress_defaults else 600.0
     parser.add_argument("--profile", default=d_prof, help="Logical profile name (default: default)")
+    parser.add_argument("--space", default=d_none, help="Isolated window Space name on the host browser (e.g. boss, pdd)")
     parser.add_argument("--port", type=int, default=d_none, help="Explicit local CDP port (e.g. 9222)")
     parser.add_argument("--cdp-http", default=d_none, help="Explicit local CDP HTTP endpoint")
     parser.add_argument("--data-dir", default=d_none, help="Override runtime data root directory")
@@ -168,6 +169,23 @@ def build_parser() -> argparse.ArgumentParser:
             )
             for arg_spec in spec.cli_args:
                 arg_spec.register(sub_p)
+
+    p_space = sub.add_parser(
+        "space",
+        parents=[sub_common],
+        help="Manage isolated multi-window Spaces on one shared browser (start, list, finish)",
+    )
+    space_sub = p_space.add_subparsers(dest="space_action", required=True)
+    for spec in COMMAND_SPECS:
+        if len(spec.cli_path) == 2 and spec.cli_path[0] == "space":
+            sub_p = space_sub.add_parser(
+                spec.cli_path[1],
+                parents=[sub_common],
+                help=spec.cli_help or spec.description,
+            )
+            for arg_spec in spec.cli_args:
+                arg_spec.register(sub_p)
+    space_sub.add_parser("list", parents=[sub_common], help="List active Spaces on the host profile")
 
     # 4. CLI-only lifecycle / streaming commands (`daemon`, `watch`, `mcp`).
     p_daemon = sub.add_parser("daemon", parents=[sub_common], help="Manage per-profile local background daemon")
@@ -356,6 +374,8 @@ def _exit_code_for_response(resp: CommandResponse) -> int:
 
 def _resolve_cli_spec_path(args: argparse.Namespace) -> tuple[str, ...]:
     cmd = str(args.command)
+    if cmd == "start" and getattr(args, "space", None):
+        return ("space", "start")
     if cmd == "tab" and str(getattr(args, "target_id", "") or "").lower() == "close":
         return ("tab", "close")
     if cmd == "overlay":
@@ -364,7 +384,22 @@ def _resolve_cli_spec_path(args: argparse.Namespace) -> tuple[str, ...]:
         return ("recipe", str(args.recipe_action))
     if cmd == "state":
         return ("state", str(args.state_action))
+    if cmd == "space":
+        act = str(args.space_action)
+        return ("spaces",) if act == "list" else ("space", act)
     return (cmd,)
+
+
+def _normalize_space_args(args: argparse.Namespace) -> None:
+    space = getattr(args, "space", None)
+    if not space:
+        return
+    cmd = str(getattr(args, "command", ""))
+    if cmd == "start":
+        args.name = str(space)
+        return
+    if cmd not in {"profiles", "spaces", "space", "mcp"}:
+        args.profile = make_space_profile_name(str(args.profile), str(space))
 
 
 def _apply_custom_cli_params(
@@ -634,6 +669,7 @@ async def execute_cli_args(
     parser = build_parser()
     try:
         args = parser.parse_args(list(argv))
+        _normalize_space_args(args)
     except InvalidArgsError as exc:
         return _error_response("cli", "default", exc)
     return await _execute_parsed_args(args, service=service, stdin_text=stdin_text, ndjson_writer=ndjson_writer)
@@ -673,6 +709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         args = build_parser().parse_args(raw_argv)
+        _normalize_space_args(args)
     except InvalidArgsError as exc:
         err_dict, code = build_error_envelope_dict(
             "cli",

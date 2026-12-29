@@ -160,10 +160,104 @@ class SessionServiceMixin:
         port: int | None = None,
     ) -> CommandResponse:
         async def _op():
+            from ..paths import split_space_profile_name
+            from ..space_manager import collect_space_target_ids, get_space_record
+
             data, vis, own = await self._sessions.list_tabs(profile=profile, cdp_http=cdp_http, port=port)
+            _, space_name = split_space_profile_name(profile)
+            rec = get_space_record(self._paths, profile) if space_name else None
+            if rec and isinstance(data.get("tabs"), list):
+                win_id = rec.get("window_id")
+                cdp_h = str(rec.get("cdp_http") or "")
+                cdp_p = int(rec.get("cdp_port") or 0)
+                if cdp_h and cdp_p > 0:
+                    async with self._sessions.browser_session(profile=profile, cdp_http=cdp_h, cdp_port=cdp_p) as sess:
+                        allowed = await collect_space_target_ids(
+                            sess, window_id=win_id, recorded_target_ids=list(rec.get("target_ids") or ())
+                        )
+                    allowed_ids = {str(p.get("targetId") or "") for p in allowed}
+                    if allowed_ids:
+                        filtered = [t for t in data["tabs"] if str(t.get("target_id") or "") in allowed_ids]
+                        data["tabs"] = filtered
+                        data["count"] = len(filtered)
+                data["space"] = space_name
+                data["window_id"] = win_id
             return data, vis, own, 0.0, None
 
         return await self._run_command(command="tabs", profile=profile, use_lock=False, fn=_op)
+
+    async def profiles(self: Any, *, profile: str = "default") -> CommandResponse:
+        """Pure read-only inventory of local profiles, live ports, persistent login state, and active spaces."""
+        async def _op():
+            from ..profile_inventory import list_local_profiles
+
+            data = await asyncio.to_thread(
+                list_local_profiles, self._paths, listening_pids_fn=self._listening_pids_fn
+            )
+            return data, "unknown", "none", 0.0, None
+
+        return await self._run_command(command="profiles", profile=profile, use_lock=False, fn=_op)
+
+    async def space_start(
+        self: Any,
+        name: str,
+        *,
+        profile: str = "default",
+        url: str | None = None,
+        cdp_http: str | None = None,
+        port: int | None = None,
+        attach_only: bool = False,
+        managed_only: bool = False,
+        browser_exe: str | None = None,
+        wait_timeout: float = 10.0,
+        overlay: bool | None = None,
+    ) -> CommandResponse:
+        """Create or reuse an isolated browser window Space on one shared Chrome instance."""
+        async def _op():
+            from ..space_manager import start_or_reuse_space
+
+            data = await start_or_reuse_space(
+                self,
+                name=name,
+                host_profile=profile,
+                url=url,
+                cdp_http=cdp_http,
+                port=port,
+                attach_only=attach_only,
+                managed_only=managed_only,
+                browser_exe=browser_exe,
+                wait_timeout=wait_timeout,
+                overlay=overlay,
+            )
+            return data, "visible_foreground", "external", 0.0, None
+
+        return await self._run_command(command="space_start", profile=profile, use_lock=False, fn=_op)
+
+    async def spaces(self: Any, *, profile: str = "default") -> CommandResponse:
+        """List active multi-window Spaces under the host profile."""
+        async def _op():
+            from ..space_manager import list_spaces
+
+            data = await list_spaces(self, host_profile=profile)
+            return data, "unknown", "none", 0.0, None
+
+        return await self._run_command(command="spaces", profile=profile, use_lock=False, fn=_op)
+
+    async def space_finish(
+        self: Any,
+        name: str,
+        *,
+        profile: str = "default",
+        keep: bool = False,
+    ) -> CommandResponse:
+        """Close only this Space's window/tabs (unless keep=True) and stop its overlay."""
+        async def _op():
+            from ..space_manager import finish_space
+
+            data = await finish_space(self, name=name, host_profile=profile, keep=keep)
+            return data, "unknown", "none", 0.0, None
+
+        return await self._run_command(command="space_finish", profile=profile, use_lock=False, fn=_op)
 
     async def select_tab(
         self: Any,

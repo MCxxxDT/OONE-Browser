@@ -90,12 +90,18 @@ class ControlServiceMixin:
                 target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
                 if not target_pids:
                     return
-                self._overlay.start(
-                    profile=profile,
-                    cdp_port=cdp_port_val,
-                    target_pids=target_pids,
-                    wait_timeout=2.5,
-                )
+                from ..space_manager import get_space_pinned_hwnd
+
+                pinned = get_space_pinned_hwnd(self._paths, profile)
+                start_kw: dict[str, Any] = {
+                    "profile": profile,
+                    "cdp_port": cdp_port_val,
+                    "target_pids": target_pids,
+                    "wait_timeout": 2.5,
+                }
+                if pinned > 0:
+                    start_kw["target_hwnd"] = pinned
+                self._overlay.start(**start_kw)
 
         with suppress(OoneBrowserError, OSError, RuntimeError, ValueError, TypeError):
             await asyncio.to_thread(_revive_under_lock)
@@ -315,13 +321,18 @@ class ControlServiceMixin:
             )
             cdp_port_val = int(st_data.get("cdp_port") or 0)
             target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
-            ov = await asyncio.to_thread(
-                self._overlay.start,
-                profile=profile,
-                cdp_port=cdp_port_val,
-                target_pids=target_pids,
-                auto_takeover_on_click=auto_takeover_on_click,
-            )
+            from ..space_manager import get_space_pinned_hwnd
+
+            pinned = get_space_pinned_hwnd(self._paths, profile)
+            ov_kw: dict[str, Any] = {
+                "profile": profile,
+                "cdp_port": cdp_port_val,
+                "target_pids": target_pids,
+                "auto_takeover_on_click": auto_takeover_on_click,
+            }
+            if pinned > 0:
+                ov_kw["target_hwnd"] = pinned
+            ov = await asyncio.to_thread(self._overlay.start, **ov_kw)
             self._push_overlay_viewport(profile, st_data.get("viewport"))
             return ov, vis, own, 0.0, None
 

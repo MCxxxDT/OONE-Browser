@@ -10,6 +10,7 @@ from .errors import InvalidArgsError
 
 _INVALID_SEGMENT_CHARS = frozenset('<>:"/\\|?*\x00')
 ENV_DATA_DIR = "OONE_BROWSER_DATA_DIR"
+SPACE_PROFILE_SEP = "__space__"
 
 
 def validate_profile_name(profile: str) -> str:
@@ -25,6 +26,26 @@ def validate_profile_name(profile: str) -> str:
     if any(ord(ch) < 32 or ch in _INVALID_SEGMENT_CHARS for ch in profile):
         raise InvalidArgsError(f"profile contains forbidden path characters: {profile!r}")
     return profile
+
+
+def make_space_profile_name(host_profile: str, space: str) -> str:
+    """Build the isolated per-space runtime profile key `<host_profile>__space__<space>`."""
+    safe_host = validate_profile_name(host_profile)
+    safe_space = validate_profile_name(space)
+    if SPACE_PROFILE_SEP in safe_host:
+        safe_host = safe_host.split(SPACE_PROFILE_SEP, 1)[0]
+    if SPACE_PROFILE_SEP in safe_space:
+        raise InvalidArgsError(f"space name must not contain '{SPACE_PROFILE_SEP}': {space!r}")
+    return f"{safe_host}{SPACE_PROFILE_SEP}{safe_space}"
+
+
+def split_space_profile_name(profile: str) -> tuple[str, str | None]:
+    """Return `(host_profile, space_name)` or `(profile, None)` for regular profiles."""
+    if SPACE_PROFILE_SEP in profile:
+        host, space = profile.split(SPACE_PROFILE_SEP, 1)
+        if host and space:
+            return host, space
+    return profile, None
 
 
 def default_data_root() -> Path:
@@ -110,6 +131,14 @@ class BrowserPaths:
 
     def overlay_disabled_flag_path(self, profile: str = "default") -> Path:
         return self.profile_dir(profile) / ".overlay_disabled"
+
+    def spaces_meta_path(self, profile: str = "default") -> Path:
+        host, _ = split_space_profile_name(profile)
+        return self.profile_dir(host) / "spaces.json"
+
+    def spaces_lock_path(self, profile: str = "default") -> Path:
+        host, _ = split_space_profile_name(profile)
+        return self.profile_dir(host) / "spaces.lock"
 
     @property
     def bin_dir(self) -> Path:

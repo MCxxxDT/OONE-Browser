@@ -57,6 +57,7 @@ MCP_TOOLSET_GROUPS: dict[str, frozenset[str]] = {
         "browser_resume",
         "browser_await_resume",
     }),
+    "spaces": frozenset({"browser_profiles", "browser_space_start", "browser_spaces", "browser_space_finish"}),
     "files": frozenset({"browser_upload", "browser_downloads", "browser_logs"}),
     "control": frozenset({"browser_show", "browser_pause", "browser_resume", "browser_abort", "browser_await_resume"}),
     "overlay": frozenset({"browser_overlay_start", "browser_overlay_status", "browser_overlay_stop"}),
@@ -76,6 +77,8 @@ MCP_TOOLSET_GROUPS: dict[str, frozenset[str]] = {
 
 _COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
     "profile": "Profile name (default: 'default').",
+    "name": "Target name (Space or recipe name).",
+    "keep": "Keep Space tabs open when finishing (default: false).",
     "port": "Local CDP port (e.g. 9222).",
     "target_id": "Optional explicit tab target_id from browser_tabs.",
     "dwell_ms": "Optional dwell milliseconds after moving cursor onto target (0-3000).",

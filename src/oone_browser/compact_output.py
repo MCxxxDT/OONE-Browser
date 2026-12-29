@@ -219,14 +219,78 @@ def _fmt_start(data: dict[str, Any], meta: dict[str, Any], elapsed_ms: int) -> l
 
 
 def _fmt_status(data: dict[str, Any], meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    running = bool(data.get("running", data.get("connected", False)))
+    ctrl = f" control={data['control_status']}" if data.get("control_status") not in {None, "", "running"} else ""
+    if not running:
+        pers = bool(data.get("has_persistent_profile"))
+        login = bool(data.get("has_saved_login_state"))
+        resume = bool(data.get("can_resume_managed"))
+        last = f" last_used={data['last_used_at_utc']}" if data.get("last_used_at_utc") else ""
+        spaces = data.get("active_spaces") or []
+        sp_s = f" spaces={','.join(str(s) for s in spaces)}" if spaces else ""
+        lines = [
+            f"OK status running=False persistent_profile={pers} saved_login={login} "
+            f"can_resume_managed={resume}{ctrl}{sp_s}{last}"
+        ]
+        if data.get("resume_hint"):
+            lines.append(f"[HINT] {data['resume_hint']}")
+        return lines
     vp = data.get("viewport") if isinstance(data.get("viewport"), dict) else {}
     vp_s = f" vp={_fmt_num(vp.get('width', 0))}x{_fmt_num(vp.get('height', 0))}" if vp else ""
-    ctrl = f" control={data['control_status']}" if data.get("control_status") not in {None, "", "running"} else ""
+    spaces = data.get("active_spaces") or []
+    sp_s = f" spaces={','.join(str(s) for s in spaces)}" if spaces else ""
     return [
-        f"OK status connected={data.get('connected', True)} {meta.get('ownership', '')} "
-        f"port={data.get('cdp_port', '')} tab={data.get('target_id', '')} vis={meta.get('visibility', '')} "
-        f"tabs={meta.get('page_tab_count', 0)}{vp_s}{ctrl}",
+        f"OK status running=True {data.get('ownership', meta.get('ownership', ''))} "
+        f"port={data.get('cdp_port', '')} tab={data.get('target_id', '')} "
+        f"vis={data.get('visibility', meta.get('visibility', ''))} "
+        f"tabs={data.get('page_tab_count', meta.get('page_tab_count', 0))}{vp_s}{ctrl}{sp_s}",
         f"  {data.get('title', '')} | {data.get('url', '')}",
+    ]
+
+
+def _fmt_profiles(data: dict[str, Any], _meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    profs = data.get("profiles") if isinstance(data.get("profiles"), list) else []
+    lines = [f"OK profiles ({len(profs)}) root={data.get('data_dir', '')}"]
+    for p in profs:
+        if not isinstance(p, dict):
+            continue
+        state = f"RUN({p.get('ownership', '')}:{p.get('cdp_port', 0)})" if p.get("running") else "STOP"
+        login = "login=saved" if p.get("has_saved_login_state") else ("profile=init" if p.get("has_persistent_profile") else "empty")
+        ctrl = f" [{p['control_status']}]" if p.get("control_status") not in {None, "", "running"} else ""
+        sp = p.get("active_spaces") or []
+        sp_s = f" spaces={','.join(str(s) for s in sp)}" if sp else ""
+        lines.append(f"  {p.get('profile', '')} | {state} | {login}{ctrl}{sp_s}")
+    return lines
+
+
+def _fmt_space_start(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    ov = data.get("overlay") if isinstance(data.get("overlay"), dict) else {}
+    ov_s = f" overlay={ov.get('running')}" if ov else ""
+    return [
+        f"OK space_start space={data.get('space', '')} port={data.get('cdp_port', '')} "
+        f"win={data.get('window_id', '')} hwnd={data.get('pinned_hwnd', 0)} "
+        f"tab={data.get('target_id', '')} reused={data.get('reused_existing', False)}{ov_s} {elapsed_ms}ms"
+    ]
+
+
+def _fmt_spaces(data: dict[str, Any], _meta: dict[str, Any], _elapsed_ms: int) -> list[str]:
+    items = data.get("spaces") if isinstance(data.get("spaces"), list) else []
+    lines = [f"OK spaces ({len(items)}) host={data.get('host_profile', '')}"]
+    for s in items:
+        if not isinstance(s, dict):
+            continue
+        lines.append(
+            f"  {s.get('space', '')} | port={s.get('cdp_port', 0)} win={s.get('window_id', '')} "
+            f"hwnd={s.get('pinned_hwnd', 0)} tabs={s.get('tab_count', 0)} "
+            f"ctrl={s.get('control_status', 'running')} ov={s.get('overlay_running', False)}"
+        )
+    return lines
+
+
+def _fmt_space_finish(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    return [
+        f"OK space_finish space={data.get('space', '')} kept={data.get('kept', False)} "
+        f"closed_tabs={data.get('closed_count', 0)} host_untouched=True {elapsed_ms}ms"
     ]
 
 
@@ -321,6 +385,10 @@ def _fmt_batch(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> 
 _COMMAND_FORMATTERS = {
     "start": _fmt_start,
     "status": _fmt_status,
+    "profiles": _fmt_profiles,
+    "space_start": _fmt_space_start,
+    "spaces": _fmt_spaces,
+    "space_finish": _fmt_space_finish,
     "tabs": _fmt_tabs,
     "stop": _fmt_stop,
     "screenshot": _fmt_screenshot,

@@ -69,6 +69,7 @@ class WindowsOverlayApp:
         cdp_port: int,
         target_pids: list[int],
         token: str,
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         exclude_from_capture: bool = False,
     ) -> None:
@@ -76,6 +77,7 @@ class WindowsOverlayApp:
         self._profile = profile
         self._cdp_port = int(cdp_port)
         self._target_pids: set[int] = {int(p) for p in target_pids if int(p) > 0}
+        self._pinned_hwnd: int = max(0, int(target_hwnd or 0))
         self._token = token
         self._auto_takeover_on_click = bool(auto_takeover_on_click)
         self._exclude_from_capture = bool(exclude_from_capture)
@@ -182,6 +184,12 @@ class WindowsOverlayApp:
                 self._redraw_pill()
 
     def _find_target_chrome_hwnd(self) -> int:
+        if self._pinned_hwnd > 0:
+            picked = _pick_active_browser_hwnd_win32(
+                self._api.user32, self._target_pids, self._target_hwnd, pinned_hwnd=self._pinned_hwnd
+            )
+            self._target_hwnd = picked
+            return picked
         cur = self._target_hwnd
         if (
             cur
@@ -404,17 +412,12 @@ class WindowsOverlayApp:
         reply = {
             "ok": True,
             "state": {
-                "backend": "windows_win32",
-                "control_status": self._control_status,
-                "target_visible": self._target_visible,
-                "overlay_shown": self._overlay_shown,
-                "lease_active": self._lease.is_active(now),
-                "lease_waiting": self._lease.is_waiting(now),
-                "target_hwnd": self._target_hwnd,
-                "click_to_takeover": bool(self._mouse_hook),
-                "capture_excluded": bool(self._capture_excluded_applied),
-                "double_esc_takeover": True,
-                "cursor_visible": self._cursor_visible,
+                "backend": "windows_win32", "control_status": self._control_status,
+                "target_visible": self._target_visible, "overlay_shown": self._overlay_shown,
+                "lease_active": self._lease.is_active(now), "lease_waiting": self._lease.is_waiting(now),
+                "target_hwnd": self._target_hwnd, "pinned_hwnd": self._pinned_hwnd,
+                "click_to_takeover": bool(self._mouse_hook), "capture_excluded": bool(self._capture_excluded_applied),
+                "double_esc_takeover": True, "cursor_visible": self._cursor_visible,
                 "action_label": self._action_label,
             },
         }
@@ -468,6 +471,8 @@ class WindowsOverlayApp:
             return self._apply_udp_control(str(msg.get("status") or ""))
         if kind == "target" and isinstance(msg.get("pids"), list):
             self._target_pids = {int(p) for p in msg["pids"] if int(p) > 0}
+            if msg.get("hwnd") is not None:
+                self._pinned_hwnd = max(0, int(msg["hwnd"] or 0))
             self._target_hwnd = 0
         return False, False
 
@@ -655,7 +660,8 @@ class WindowsOverlayApp:
             self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
             self._api.user32.ShowWindow(self._pill_hwnd, _SW_HIDE)
         if self._tick_count % 10 == 0:
-            if self._target_pids and not any(_is_pid_alive_win32(p) for p in self._target_pids):
+            pinned_dead = self._pinned_hwnd > 0 and not self._api.user32.IsWindow(self._pinned_hwnd)
+            if pinned_dead or (self._target_pids and not any(_is_pid_alive_win32(p) for p in self._target_pids)):
                 self._missing_ticks += 1
                 if self._missing_ticks >= 3:
                     self._request_exit()
@@ -673,15 +679,12 @@ class WindowsOverlayApp:
         cls_pill = f"OoneOverlayPill_{os.getpid()}"
 
         for cls_name, wndproc_cb, cursor_id in (
-            (cls_glow, self._glow_wndproc_cb, 32512),
-            (cls_pill, self._pill_wndproc_cb, 32649),
+            (cls_glow, self._glow_wndproc_cb, 32512), (cls_pill, self._pill_wndproc_cb, 32649),
         ):
-            wc = _WNDCLASSEXW()
-            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
-            wc.lpfnWndProc = wndproc_cb
-            wc.hInstance = hinst
-            wc.hCursor = self._api.user32.LoadCursorW(None, ctypes.c_void_p(cursor_id))
-            wc.lpszClassName = cls_name
+            wc = _WNDCLASSEXW(
+                cbSize=ctypes.sizeof(_WNDCLASSEXW), lpfnWndProc=wndproc_cb, hInstance=hinst,
+                hCursor=self._api.user32.LoadCursorW(None, ctypes.c_void_p(cursor_id)), lpszClassName=cls_name,
+            )
             self._api.user32.RegisterClassExW(ctypes.byref(wc))
 
         self._glow_hwnd = int(
@@ -773,20 +776,16 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--cdp-port", type=int, default=0)
     parser.add_argument("--target-pids", default="")
+    parser.add_argument("--target-hwnd", type=int, default=0)
     parser.add_argument("--token", default=None)
     parser.add_argument("--no-click-takeover", action="store_true")
     parser.add_argument("--exclude-capture", action="store_true")
     parser.add_argument("--allow-capture", action="store_true")
     args = parser.parse_args(argv)
-
     pids = [int(p.strip()) for p in str(args.target_pids).split(",") if p.strip().isdigit()]
-    paths = BrowserPaths(data_dir=args.data_dir)
     app = WindowsOverlayApp(
-        paths=paths,
-        profile=args.profile,
-        cdp_port=args.cdp_port,
-        target_pids=pids,
-        token=str(args.token or secrets.token_hex(24)),
+        paths=BrowserPaths(data_dir=args.data_dir), profile=args.profile, cdp_port=args.cdp_port,
+        target_pids=pids, token=str(args.token or secrets.token_hex(24)), target_hwnd=int(args.target_hwnd or 0),
         auto_takeover_on_click=not bool(args.no_click_takeover),
         exclude_from_capture=bool(args.exclude_capture) and not bool(args.allow_capture),
     )

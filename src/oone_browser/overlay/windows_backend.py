@@ -38,6 +38,7 @@ class WindowsWin32OverlayBackend:
         profile: str,
         cdp_port: int,
         target_pids: list[int],
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 4.0,
     ) -> dict[str, Any]:
@@ -57,6 +58,8 @@ class WindowsWin32OverlayBackend:
             "--target-pids",
             ",".join(str(int(p)) for p in target_pids if int(p) > 0),
         ]
+        if int(target_hwnd or 0) > 0:
+            cmd.extend(["--target-hwnd", str(int(target_hwnd))])
         if not auto_takeover_on_click:
             cmd.append("--no-click-takeover")
         if is_overlay_capture_excluded():

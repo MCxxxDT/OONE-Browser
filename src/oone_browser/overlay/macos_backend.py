@@ -105,9 +105,11 @@ class MacOSAppKitOverlayBackend:
         profile: str,
         cdp_port: int,
         target_pids: list[int],
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 4.0,
     ) -> dict[str, Any]:
+        _ = target_hwnd
         binary = self.ensure_compiled(paths)
         if binary is None:
             compile_err = getattr(self, "_last_compile_error", "")

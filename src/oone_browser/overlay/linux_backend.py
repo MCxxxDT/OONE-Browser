@@ -30,10 +30,11 @@ class LinuxNoopOverlayBackend:
         profile: str,
         cdp_port: int,
         target_pids: list[int],
+        target_hwnd: int = 0,
         auto_takeover_on_click: bool = True,
         wait_timeout: float = 3.0,
     ) -> dict[str, Any]:
-        _ = (paths, profile, cdp_port, target_pids, auto_takeover_on_click, wait_timeout)
+        _ = (paths, profile, cdp_port, target_pids, target_hwnd, auto_takeover_on_click, wait_timeout)
         return {
             "running": False,
             "started_new": False,
