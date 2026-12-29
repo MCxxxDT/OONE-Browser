@@ -34,6 +34,9 @@ from .pacing import gauss_delay
 from .transport import RawCdpSession
 
 
+_IME_PROCESS_CODES: tuple[str, ...] = ("KeyN", "KeyI", "KeyH", "KeyA", "KeyO", "KeyE", "KeyS", "Space")
+
+
 def _mouse_payload(
     ev_type: str,
     x: float,
@@ -225,7 +228,7 @@ class HumanInput:
         if duration_s is not None and duration_s > 0 and bursts:
             r = self._rng or random
             raw_w = [
-                (1.22 if p <= 0.16 else (1.38 if p >= 0.72 else 0.78)) * r.uniform(0.75, 1.30)
+                (0.86 if p <= 0.18 else (0.72 if p <= 0.48 else 1.32)) * r.uniform(0.75, 1.30)
                 for _, p in bursts
             ]
             w_sum = sum(raw_w) or 1.0
@@ -599,11 +602,22 @@ class HumanInput:
         while idx < len(run):
             await self._check_control()
             step = min(len(run) - idx, rng.randint(2, 5))
+            code = rng.choice(_IME_PROCESS_CODES)
+            # Pair every IME chunk with trusted Process(vk=229) keyDown/keyUp so no direct insert occurs without keydown.
+            ime_key = {
+                "key": "Process",
+                "code": code,
+                "windowsVirtualKeyCode": 229,
+                "nativeVirtualKeyCode": 229,
+            }
+            await self._dispatch_input("Input.dispatchKeyEvent", {"type": "rawKeyDown", **ime_key})
             await self._dispatch_input("Input.insertText", {"text": run[idx : idx + step]})
+            await self._pause(sample_key_dwell_seconds(" ", rng=self._rng))
+            await self._dispatch_input("Input.dispatchKeyEvent", {"type": "keyUp", **ime_key})
             idx += step
             segs += 1
             chars_since_breath += step
-            await self._pause(gauss_delay(0.042, 0.105, rng=self._rng))
+            await self._pause(gauss_delay(0.036, 0.088, rng=self._rng))
             if idx < len(run) and chars_since_breath >= next_breath_at:
                 await self._pause(gauss_delay(0.22, 0.58, rng=self._rng))
                 chars_since_breath = 0
@@ -703,7 +717,7 @@ class HumanInput:
         async with ctx:
             dist_to_wheel = math.hypot(wx - float(cur[0]), wy - float(cur[1])) if cur is not None else 999.0
             if dist_to_wheel > 18.0:
-                await self.move(wx, wy)
+                await self.move(wx, wy, target_width=240.0)
             elif dist_to_wheel > 2.0:
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
@@ -750,8 +764,7 @@ class HumanInput:
         ctx = self.ensure_input_focus() if focus else nullcontext()
         async with ctx:
             if move_cursor:
-                await self.move(tx, ty)
-                await self._pause(gauss_delay(0.015, 0.045, rng=self._rng))
+                await self.move(tx, ty, target_width=max(width, height, 240.0))
             return await self.wheel(
                 delta_y,
                 x=tx,

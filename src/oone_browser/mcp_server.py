@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, get_type_hints
 
 from .command_registry import COMMAND_BY_MCP_NAME, COMMAND_SPECS, CommandSpec
+from .compact_output import format_compact_response
 from .errors import ErrorCode, InvalidArgsError, OoneBrowserError
 from .mcp_minimal import MINIMAL_TOOL_CATALOG, register_minimal_mcp_tools
 
@@ -108,6 +109,16 @@ _COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
     "cooldown": "Wait remaining pacing cooldown.",
     "dry_run": "Validate/plan without executing.",
     "allow_external": "Allow overwriting cookies/storage in an externally attached browser (default: false).",
+    "out_path": "Optional file path to save the screenshot on disk.",
+    "interactive_only": "Include only interactive controls (default: true; set false to include headings/regions).",
+    "jitter": "Apply skewed non-center interior scatter (default: true; set false for exact coords).",
+    "stop_on_error": "Abort remaining batch steps on first non-optional step failure (default: true).",
+    "auto_takeover_on_click": "Auto-pause when the user physically clicks the browser (default: true).",
+    "stop_before_irreversible": "Pause for confirmation before irreversible steps (default: true).",
+    "save": "Persist the recorded recipe to disk on stop (default: true).",
+    "include_cookies": "Include browser cookies in state export/import (default: true).",
+    "include_storage": "Include localStorage and sessionStorage in state export/import (default: true).",
+    "include_resources": "Include isolated-world performance resource timings & visible alerts (default: true).",
     "clip": "CSS crop 'x,y,width,height' or {x,y,width,height}.",
     "region": "CSS region 'x,y,width,height' or {x,y,width,height}.",
     "selector": "CSS selector scoping snapshot elements.",
@@ -187,7 +198,7 @@ def get_tool_definitions(toolsets: str | Sequence[str] = "all") -> list[dict[str
 
 def _resolve_param_description(spec: CommandSpec, pname: str) -> str:
     for arg in spec.cli_args:
-        if arg.param == pname and arg.help:
+        if arg.param == pname and arg.help and not arg.negate:
             return arg.help.replace("%%", "%")
     if pname in _COMMON_PARAM_DESCRIPTIONS:
         return _COMMON_PARAM_DESCRIPTIONS[pname]
@@ -254,10 +265,12 @@ async def _format_screenshot_mcp_result(
     *,
     include_image: bool,
     image_format: str,
+    compact: bool = False,
     text_content_cls: Any,
     image_content_cls: Any,
 ) -> Any:
     payload = resp.model_dump()
+    text_body = format_compact_response(payload) if compact else json.dumps(payload, ensure_ascii=False)
     if (
         resp.ok
         and include_image
@@ -272,14 +285,14 @@ async def _format_screenshot_mcp_result(
             fmt = str(resp.data.get("format") or image_format).lower()
             mime = "image/jpeg" if fmt in {"jpg", "jpeg"} else "image/png"
             return [
-                text_content_cls(type="text", text=json.dumps(payload, ensure_ascii=False)),
+                text_content_cls(type="text", text=text_body),
                 image_content_cls(
                     type="image",
                     data=base64.b64encode(raw_bytes).decode("ascii"),
                     mimeType=mime,
                 ),
             ]
-    return payload
+    return text_body if compact else payload
 
 
 def _annotate_param(ann: Any, desc: str, field_cls: Any) -> Any:
@@ -292,6 +305,7 @@ def _build_mcp_tool_handler(
     spec: CommandSpec,
     svc: BrowserService,
     *,
+    compact: bool = False,
     text_content_cls: Any,
     image_content_cls: Any,
 ) -> Any:
@@ -343,7 +357,7 @@ def _build_mcp_tool_handler(
         )
         annotations[extra_name] = ann
 
-    ret_ann: Any = Any if is_screenshot else dict[str, Any]
+    ret_ann: Any = Any if (is_screenshot or compact) else dict[str, Any]
     annotations["return"] = ret_ann
     tool_sig = inspect.Signature(parameters=parameters, return_annotation=ret_ann)
 
@@ -362,10 +376,12 @@ def _build_mcp_tool_handler(
                 resp,
                 include_image=include_image,
                 image_format=str(call_kwargs.get("image_format") or "png"),
+                compact=compact,
                 text_content_cls=text_content_cls,
                 image_content_cls=image_content_cls,
             )
-        return resp.model_dump()
+        payload = resp.model_dump()
+        return format_compact_response(payload) if compact else payload
 
     _tool_wrapper.__name__ = spec.mcp_name
     _tool_wrapper.__qualname__ = spec.mcp_name
@@ -379,6 +395,7 @@ def create_mcp_server(
     service: BrowserService | None = None,
     *,
     toolsets: str | Sequence[str] = "all",
+    compact: bool = False,
 ) -> Any:
     """Create a FastMCP/MCPServer exposing selected registry toolsets (or ultra-thin 5-tool `minimal`)."""
     minimal = _is_minimal_toolset(toolsets)
@@ -406,6 +423,7 @@ def create_mcp_server(
         handler = _build_mcp_tool_handler(
             spec,
             svc,
+            compact=compact,
             text_content_cls=text_content_cls,
             image_content_cls=image_content_cls,
         )
@@ -418,9 +436,10 @@ async def run_mcp_stdio_async(
     service: BrowserService | None = None,
     *,
     toolsets: str | Sequence[str] = "all",
+    compact: bool = False,
 ) -> None:
     """Start the MCP server over stdio inside an existing asyncio event loop."""
-    server = create_mcp_server(service, toolsets=toolsets)
+    server = create_mcp_server(service, toolsets=toolsets, compact=compact)
     await server.run_stdio_async()
 
 
@@ -428,7 +447,8 @@ def run_mcp_stdio(
     service: BrowserService | None = None,
     *,
     toolsets: str | Sequence[str] = "all",
+    compact: bool = False,
 ) -> None:
     """Start the MCP server over stdio."""
-    server = create_mcp_server(service, toolsets=toolsets)
+    server = create_mcp_server(service, toolsets=toolsets, compact=compact)
     server.run(transport="stdio")

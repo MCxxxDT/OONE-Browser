@@ -536,7 +536,12 @@ async def _execute_cli_only_command(
 
             mcp_svc = BrowserService(paths=paths, keep_warm_sessions=True)
         try:
-            await run_mcp_stdio_async(mcp_svc, toolsets=str(getattr(args, "toolsets", "all")))
+            mcp_compact = is_compact_output_enabled(getattr(args, "output_compact", None))
+            await run_mcp_stdio_async(
+                mcp_svc,
+                toolsets=str(getattr(args, "toolsets", "all")),
+                compact=mcp_compact,
+            )
             resp = CommandResponse(ok=True, command="mcp", profile=args.profile, data={"stopped": True})
             return resp, _exit_code_for_response(resp)
         except OoneBrowserError as exc:

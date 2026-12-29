@@ -388,9 +388,10 @@ async def test_cli_mcp_uses_warm_service_and_closes_on_exit(isolated_paths: Brow
 
     seen: dict[str, Any] = {}
 
-    async def _fake_run(svc: Any, *, toolsets: str = "all") -> None:
+    async def _fake_run(svc: Any, *, toolsets: str = "all", compact: bool = False) -> None:
         seen["keep_warm"] = svc._sessions._keep_warm_sessions
         seen["toolsets"] = toolsets
+        seen["compact"] = compact
         svc._closed_marker = False
         orig_close = svc.close
 
@@ -409,7 +410,15 @@ async def test_cli_mcp_uses_warm_service_and_closes_on_exit(isolated_paths: Brow
     assert resp.ok is True
     assert seen["keep_warm"] is True
     assert seen["toolsets"] == "core"
+    assert seen["compact"] is False
     assert seen["svc"]._closed_marker is True
+
+    with patch("oone_browser.mcp_server.run_mcp_stdio_async", side_effect=_fake_run):
+        resp_c, code_c = await execute_cli_args(
+            ["--data-dir", str(isolated_paths.root), "mcp", "-c", "--transport", "stdio", "--toolsets", "all"]
+        )
+    assert code_c == 0 and resp_c.ok is True
+    assert seen["toolsets"] == "all" and seen["compact"] is True
 
 
 async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions(

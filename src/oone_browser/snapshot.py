@@ -260,13 +260,17 @@ async def _fetch_ax_nodes_across_frames(
     frame_ids: list[str],
     *,
     timeout: float,
+    main_frame_nodes: list[dict[str, Any]] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    raw_entries: list[tuple[str, dict[str, Any]]] = []
     if not frame_ids:
+        if main_frame_nodes is not None:
+            return [("", node) for node in main_frame_nodes]
         res = await session.send("Accessibility.getFullAXTree", {}, session_id=session.sid, timeout=timeout)
         return [("", node) for node in (res.get("nodes") or ()) if isinstance(node, dict)]
 
     async def _fetch_frame_ax(idx: int, fid: str) -> tuple[str, list[dict[str, Any]]]:
+        if idx == 0 and main_frame_nodes is not None:
+            return fid, main_frame_nodes
         params: dict[str, Any] = {} if idx == 0 else {"frameId": fid}
         try:
             res = await session.send(
@@ -284,10 +288,7 @@ async def _fetch_ax_nodes_across_frames(
     frame_results = await asyncio.gather(
         *[_fetch_frame_ax(idx, fid) for idx, fid in enumerate(frame_ids)]
     )
-    for fid, nodes in frame_results:
-        for node in nodes:
-            raw_entries.append((fid, node))
-    return raw_entries
+    return [(fid, node) for fid, nodes in frame_results for node in nodes]
 
 
 def _parse_tri_bool(raw: Any) -> bool | None:
@@ -438,6 +439,26 @@ def _sort_and_truncate_elements(
     return sorted(kept, key=_visual_order_key), True
 
 
+async def _fetch_stage1_parallel(
+    session: RawCdpSession, *, include_offscreen: bool, timeout: float
+) -> tuple[dict[str, Any], list[str], tuple[Any, ...], list[dict[str, Any]]]:
+    tasks = [
+        asyncio.create_task(read_sanitized_page_info(session, timeout=min(4.0, timeout))),
+        asyncio.create_task(session.get_all_frame_ids(timeout=min(3.0, timeout))),
+        asyncio.create_task(collect_dom_supplement_full(session, include_offscreen=include_offscreen, timeout=min(2.5, timeout))),
+        asyncio.create_task(session.send("Accessibility.getFullAXTree", {}, session_id=session.sid, timeout=timeout)),
+    ]
+    try:
+        page_info, frame_ids, dom_res, main_ax_res = await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return page_info, frame_ids, dom_res, [n for n in (main_ax_res.get("nodes") or ()) if isinstance(n, dict)]
+
+
 async def capture_ax_snapshot(
     session: RawCdpSession,
     *,
@@ -456,52 +477,29 @@ async def capture_ax_snapshot(
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
 
     scope_bounds, scope_meta = await resolve_snapshot_scope_bounds(
-        session,
-        region=region,
-        selector=selector,
-        timeout=min(2.0, timeout),
+        session, region=region, selector=selector, timeout=min(2.0, timeout)
     )
-
     clk = clock or DEFAULT_CLOCK
-    page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected, visual_targets) = await asyncio.gather(
-        read_sanitized_page_info(session, timeout=min(4.0, timeout)),
-        session.get_all_frame_ids(timeout=min(3.0, timeout)),
-        collect_dom_supplement_full(
-            session,
-            include_offscreen=include_offscreen,
-            timeout=min(2.5, timeout),
-        ),
+    page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected, visual_targets), main_ax_nodes = (
+        await _fetch_stage1_parallel(session, include_offscreen=include_offscreen, timeout=timeout)
     )
     vp = page_info.get("viewport") or {}
-    vp_w = float(vp.get("width") or 0.0)
-    vp_h = float(vp.get("height") or 0.0)
-
-    raw_entries = await _fetch_ax_nodes_across_frames(session, frame_ids, timeout=timeout)
+    vp_w, vp_h = float(vp.get("width") or 0.0), float(vp.get("height") or 0.0)
+    raw_entries = await _fetch_ax_nodes_across_frames(
+        session, frame_ids, timeout=timeout, main_frame_nodes=main_ax_nodes
+    )
     candidates = _extract_ax_candidates(raw_entries, interactive_only=interactive_only)
     lookup_budget = max(max_elements, 240) if scope_bounds is not None else max_elements
     selected_candidates, truncated = _select_candidates_for_lookup(candidates, lookup_budget)
-
     sem = asyncio.Semaphore(32)
     bounds_list = await asyncio.gather(
-        *[
-            _resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout))
-            for c in selected_candidates
-        ]
+        *[_resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout)) for c in selected_candidates]
     )
     elements, offscreen_count = _build_ax_elements(
-        selected_candidates,
-        bounds_list,
-        include_offscreen=include_offscreen,
-        vp_w=vp_w,
-        vp_h=vp_h,
+        selected_candidates, bounds_list, include_offscreen=include_offscreen, vp_w=vp_w, vp_h=vp_h
     )
     elements, occluded_count = await audit_ax_elements_visibility_detailed(
-        session,
-        elements,
-        include_offscreen=include_offscreen,
-        vp_w=vp_w,
-        vp_h=vp_h,
-        timeout=min(2.0, timeout),
+        session, elements, include_offscreen=include_offscreen, vp_w=vp_w, vp_h=vp_h, timeout=min(2.0, timeout)
     )
     offscreen_count += merge_dom_supplement(
         elements,

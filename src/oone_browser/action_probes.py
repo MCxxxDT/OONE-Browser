@@ -382,15 +382,15 @@ async def wait_for_scroll_settle(
     state = await probe_scroll_state(session, x=x, y=y)
     if fast or sleep_fn is None or not state.get("probed"):
         return state
-    for _ in range(2):
-        await sleep_fn(0.08)
+    for step_idx in range(2):
+        await sleep_fn(0.040 if step_idx == 0 else 0.045)
         nxt = await probe_scroll_state(session, x=x, y=y)
         if not nxt.get("probed"):
             return state
         win_diff = abs(float(nxt.get("window_scroll_y") or 0.0) - float(state.get("window_scroll_y") or 0.0))
         c_diff = abs(float(nxt.get("container_scroll_y") or 0.0) - float(state.get("container_scroll_y") or 0.0))
         state = nxt
-        if win_diff <= 1.0 and c_diff <= 1.0:
+        if win_diff <= 2.0 and c_diff <= 2.0:
             break
     return state
 

@@ -341,7 +341,7 @@ async def test_wait_for_scroll_settle_waits_until_scroll_position_stabilizes(
     monkeypatch.setattr(probes_mod, "probe_scroll_state", _fake_probe)
     settled = await wait_for_scroll_settle(None, x=200.0, y=200.0, fast=False, sleep_fn=_fake_sleep)  # type: ignore[arg-type]
     assert settled["window_scroll_y"] == 145.0
-    assert slept == [0.08, 0.08]
+    assert slept == [0.04, 0.045]
 
 
 async def test_send_pipelined_dispatches_bursts_in_order_and_blocks_forbidden_methods(

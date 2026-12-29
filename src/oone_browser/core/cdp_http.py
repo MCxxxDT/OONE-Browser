@@ -475,16 +475,30 @@ async def try_recover_stale_js_dialog(
     if not session.is_connected or not session.sid:
         return False
     policy_label = "accept" if accept else "dismiss"
-    try:
-        await session.send(
-            "Page.handleJavaScriptDialog",
-            {"accept": bool(accept)},
-            session_id=session.sid,
-            timeout=timeout,
-        )
-    except (OoneBrowserError, OSError, TimeoutError):
-        return False
-    session._active_dialog = None
+    lock = getattr(session, "_dialog_lock", None)
+    if lock is not None:
+        async with lock:
+            try:
+                await session.send(
+                    "Page.handleJavaScriptDialog",
+                    {"accept": bool(accept)},
+                    session_id=session.sid,
+                    timeout=timeout,
+                )
+            except (OoneBrowserError, OSError, TimeoutError):
+                return False
+            session._active_dialog = None
+    else:
+        try:
+            await session.send(
+                "Page.handleJavaScriptDialog",
+                {"accept": bool(accept)},
+                session_id=session.sid,
+                timeout=timeout,
+            )
+        except (OoneBrowserError, OSError, TimeoutError):
+            return False
+        session._active_dialog = None
     session._handled_dialogs.append(
         {
             "type": "unknown",

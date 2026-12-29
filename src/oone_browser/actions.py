@@ -694,9 +694,10 @@ class ActionExecutor:
         dwell_clamped = max(0, min(3000, int(dwell_ms or 0)))
 
         async def _do_hover(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
-            hx, hy = await hi.move(rx, ry)
-            if dwell_clamped > 0 and not is_fast_mode(fast):
-                await self._sleep_fn(dwell_clamped / 1000.0)
+            async with hi.ensure_input_focus():
+                hx, hy = await hi.move(rx, ry)
+                if dwell_clamped > 0 and not is_fast_mode(fast):
+                    await self._sleep_fn(dwell_clamped / 1000.0)
             out: dict[str, Any] = {"x": hx, "y": hy, "dwell_ms": dwell_clamped}
             if resolved_ref is not None:
                 out["ref"] = resolved_ref

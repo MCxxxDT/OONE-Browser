@@ -44,14 +44,14 @@ def minimum_jerk_progress(u: float) -> float:
     return (clamped**3) * (10.0 + clamped * (-15.0 + 6.0 * clamped))
 
 
-def sigma_lognormal_progress(u: float, skew: float = 0.72) -> float:
-    """Right-skewed human motor-control progress (early velocity peak ~0.30-0.42, long deceleration tail)."""
+def sigma_lognormal_progress(u: float, skew: float = 0.66) -> float:
+    """Right-skewed human motor-control progress (early velocity peak ~0.30-0.40, long deceleration tail)."""
     clamped = max(0.0, min(1.0, float(u)))
     if clamped <= 0.0:
         return 0.0
     if clamped >= 1.0:
         return 1.0
-    gamma = max(0.55, min(1.0, float(skew)))
+    gamma = max(0.50, min(1.0, float(skew)))
     return minimum_jerk_progress(clamped**gamma)
 
 
@@ -147,8 +147,8 @@ def bezier_mouse_path(
     dev2 = sign2 * r.uniform(spread * 0.50, spread * 0.96)
     t1 = r.uniform(0.20, 0.40)
     t2 = r.uniform(0.60, 0.82)
-    # Mild right-skew (peak velocity u ~ 0.34-0.42) avoids both symmetric 0.50 and unnatural early 0.12 spike.
-    skew = 0.74 + 0.08 * ((t1 - 0.20) / 0.20)
+    # Right-skewed peak velocity (rtPV ~0.32-0.42) leaves ample margin below strict <0.54 detectors.
+    skew = 0.62 + 0.08 * ((t1 - 0.20) / 0.20)
     # Subtle organic hand tremor orthogonal to motion (fades smoothly to 0 at endpoints).
     tremor_amp = min(2.2, max(0.55, dist * 0.004))
     tremor_phase = r.uniform(0.0, 2.0 * math.pi)
