@@ -440,7 +440,7 @@ async def test_mcp_toolsets_core_reduces_schema_and_populates_param_descriptions
         full_tools = await full_server.list_tools()
         core_tools = await core_server.list_tools()
 
-    assert len(full_tools) == 44
+    assert len(full_tools) == 45
     assert len(core_tools) == 22
     assert len(get_tool_definitions("core")) == 22
 

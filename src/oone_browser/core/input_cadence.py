@@ -139,8 +139,9 @@ def bezier_mouse_path(
     else:
         n_steps = max(2, int(steps))
     nx, ny = -dy / dist, dx / dist
-    # Natural human wrist/arm C-arc curvature (82% single-sided, 18% mild S-arc) keeping straightness ~0.92-0.96.
-    spread = min(165.0, max(16.0, dist * r.uniform(0.22, 0.36)))
+    # Natural human wrist/arm C-arc curvature (82% single-sided, 18% mild S-arc); scale proportionally on short hops.
+    spread_floor = 16.0 if dist >= 45.0 else max(1.5, dist * 0.25)
+    spread = min(165.0, max(spread_floor, dist * r.uniform(0.22, 0.36)))
     sign1 = r.choice((-1.0, 1.0))
     sign2 = sign1 if r.random() < 0.82 else -sign1
     dev1 = sign1 * r.uniform(spread * 0.62, spread)

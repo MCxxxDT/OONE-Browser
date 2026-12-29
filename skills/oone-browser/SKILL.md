@@ -13,16 +13,13 @@ metadata:
 
 坚持**原厂 Chrome/Edge/Brave/Arc + 零 `Runtime.enable` 隔离世界 + 原生拟人键鼠 + 极致速度与低 Token**。配套独立拟人输入规范见 [`skills/human-browser-input/`](../human-browser-input/SKILL.md)。
 
-## 极速低 Token 四板斧（默认首选）
+## 极速低 Token 五板斧（默认首选）
 
-1. **开启精简文本回包（`-c` 砍掉 ~75% 回包词元）**：Agent 通过终端调用时一律加 `-c`（或 `--compact`，或在 shell 中预设 `OONE_BROWSER_COMPACT=1`），省掉冗余 JSON 外壳与转义税，完整保留 `@eN`、增量变化、接管恢复、弹窗、新标签与加密字体框（脚本解析需要标准 JSON 时不加 `-c` 或传 `--no-compact`）。
-2. **免手动默认热守护（~5× 提速）**：运行 `oone-browser -c start`（或任意已连接会话命令）会自动拉起本机轻量守护并复用热连接（无需手动 `daemon start`）；`stop` 时自动干净退出（`--no-daemon` 或 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可绕过）。接管 Chrome 136+ `chrome://inspect/#remote-debugging` 同样自动复用单连接（仅点 1 次“允许”）。MCP 客户端优先用超薄 5 工具聚合模式 `oone-browser mcp --toolsets minimal`（独立互斥预设，比 `core` 再省 ~69% Schema 词元且默认精简文本回包、零冷启）。
-3. **操作顺带回传变化（`--with-diff` 砍半调用数）**：`click` / `drag` / `type` / `key` / `scroll` / `batch` 均支持 `--with-diff`，在同一次调用内返回结果 + `[PAGE DELTA]` 差异并刷新缓存 `@eN`，**不要在每次点击/输入后再单独补一次 `snapshot`**。
-4. **最小范围感知（能读不截、能增量不全量）**：
-   - 首次全量 `snapshot` 后，同页观察一律 `snapshot --since last`（跨区 `@eN` 稳定并感知正文变化 `[CONTENT]`，省 80%–90% 词元）；只看弹窗/表单卡片时加 `--selector <css>` 或 `--region x,y,w,h`。
-   - 读正文/详情栏/表格优先 `read --region x,y,w,h`；仅在 Canvas、SVG 或排版核验时直接拿快照 `[VISUAL]` / `[PUA]` 给出的 `[x,y,w,h]` 调 `screenshot --clip x,y,w,h --format jpeg --quality 85`（避免整页截大图）。
-   - 等待动态新消息/异步变化时，优先用 `wait_change`（支持 `selector`/`region` 零轮询直出新增行，最长支持 660s 长监听），避免反复调 `read` 消耗大模型轮次。
-   - 出现 `font_obfuscation_detected: true` 时，直接拿返回的 `pua_spans[*].bbox` 传给 `screenshot --clip` 微裁识图，切勿整页截屏。
+1. **多步收口 `oone-browser run`**：读→判→点/填/等循环写成简短异步 Python 跑 `oone-browser run script.py`（支持 `-e`/`-` 与顶层 `await`），单进程复用热 CDP、100% 拟人零 `Runtime.enable`、仅输出 `print()` 摘要与尾部 1 行状态栏（遇接管硬停清噪）。
+2. **多窗口 Spaces & 档案盘点**：多 Agent 共享登录态并行操作时，用 `space start work1` / `--space work1` 按独立窗口隔离标签、暂停门禁与按窗口吸附蓝框，完事 `space finish work1`；查本机档案与历史登录态用 `profiles`/`status`。
+3. **本地 0 视觉 Token 解码**：遇加密字体（`pua_spans`）、CSS 诱饵、Canvas/SVG，先用 `read --decode-pua` 或 `decode --selector "canvas" --digits`（支持 `--clip`/`--ref`/`--file`）；仅返回 `needs_vision: true` 时才拿 `pua_spans[*].bbox` 调 `screenshot --clip`。
+4. **精简 `-c`/`--compact` + 热守护 + `--with-diff` + 离屏自动滚**：单步 CLI 加 `-c`（或 `OONE_BROWSER_COMPACT=1`），`start` 自动热守护，动作加 `--with-diff` 顺带回传变化；离屏 `@eN` 自动拟人滚入视野。MCP 首选 5 工具预设 `mcp --toolsets minimal`。
+5. **最小范围感知**：同页复扫用 `snapshot --since last` / `--selector`；读正文用 `read --region`；等异步新消息用 `wait_change`（最长 660s 零轮询）。
 
 ## 单进程多步 `batch` 精准 Schema（严防猜错字段）
 
@@ -61,15 +58,18 @@ metadata:
 ## 常用命令与退出码速查
 
 ```powershell
+oone-browser -c profiles                                     # 只读盘点本机档案、历史登录态与活空间
 oone-browser -c start --managed --url "https://example.com"  # 自动起热守护 + 精简回包
+oone-browser -c space start work1 --url "https://example.com" # 同浏览器开独立窗口空间防撞车
+oone-browser -c --space work1 read --decode-pua              # 空间内读文本并本地 0 Token 解码 PUA
+oone-browser -c decode --selector "canvas" --digits          # 本地解码 Canvas/SVG/裁剪区数字
+oone-browser run script.py && oone-browser -c space finish work1
 oone-browser -c status && oone-browser -c tabs && oone-browser -c tab close <id>
 oone-browser -c snapshot --selector "#main"                  # 首次或局部扫描
-oone-browser -c click --ref e3 --with-diff                   # 点击并顺带返回增量
+oone-browser -c click --ref e3 --with-diff                   # 自动滚入视口 + 点击并回传增量
 oone-browser -c drag --ref e6 --dx 180 --with-diff           # 拟人滑块/拖放
-oone-browser -c click --ref e7 --hold-ms 1500 --with-diff    # 长按+手部微漂移
 oone-browser -c hover --ref e5 && oone-browser -c wait --reset-pacing
 oone-browser -c batch --steps-file steps.json --with-diff
-oone-browser -c read --region 410,65,830,680 --max-chars 3000
 oone-browser -c logs --initiator fetch,xhr --exclude-url "track,apm" --limit 30
 oone-browser -c stop                                         # 关托管窗并自动停守护
 ```

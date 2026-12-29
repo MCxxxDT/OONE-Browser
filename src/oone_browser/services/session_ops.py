@@ -424,6 +424,7 @@ class SessionServiceMixin:
         region: str | dict[str, Any] | list[float] | None = None,
         full_page: bool = False,
         max_chars: int = 4000,
+        decode_pua: bool = False,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -449,6 +450,10 @@ class SessionServiceMixin:
                         max_chars=max_chars,
                     ),
                 )
+                if decode_pua and data.get("pua_spans"):
+                    from ..local_decode import decode_pua_spans_on_session
+
+                    await decode_pua_spans_on_session(session, data)
                 data["page_tab_count"] = page_count
                 data["window_count"] = win_count
                 self._record_session_flags(data, session)
@@ -456,6 +461,78 @@ class SessionServiceMixin:
 
         return await self._run_command(
             command="read",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def decode(
+        self: Any,
+        *,
+        clip: str | dict[str, Any] | list[float] | None = None,
+        ref: str | None = None,
+        selector: str | None = None,
+        file_path: str | None = None,
+        digits: bool = False,
+        document_coords: bool = False,
+        scale: float = 2.0,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Locally decode encrypted numbers/PUA/Canvas/SVG regions with 0 Vision LLM tokens."""
+        from pathlib import Path
+        from ..errors import InvalidArgsError
+        from ..local_decode import decode_image_bytes_sync, decode_page_region
+
+        if file_path is not None:
+            async def _op_file():
+                p = Path(str(file_path)).expanduser().resolve()
+                if not p.is_file():
+                    raise InvalidArgsError(f"Image file not found: {p}")
+                ext = p.suffix.lower().lstrip(".") or "png"
+                data = await asyncio.to_thread(
+                    decode_image_bytes_sync, p.read_bytes(), image_format=ext, digits_only=bool(digits), file_path=p
+                )
+                data["file"] = str(p)
+                return data, "unknown", "none", 0.0, None
+
+            return await self._run_command(command="decode", profile=profile, use_lock=False, fn=_op_file)
+
+        async def _op():
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command="decode")
+            async with self._sessions.attached_session(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                target_id=target_id,
+                dialog_policy=dialog_policy,
+            ) as (store_s, _state, host, session, own):
+                vis = await host.async_get_window_visibility_state(session=session)
+                data = await decode_page_region(
+                    session,
+                    store_s,
+                    clip=clip,
+                    ref=ref,
+                    selector=selector,
+                    digits=bool(digits),
+                    document_coords=bool(document_coords),
+                    scale=float(scale),
+                )
+                self._record_session_flags(data, session)
+                return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command="decode",
             profile=profile,
             use_lock=True,
             fn=_op,

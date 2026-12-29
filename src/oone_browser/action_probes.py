@@ -556,27 +556,38 @@ async def _wheel_elem_into_view(
     """Bounded human-paced mouseWheel loop moving an offscreen target near comfortable viewport center."""
     scrolled = False
     stalled = 0
-    max_burst = max(240.0, vp_h * 0.72)
+    max_burst = max(280.0, vp_h * 0.78)
+    gutter_x = max(12.0, min(32.0, vp_w * 0.03))
+    use_gutter = False
     for _ in range(max(1, int(max_steps))):
         prev_cy = float(elem.bounds.center_y)
         need_y = prev_cy - (vp_h * 0.45)
         step_y = max(-max_burst, min(max_burst, need_y))
         if abs(step_y) < 12.0:
             break
-        cx = float(elem.bounds.center_x)
-        wx = max(40.0, min(vp_w - 40.0, cx if 40.0 <= cx <= (vp_w - 40.0) else vp_w * 0.5))
+        wx = gutter_x if use_gutter else max(40.0, min(vp_w - 40.0, vp_w * 0.5))
         wy = max(90.0, min(vp_h - 40.0, vp_h * 0.5))
         await hi.wheel(step_y, x=wx, y=wy, focus=True)
         scrolled = True
-        await wait_for_scroll_settle(session, x=wx, y=wy, fast=fast, sleep_fn=sleep_fn)
+        await wait_for_scroll_settle(session, x=wx, y=wy, fast=False, sleep_fn=sleep_fn)
         live_fence = await read_fence_fn(session) or live_fence
         elem = await refresh_fn(elem, live_fence)
         cy = float(elem.bounds.center_y)
         if margin_y <= cy <= (vp_h - margin_y):
+            if sleep_fn is not None:
+                await sleep_fn(0.08)
+                live_fence = await read_fence_fn(session) or live_fence
+                elem = await refresh_fn(elem, live_fence)
             break
-        stalled = stalled + 1 if abs(cy - prev_cy) < 4.0 else 0
-        if stalled >= 2:
-            break
+        if abs(cy - prev_cy) < 4.0:
+            stalled += 1
+            if not use_gutter:
+                use_gutter = True
+                stalled = 0
+            elif stalled >= 2:
+                break
+        else:
+            stalled = 0
     return elem, live_fence, scrolled
 
 
@@ -591,7 +602,7 @@ async def ensure_elem_in_viewport(
     read_fence_fn: Callable[[RawCdpSession], Awaitable[dict[str, Any] | None]],
     fast: bool = False,
     sleep_fn: Callable[[float], Awaitable[None]] | None = None,
-    max_steps: int = 10,
+    max_steps: int = 16,
 ) -> tuple[SnapshotElement, dict[str, Any] | None, bool]:
     """Human-paced wheel auto-scroll when an `@eN` target lies outside the current viewport.
 
@@ -640,3 +651,38 @@ async def ensure_elem_in_viewport(
             },
         )
     return elem, live_fence, scrolled
+
+
+def sync_snapshot_after_auto_scroll(
+    store: Any,
+    target_id: str | None,
+    live_fence: dict[str, Any] | None,
+) -> None:
+    """Keep cached snapshot scroll & viewport bounds aligned after OONE's own auto-scroll."""
+    if not live_fence:
+        return
+    snap = store.load_snapshot(target_id=target_id) or store.load_snapshot()
+    if snap is None:
+        return
+    new_sx = float(live_fence.get("scroll_x") or 0.0)
+    new_sy = float(live_fence.get("scroll_y") or 0.0)
+    dsx = new_sx - float(snap.scroll_x or 0.0)
+    dsy = new_sy - float(snap.scroll_y or 0.0)
+    if abs(dsx) < 1.0 and abs(dsy) < 1.0:
+        return
+    shifted_els = [
+        el.model_copy(
+            update={
+                "bounds": el.bounds.model_copy(
+                    update={
+                        "x": round(el.bounds.x - dsx, 1),
+                        "y": round(el.bounds.y - dsy, 1),
+                        "center_x": round(el.bounds.center_x - dsx, 1),
+                        "center_y": round(el.bounds.center_y - dsy, 1),
+                    }
+                )
+            }
+        )
+        for el in snap.elements
+    ]
+    store.save_snapshot(snap.model_copy(update={"scroll_x": new_sx, "scroll_y": new_sy, "elements": shifted_els}))

@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--toolsets",
         default="all",
-        help="MCP toolset preset or comma-separated groups (all, minimal [standalone 5-tool preset], core, spaces, files, control, overlay, recipes, state)",
+        help="MCP toolset preset or comma-separated groups (all, minimal [standalone 5-tool preset], core, spaces, decode, files, control, overlay, recipes, state)",
     )
 
     return parser

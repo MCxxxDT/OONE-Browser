@@ -17,6 +17,7 @@ from .action_probes import (
     probe_scroll_state,
     summarize_scroll_probe,
     summarize_type_verification,
+    sync_snapshot_after_auto_scroll,
     wait_for_scroll_settle,
 )
 from .core.clock import Clock, DEFAULT_CLOCK
@@ -256,7 +257,7 @@ class ActionExecutor:
             )
             elem = await self._refresh_drifted_elem_bounds(session, store, elem, live_fence)
             eff_fast = is_fast_mode(fast)
-            elem, live_fence, _ = await ensure_elem_in_viewport(
+            elem, live_fence, scrolled = await ensure_elem_in_viewport(
                 session, elem, live_fence,
                 allow_offscreen_ref=allow_offscreen_ref,
                 make_human_input=lambda: self._make_human_input(session, fast=eff_fast, profile=profile, command="scroll"),
@@ -264,6 +265,8 @@ class ActionExecutor:
                 read_fence_fn=read_page_fence,
                 fast=eff_fast, sleep_fn=self._sleep_fn,
             )
+            if scrolled:
+                sync_snapshot_after_auto_scroll(store, session.tab_id, live_fence)
             vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
             vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
             x, y, width, height = clamp_box_to_viewport(

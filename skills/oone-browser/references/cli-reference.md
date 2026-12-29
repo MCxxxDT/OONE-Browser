@@ -1,10 +1,11 @@
 # oone-browser CLI 与 MCP 全量参考手册（v0.14.0）
 
-> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **40 个服务级命令（CLI / MCP / Daemon 共享）** 与 **3 个 CLI 专属生命周期/流式命令（`daemon`、`watch`、`mcp`）**。
+> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **45 个服务级命令（CLI / MCP / Daemon 共享）** 与 **4 个 CLI 专属生命周期/流式/脚本命令（`run`、`daemon`、`watch`、`mcp`）**。
 
 ## 全局选项
 
 - `--profile <name>`：逻辑配置隔离名（默认 `default`），每个 profile 独立拥有状态库、按标签分槽的快照缓存、守护进程通信端点与托管浏览器配置目录。
+- `--space <name>`：在同一浏览器实例内按独立窗口隔离的 TaskSpace 名称（如 `boss`、`pdd`），自动隔离窗口标签、暂停门禁与按窗口句柄吸附的蓝框覆盖层。
 - `--port <int>` / `--cdp-http <url>`：显式指定本地 `127.0.0.1` CDP 调试端点。
 - `--data-dir <path>`：覆盖运行态根目录（也支持环境变量 `OONE_BROWSER_DATA_DIR`）。
 - `--fast`：跳过物理拟人等待（仅用于离线测试或显式低敏快模式）。
@@ -86,7 +87,8 @@
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
 | `oone-browser snapshot [--tab <target_id>] [--all] [--include-offscreen] [--include-elements] [--max-elements 120] [--since <snapshot_id\|last>] [--region x,y,w,h] [--selector <css>]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX+DOM 混合快照（内置 CSS 隐藏/遮罩过滤、九宫格高 z-index 浮层探测、同源 iframe/Shadow DOM 穿透、`pua_spans` 精准框与 `[OVERLAY]` 提示）；`--region`/`--selector` 支持局部定向扫描省词元；`--since` 保持 `@eN` 稳定并感知正文变化 |
-| `oone-browser read [--tab <target_id>] [--region x,y,w,h] [--full-page] [--max-chars 4000]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读（自动过滤隐藏 DOM/隐藏水平轮播、穿透同源 iframe/open Shadow DOM、返回 `ready_state`/`loading`、`overlay_backdrop_detected` 及加密字体 `pua_spans[*].bbox`） |
+| `oone-browser read [--tab <target_id>] [--region x,y,w,h] [--full-page] [--max-chars 4000] [--decode-pua]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读（自动过滤隐藏 DOM/隐藏水平轮播、穿透同源 iframe/open Shadow DOM、返回 `ready_state`/`loading`、`overlay_backdrop_detected` 及加密字体 `pua_spans[*].bbox`；加 `--decode-pua` 启用零视觉 Token 本地解码并原地回填明文） |
+| `oone-browser decode [--clip x,y,w,h \| --ref eN \| --selector <css> \| --file <path>] [--digits] [--document-coords] [--scale 2.0] [--tab <target_id>]` | `browser_decode` | 零视觉 Token 三层本地离线解码（纯 stdlib 7 段/几何像素数字解码 + Windows WinRT / macOS Vision 原生 OCR + 可选 `[ocr]`），适用于 PUA 字体、CSS 诱饵、Canvas 与 SVG 加密数字，低置信度返回 `needs_vision: true` |
 | `oone-browser screenshot [--tab <target_id>] [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（`clip` 兼容字符串与 `[x,y,w,h]` 数组，滚动页自动对齐当前视口；MCP 支持 `out_path` 落盘并默认直出图片内容 + 元数据） |
 | `oone-browser logs [--tab <target_id>] [--listen-seconds 0] [--url-contains <str>] [--exclude-url <csv>] [--initiator <csv>] [--status-min 0] [--limit 50] [--no-resources]` | `browser_logs` | 零 `Runtime.enable` / 零 `Console.enable` 页面诊断：支持 `--initiator fetch,xhr`（自动兼容 `xmlhttprequest`）、`--exclude-url` 过滤埋点、上报 `spa_route_changed` 与可见错误告警条，自动脱敏凭据与通用身份查询参数 |
 
@@ -149,6 +151,7 @@
 
 | 命令 | 说明 | 为何仅限 CLI |
 | :--- | :--- | :--- |
+| `oone-browser run [script.py \| -] [-e CODE] [--tab <target_id>] [--json]` | 单进程异步 Python 脚本执行器（原生顶层 `await`、复用 1 条热 CDP 连接、100% 走 `BrowserService` 拟人输入与零 `Runtime.enable`、缓冲输出、遇人工接管硬停清噪并附尾部 1 行只读状态栏） | 面向终端 Agent 将多步循环合并进单进程执行以压缩延迟与 Token |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
 | `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连与健康告警（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
 | `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（默认 `all` 暴露全部 40 个工具；`--toolsets core` 暴露 22 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |

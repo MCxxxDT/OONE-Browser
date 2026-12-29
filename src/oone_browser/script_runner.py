@@ -191,12 +191,14 @@ class PageHandle:
             image_format=image_format, quality=quality, scale=scale, out_path=out_path,
         )
 
-    async def decode(self, *, clip: Any = None, ref: str | None = None, digits: bool = False,
+    async def decode(self, *, clip: Any = None, ref: str | None = None, selector: str | None = None,
+                     file_path: str | None = None, digits: bool = False,
                      document_coords: bool = False, scale: float = 2.0) -> dict[str, Any]:
         if not hasattr(self._service, "decode"):
             raise InvalidArgsError("Local decode is not available on this BrowserService instance.")
         return await self._invoke(
-            "decode", clip=clip, ref=ref, digits=digits, document_coords=document_coords, scale=scale
+            "decode", clip=clip, ref=ref, selector=selector, file_path=file_path,
+            digits=digits, document_coords=document_coords, scale=scale,
         )
 
     async def click(self, target: str | float | int | None = None, y_pos: float | int | None = None, *,
@@ -533,7 +535,9 @@ async def execute_user_script(
             )
         else:
             buffered = sink.text()
-            err_line = f"[oone error: {exc.code.value}] {exc.message}"
+            frames = [f for f in traceback.extract_tb(exc.__traceback__) if f.filename == script_name]
+            loc = f"\n  at {frames[-1].filename}:{frames[-1].lineno}: {(frames[-1].line or '').strip()}" if frames else ""
+            err_line = f"[oone error: {exc.code.value}] {exc.message}{loc}"
             out_text = f"{buffered}\n{err_line}" if buffered else err_line
         resp = CommandResponse(
             ok=False, command="run", profile=page.profile, meta=CommandMeta(elapsed_ms=elapsed_ms),

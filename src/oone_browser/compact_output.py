@@ -59,7 +59,13 @@ def _collect_meta_alerts(meta: dict[str, Any], data: dict[str, Any]) -> list[str
 def _append_pua_if_present(lines: list[str], obj: dict[str, Any]) -> None:
     spans = obj.get("pua_spans")
     if isinstance(spans, list) and spans:
-        lines.append("[PUA] " + _compact_json(spans))
+        decoded = [s for s in spans if isinstance(s, dict) and s.get("decoded_text")]
+        unresolved = [s for s in spans if isinstance(s, dict) and not s.get("decoded_text")]
+        if decoded:
+            summary = [f"{s.get('decoded_text')}({s.get('engine', 'local')})" for s in decoded]
+            lines.append("[PUA_DECODED] " + ", ".join(summary))
+        if unresolved:
+            lines.append("[PUA] " + _compact_json(unresolved))
 
 
 def _append_inline_diff(lines: list[str], data: dict[str, Any]) -> None:
@@ -382,6 +388,19 @@ def _fmt_batch(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> 
     return lines
 
 
+def _fmt_decode(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    if data.get("decoded"):
+        txt = str(data.get("decoded_text") or "")
+        dig = f" digits={data['digits']}" if data.get("digits") and str(data["digits"]) != txt else ""
+        return [
+            f"OK decode {txt!r}{dig} conf={data.get('confidence', 0)} engine={data.get('engine', 'local')} {elapsed_ms}ms"
+        ]
+    return [
+        f"OK decode needs_vision=true conf={data.get('confidence', 0)} engine={data.get('engine', 'none')} "
+        f"clip={_compact_json(data.get('clip'))} {elapsed_ms}ms"
+    ]
+
+
 _COMMAND_FORMATTERS = {
     "start": _fmt_start,
     "status": _fmt_status,
@@ -392,6 +411,7 @@ _COMMAND_FORMATTERS = {
     "tabs": _fmt_tabs,
     "stop": _fmt_stop,
     "screenshot": _fmt_screenshot,
+    "decode": _fmt_decode,
     "navigate": _fmt_navigate,
     "snapshot": _fmt_snapshot,
     "read": _fmt_read,

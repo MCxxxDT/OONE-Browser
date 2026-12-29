@@ -332,6 +332,18 @@ async def test_offscreen_ref_click_auto_scrolls_humanly_without_js_scrollintovie
     assert 24.0 <= cy <= 696.0
     assert result["ref"] == "@e7"
 
+    # Second click on the same ref right after auto-scroll must NOT trip STALE_TARGET!
+    res2, _, _ = await executor.click(
+        session,  # type: ignore[arg-type]
+        store,
+        profile="default",
+        ref="@e7",
+        fast=True,
+        pace="none",
+    )
+    assert res2["ref"] == "@e7"
+    assert len(session.clicked_points) == 2
+
 
 @pytest.mark.asyncio
 async def test_unscrollable_offscreen_ref_fails_cleanly_after_stall(tmp_path: Path) -> None:

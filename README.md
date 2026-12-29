@@ -18,13 +18,11 @@
   - Profile 级单实例防重拉机制：启动前先按 `--user-data-dir` 跨平台扫描活进程，避免同目录重复开窗或触发 `ProcessSingleton` 静默新开标签；
   - 默认硬拦截“非点击式 URL 新开标签页”（`NEW_TAB_BLOCKED`），防止无来源页瞬移触发强风控检测；
   - 长文本自然换气停顿、连续 10 步温和防过度高频休息，以及重复 `--no-jitter` 同点告警。
-- **省 Token、提速、高准度三合一**：
-  - `snapshot`：纯 CDP `Accessibility.getFullAXTree` + `DOM.getBoxModel` 与隔离世界视觉补扫混合输出超紧凑 `@eN` 控件列表与精准包围盒，支持 **`--since <snapshot_id|last>` 增量快照**（跨区稳定防 `@eN` 漂移、感知可见正文变化、自动回退扫描选项变化）、透明防泄密水印穿透与真实弹窗遮罩 `[OVERLAY]` 提示、自定义 WebFont PUA 加密数字精确裁剪框（`pua_spans`），附带按标签分槽隔离缓存与视口边缘点击自动夹紧；
-  - `read`：零 `Runtime.enable` 毫秒级可见文本速读（支持 `--region x,y,w,h` 或 `[x,y,w,h]` 数组与 `--full-page`，穿透同源 `iframe`/open Shadow DOM、自动剔除隐藏 DOM 与水平隐藏轮播并回报 `pua_spans` 与 `loading` 状态），彻底替代为读正文/弹窗/对话内容而反复截屏看图；
-  - `batch`：单进程单连接连续执行多步操作，原生支持**语义 `match` 匹配点击、`hover` 悬停展开菜单、`follow_new_tab` 自动切入新开标签、条件等待 `wait_text`、确定性防错断言 `assert_text` 与批内 `read` 速读**，一轮完成“点→等→核对→输入→确认”闭环，中途遇接管、页面过期或断言失败统一返回顶层 `ok: false` 并立即撤单清空剩余队列；
-  - `watch`：7×24 零 LLM 消耗后台变化监听，支持 `--tab`/`--url-pattern` 多标签锁定并发值守、`--region`/`--selector`/`--title-regex` 局部防误报、WebSocket 帧内存过滤（绝不回显原文）、脱敏变化摘要（`--include-region-diff`）、`--overflow coalesce|queue` 队列策略及 `--keep-alive`/`--auto-reconnect`/`--on-health-exec` 健康告警；
-  - `daemon`：跨平台轻量常驻守护（macOS/Linux 走 UDS，Windows 走本机回环 Bearer 密钥），支持浏览器热连接复用与断连自愈，并采用 Windows 零子进程原生端口探测，显著降低步间延迟并消除控制台闪现；
-  - `recipe`：高频固定流程 0 Token 语义配方回放（严格显式调用 + 前置网址/锚点门禁防误用于非固定任务 + 改版自动停手附带最新快照交回 AI 自愈 + 人工接管交回默认转交 AI 复核绝不盲跑旧计划）。
+- **省 Token、提速、多窗口防撞车、本地解码四合一**：
+  - **单浏览器多窗口空间隔离（Spaces）与档案盘点（`profiles`）**：一个 Chrome 内通过 `space start <name>` / `--space <name>` 为并行 Agent 各自创建独立窗口，共享真实登录态同时隔离标签、暂停门禁与按窗口句柄独立吸附的原生蓝框覆盖层（`space finish <name>` 仅关当前空间），`status` 停机时主动上报本机持久化登录态与唤醒提示，`profiles` 一键盘点本机所有档案；
+  - **全模型极速脚本执行器（`oone-browser run`）+ 离屏自动拟人滚动**：将多步“读→判断→点击/输入/等待”循环收口进单进程顶层 `await` Python 脚本（1 条热 CDP 连接、缓冲输出、遇接管硬停清噪、尾部 1 行只读状态栏，100% 走 `BrowserService` 零 `Runtime.enable` 拟人输入）；点击/输入离屏 `@eN` 时自动用物理滚轮滚入视野（绝不注入 JS `scrollIntoView`）；
+  - **零视觉 Token 本地加密数字解码（`decode` / `read --decode-pua`）**：内置三层离线解码管线（零依赖纯 stdlib 7 段/几何像素数字解码 + Windows WinRT / macOS Vision 零安装原生 OCR + 可选 `[ocr]` 扩展），配合同页 PUA 码点缓存，直接解出 WebFont PUA 字体、CSS 诱饵、Canvas 与 SVG 加密数字，低置信度诚实返回 `needs_vision: true` 绝不瞎猜；
+  - `snapshot` / `read` / `batch` / `watch` / `daemon` / `recipe`：零 `Runtime.enable` 紧凑增量快照（`--since last`）、毫秒级可见文本速读、单连接批执行、7×24 零 LLM 监听、默认自动热守护与 0 Token 门禁配方。
 - **原生零 DOM 注入覆盖层、防自看隐身、一碰即停、前台双击 `Esc` 急停与零 Token 无缝等待**：
   - Windows（Win32 + GDI+ PARGB 双层分层透明窗，精准 `0px` 贴合浏览器真实视口）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染微光边、随拟人轨迹移动的 Agent 光标与状态标签，以及顶部居中内凹控制胶囊（官方 OONE 标识 + `接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认对系统截屏可见方便复盘（可按需设 `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 排除出系统采集流），Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件（Linux 端当前自动优雅降级，不渲染原生 OS 覆盖层与点击接管，核心 CDP/CLI/MCP/守护功能完整可用）；
   - 物理鼠标点击浏览器页面（一碰即停）、前台受控窗口内 0.8 秒双击 `Esc` 急停或点击底部「接管」按钮，Agent 立刻平滑停手、释放并发锁并进入**零 Token 静默挂起等待（不断对话）**；用户处理完点「交回 Agent」即刻唤醒原对话先复核最新页面再续跑。

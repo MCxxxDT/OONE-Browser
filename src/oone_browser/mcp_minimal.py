@@ -17,26 +17,11 @@ if TYPE_CHECKING:
 
 
 MINIMAL_TOOL_CATALOG: tuple[dict[str, str], ...] = (
-    {
-        "name": "browser_session",
-        "description": "Manage browser lifecycle, profiles, multi-window Spaces & tabs: start, status, profiles, space_start, spaces, space_finish, stop, tabs, select_tab, close_tab, navigate.",
-    },
-    {
-        "name": "browser_perceive",
-        "description": "Inspect page zero-Runtime.enable: snapshot, read, screenshot, or wait_change (zero-polling diff wait).",
-    },
-    {
-        "name": "browser_act",
-        "description": "Human-paced 100%-stealth actions: click, drag, hover, type, key, scroll, batch, or wait.",
-    },
-    {
-        "name": "browser_control",
-        "description": "Human takeover & native overlay: show, pause, resume, abort, await_resume, overlay_start/status/stop.",
-    },
-    {
-        "name": "browser_tools",
-        "description": "Utilities: upload, downloads, logs (zero Runtime.enable), state_export/import, recipe_run/list.",
-    },
+    {"name": "browser_session", "description": "Lifecycle, Spaces & tabs: start, status, profiles, space_start/finish, spaces, stop, tabs, select/close_tab, navigate."},
+    {"name": "browser_perceive", "description": "Zero-Runtime perceive: snapshot, read (decode_pua), screenshot, wait_change, local decode."},
+    {"name": "browser_act", "description": "Human actions: click, drag, hover, type, key, scroll, batch, wait."},
+    {"name": "browser_control", "description": "Takeover & overlay: show, pause, resume, abort, await_resume, overlay_start/status/stop."},
+    {"name": "browser_tools", "description": "Utilities: upload, downloads, logs, state_export/import, recipe_run/list."},
 )
 
 
@@ -268,20 +253,20 @@ def register_minimal_mcp_tools(
 
     @mcp.tool(name="browser_session")
     async def browser_session(
-        action: Annotated[Literal["start", "status", "profiles", "space_start", "spaces", "space_finish", "stop", "tabs", "select_tab", "close_tab", "navigate"], Field(description="Lifecycle op")],
-        url: Annotated[str | None, Field(description="URL for start/navigate")] = None,
+        action: Annotated[Literal["start", "status", "profiles", "space_start", "spaces", "space_finish", "stop", "tabs", "select_tab", "close_tab", "navigate"], Field(description="Op")],
+        url: Annotated[str | None, Field(description="URL")] = None,
         target_id: Annotated[str | None, Field(description="Tab ID")] = None,
-        space: Annotated[str | None, Field(description="Isolated Space name")] = None,
-        keep: Annotated[bool, Field(description="Keep Space tabs on finish")] = False,
-        managed_only: Annotated[bool, Field(description="Launch isolated managed browser")] = False,
-        attach_only: Annotated[bool, Field(description="Attach existing CDP only")] = False,
-        overlay: Annotated[bool | None, Field(description="Toggle OS overlay")] = None,
+        space: Annotated[str | None, Field(description="Space name")] = None,
+        keep: Annotated[bool, Field(description="Keep Space tabs")] = False,
+        managed_only: Annotated[bool, Field(description="Managed browser")] = False,
+        attach_only: Annotated[bool, Field(description="Attach CDP only")] = False,
+        overlay: Annotated[bool | None, Field(description="OS overlay")] = None,
         force: Annotated[bool, Field(description="Force stop")] = False,
-        port: Annotated[int | None, Field(description="Local CDP port")] = None,
-        profile: Annotated[str, Field(description="Profile name")] = "default",
-        compact: Annotated[bool, Field(description="Return compact text")] = True,
+        port: Annotated[int | None, Field(description="CDP port")] = None,
+        profile: Annotated[str, Field(description="Profile")] = "default",
+        compact: Annotated[bool, Field(description="Compact text")] = True,
     ) -> Any:
-        """Manage browser lifecycle, profiles, multi-window Spaces & tabs: start, status, profiles, space_start, spaces, space_finish, stop, tabs, select_tab, close_tab, navigate."""
+        """Lifecycle, Spaces & tabs: start, status, profiles, space_start/finish, spaces, stop, tabs, select/close_tab, navigate."""
         try:
             resp = await _dispatch_session(svc, action, locals())
             return _format_mcp_reply(resp, compact=compact)
@@ -290,24 +275,27 @@ def register_minimal_mcp_tools(
 
     @mcp.tool(name="browser_perceive")
     async def browser_perceive(
-        action: Annotated[Literal["snapshot", "read", "screenshot", "wait_change"], Field(description="Perception op")],
-        since: Annotated[str | None, Field(description="Delta baseline ('last' or snap_id)")] = None,
-        region: Annotated[str | list[float] | dict[str, Any] | None, Field(description="CSS region 'x,y,w,h' or [x,y,w,h]")] = None,
-        selector: Annotated[str | None, Field(description="CSS selector scope")] = None,
-        clip: Annotated[str | list[float] | dict[str, Any] | None, Field(description="Screenshot crop 'x,y,w,h' or [x,y,w,h]")] = None,
-        full_page: Annotated[bool, Field(description="Full scrollable page")] = False,
-        max_elements: Annotated[int, Field(description="Max snapshot elements")] = 120,
-        max_chars: Annotated[int, Field(description="Max read chars")] = 4000,
-        baseline_text: Annotated[str | None, Field(description="Optional prior text baseline for wait_change")] = None,
-        timeout: Annotated[float, Field(description="wait_change timeout s (up to 660s)")] = 15.0,
-        image_format: Annotated[Literal["png", "jpeg"], Field(description="Image format")] = "jpeg",
-        include_image: Annotated[bool, Field(description="Return inline image")] = True,
+        action: Annotated[Literal["snapshot", "read", "screenshot", "wait_change", "decode"], Field(description="Op")],
+        since: Annotated[str | None, Field(description="Delta baseline")] = None,
+        region: Annotated[str | list[float] | dict[str, Any] | None, Field(description="Region x,y,w,h")] = None,
+        selector: Annotated[str | None, Field(description="CSS selector")] = None,
+        clip: Annotated[str | list[float] | dict[str, Any] | None, Field(description="Crop x,y,w,h")] = None,
+        ref: Annotated[str | None, Field(description="Ref @eN")] = None,
+        full_page: Annotated[bool, Field(description="Full page")] = False,
+        decode_pua: Annotated[bool, Field(description="Local PUA decode")] = False,
+        digits: Annotated[bool, Field(description="Digits only")] = False,
+        max_elements: Annotated[int, Field(description="Max elements")] = 120,
+        max_chars: Annotated[int, Field(description="Max chars")] = 4000,
+        baseline_text: Annotated[str | None, Field(description="Prior text")] = None,
+        timeout: Annotated[float, Field(description="Wait timeout s")] = 15.0,
+        image_format: Annotated[Literal["png", "jpeg"], Field(description="Image fmt")] = "jpeg",
+        include_image: Annotated[bool, Field(description="Inline image")] = True,
         target_id: Annotated[str | None, Field(description="Tab ID")] = None,
-        port: Annotated[int | None, Field(description="Local CDP port")] = None,
-        profile: Annotated[str, Field(description="Profile name")] = "default",
-        compact: Annotated[bool, Field(description="Return compact text")] = True,
+        port: Annotated[int | None, Field(description="CDP port")] = None,
+        profile: Annotated[str, Field(description="Profile")] = "default",
+        compact: Annotated[bool, Field(description="Compact text")] = True,
     ) -> Any:
-        """Inspect page zero-Runtime.enable: snapshot, read, screenshot, or wait_change (zero-polling diff wait)."""
+        """Zero-Runtime perceive: snapshot, read (decode_pua), screenshot, wait_change, local decode."""
         if action == "snapshot":
             resp = await svc.snapshot(
                 since=since, region=region, selector=selector, max_elements=max_elements,
@@ -316,7 +304,13 @@ def register_minimal_mcp_tools(
             return _format_mcp_reply(resp, compact=compact)
         if action == "read":
             resp = await svc.read(
-                region=region, full_page=full_page, max_chars=max_chars,
+                region=region, full_page=full_page, max_chars=max_chars, decode_pua=decode_pua,
+                target_id=target_id, port=port, profile=profile, on_pause="wait",
+            )
+            return _format_mcp_reply(resp, compact=compact)
+        if action == "decode":
+            resp = await svc.decode(
+                clip=clip or region, ref=ref, selector=selector, digits=digits,
                 target_id=target_id, port=port, profile=profile, on_pause="wait",
             )
             return _format_mcp_reply(resp, compact=compact)

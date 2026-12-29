@@ -278,9 +278,10 @@ _CORE_COMMAND_SPECS: tuple[CommandSpec, ...] = (
             CliArgSpec(("--region",), param="region", default=None, has_default=True, help="Optional CSS viewport region 'x,y,width,height'"),
             CliArgSpec(("--full-page",), param="full_page", action="store_true", coerce=bool, help="Include offscreen text across the full document"),
             CliArgSpec(("--max-chars",), param="max_chars", arg_type=int, default=4000, has_default=True, coerce=int, help="Maximum characters to return (1-50000)"),
+            CliArgSpec(("--decode-pua",), param="decode_pua", action="store_true", coerce=bool, help="Locally decode WebFont PUA glyphs with 0 Vision LLM tokens"),
             _TAB_ARG,
         ),
-        mcp_params=("region", "full_page", "max_chars", "target_id", "on_pause", "dialog_policy", "profile", "port"),
+        mcp_params=("region", "full_page", "max_chars", "decode_pua", "target_id", "on_pause", "dialog_policy", "profile", "port"),
         mcp_default_overrides=(("on_pause", "wait"),),
     ),
     CommandSpec(

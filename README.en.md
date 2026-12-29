@@ -19,7 +19,9 @@ Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a C
 - **7×24 background `watch`.** Lock watchers onto background tabs (`--tab` / `--url-pattern`), filter noise via `--region` / `--selector` / `--title-regex` or in-memory WebSocket frame filters (zero raw payload echo), emit redacted `--include-region-diff` excerpts, choose `--overflow coalesce|queue`, and enable `--keep-alive`, `--auto-reconnect`, and `--on-health-exec` alerts.
 - **Deterministic replay with a gate.** `recipe` replays frequent flows at **0 tokens** using semantic anchors and parameters, with strict start-URL/anchor preconditions. Before an irreversible step (submit, pay, delete) it **stops and waits for you**. If the site changed, it stops and hands the agent a fresh snapshot to self-heal instead of blindly running the old plan.
 - **Human-paced input.** Natural mouse trajectories, typing cadence with breathing pauses, anti-multi-window and non-click new-tab guards (`NEW_TAB_BLOCKED`) to avoid tripping risk controls.
-- **Batch + daemon.** Multi-step `batch` in one process/connection with semantic `match`, `wait_text` and `assert_text`; a lightweight daemon keeps warm CDP sessions so step latency stays low.
+- **Single-browser multi-window Spaces & local profile inventory.** Run concurrent agents on one shared stock Chrome without collisions via `space start <name>` / `--space <name>` — each Space owns its own window, tab filtering, pause gate, and HWND-pinned native blue border (`space finish <name>` closes only that Space). Stopped `status` reports saved login state, and `profiles` lists all local profiles read-only.
+- **All-model speed & low-token `run` + human offscreen auto-scroll.** Collapse multi-step read/decide/act loops into one warm process via `oone-browser run script.py` (native top-level `await`, buffered stdout, pause hard-stop, 1-line trailing status bar, 100% routed through `BrowserService` zero-`Runtime.enable` human kinematics). Offscreen `@eN` targets auto-scroll into view via real sinusoidal CDP `mouseWheel` bursts (never JS `scrollIntoView()`).
+- **Zero-vision-token local encrypted-number decoding (`decode` / `read --decode-pua`).** Built-in 3-layer offline pipeline (0-dep pure-stdlib 7-segment/blocky digit decoder + zero-install Windows WinRT / macOS Vision OCR + optional `[ocr]` extra) with per-page PUA codepoint caching decodes WebFont PUA glyphs, CSS decoys, `<canvas>`, and `<svg>` numbers locally, falling back honestly to `needs_vision: true` below 0.85 confidence.
 
 ## Quick start
 
@@ -111,7 +113,7 @@ Honest architectural comparison, including where OONE loses:
 | Takeover | **Native overlay (Win/macOS), click-to-stop, double-Esc, zero-token wait** | Dashboard viewing | Space hand-off | Headed viewing | — |
 | Replay | **Semantic recipe + irreversible-step gate, 0 tokens** | Saved flows (experimental) | Scripts | — | Test scripts |
 | Debugging (console/network/perf) | Redacted `logs` (network/resources/alerts; raw JS console intentionally off for zero `Runtime.enable`) | Partial | Partial | **Best in class** | Strong (trace/mock) |
-| Parallel tasks | Single instance per profile (`--profile` for isolated multi-profile) | Named sessions | **Spaces** | — | Grid/CI |
+| Parallel tasks | **Single-browser multi-window Spaces (`--space`) + per-window pinned overlays & multi-profile** | Named sessions | **Spaces** | — | Grid/CI |
 | Install | uv + Python 3.12 | Native binary | Finished browser app | npx | npx |
 | License | AGPL-3.0 / Commercial | Apache-2.0 | MIT repo, closed browser | BSD-3-Clause | Apache-2.0 |
 
