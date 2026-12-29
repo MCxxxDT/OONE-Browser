@@ -15,7 +15,7 @@ from .core.cdp_http import clear_session_isolated_worlds
 from .core.redaction import redact_text
 from .core.transport import RawCdpSession
 from .errors import ErrorCode, TargetNotFoundError
-from .models import ElementBounds
+from .models import ElementBounds, SnapshotElement
 
 _CLICK_HIT_TEST_JS_TEMPLATE = r"""
 (() => {
@@ -536,3 +536,107 @@ def summarize_type_verification(
     if not verified:
         out["verification_warning"] = "active_element_not_editable" if not editable else "value_length_unchanged"
     return out
+
+
+async def _wheel_elem_into_view(
+    session: RawCdpSession,
+    elem: SnapshotElement,
+    live_fence: dict[str, Any] | None,
+    *,
+    vp_w: float,
+    vp_h: float,
+    margin_y: float,
+    hi: Any,
+    refresh_fn: Callable[[SnapshotElement, dict[str, Any] | None], Awaitable[SnapshotElement]],
+    read_fence_fn: Callable[[RawCdpSession], Awaitable[dict[str, Any] | None]],
+    fast: bool,
+    sleep_fn: Callable[[float], Awaitable[None]] | None,
+    max_steps: int,
+) -> tuple[SnapshotElement, dict[str, Any] | None, bool]:
+    """Bounded human-paced mouseWheel loop moving an offscreen target near comfortable viewport center."""
+    scrolled = False
+    stalled = 0
+    max_burst = max(240.0, vp_h * 0.72)
+    for _ in range(max(1, int(max_steps))):
+        prev_cy = float(elem.bounds.center_y)
+        need_y = prev_cy - (vp_h * 0.45)
+        step_y = max(-max_burst, min(max_burst, need_y))
+        if abs(step_y) < 12.0:
+            break
+        cx = float(elem.bounds.center_x)
+        wx = max(40.0, min(vp_w - 40.0, cx if 40.0 <= cx <= (vp_w - 40.0) else vp_w * 0.5))
+        wy = max(90.0, min(vp_h - 40.0, vp_h * 0.5))
+        await hi.wheel(step_y, x=wx, y=wy, focus=True)
+        scrolled = True
+        await wait_for_scroll_settle(session, x=wx, y=wy, fast=fast, sleep_fn=sleep_fn)
+        live_fence = await read_fence_fn(session) or live_fence
+        elem = await refresh_fn(elem, live_fence)
+        cy = float(elem.bounds.center_y)
+        if margin_y <= cy <= (vp_h - margin_y):
+            break
+        stalled = stalled + 1 if abs(cy - prev_cy) < 4.0 else 0
+        if stalled >= 2:
+            break
+    return elem, live_fence, scrolled
+
+
+async def ensure_elem_in_viewport(
+    session: RawCdpSession,
+    elem: SnapshotElement,
+    live_fence: dict[str, Any] | None,
+    *,
+    allow_offscreen_ref: bool,
+    make_human_input: Callable[[], Any],
+    refresh_fn: Callable[[SnapshotElement, dict[str, Any] | None], Awaitable[SnapshotElement]],
+    read_fence_fn: Callable[[RawCdpSession], Awaitable[dict[str, Any] | None]],
+    fast: bool = False,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    max_steps: int = 10,
+) -> tuple[SnapshotElement, dict[str, Any] | None, bool]:
+    """Human-paced wheel auto-scroll when an `@eN` target lies outside the current viewport.
+
+    Uses ONLY real CDP `mouseWheel` bursts via `HumanInput.wheel(...)` (never JS `scrollIntoView()`).
+    Raises `ELEMENT_OCCLUDED` (`center_outside_viewport`) if still unreachably offscreen after retries.
+    """
+    if allow_offscreen_ref:
+        return elem, live_fence, False
+
+    vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
+    vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
+    cx, cy = float(elem.bounds.center_x), float(elem.bounds.center_y)
+
+    if vp_h <= 40.0 or vp_w <= 40.0:
+        if cx < 0 or cy < 0:
+            raise TargetNotFoundError(
+                f"Target {elem.ref} center ({cx}, {cy}) is outside the viewport; scroll into view or pass --force.",
+                code=ErrorCode.ELEMENT_OCCLUDED,
+                details={"ref": elem.ref, "reason": "center_outside_viewport", "bounds": elem.bounds.model_dump()},
+            )
+        return elem, live_fence, False
+
+    margin_y = min(24.0, vp_h * 0.1)
+    if margin_y <= cy <= (vp_h - margin_y) and 0.0 <= cx <= vp_w:
+        return elem, live_fence, False
+
+    scrolled = False
+    if cy < margin_y or cy > (vp_h - margin_y):
+        elem, live_fence, scrolled = await _wheel_elem_into_view(
+            session, elem, live_fence,
+            vp_w=vp_w, vp_h=vp_h, margin_y=margin_y,
+            hi=make_human_input(), refresh_fn=refresh_fn, read_fence_fn=read_fence_fn,
+            fast=fast, sleep_fn=sleep_fn, max_steps=max_steps,
+        )
+        cx, cy = float(elem.bounds.center_x), float(elem.bounds.center_y)
+
+    if cx < 0.0 or cy < 0.0 or cx > vp_w or cy > vp_h:
+        raise TargetNotFoundError(
+            f"Target {elem.ref} center ({cx}, {cy}) is outside the viewport after auto-scroll; scroll manually or pass --force.",
+            code=ErrorCode.ELEMENT_OCCLUDED,
+            details={
+                "ref": elem.ref,
+                "reason": "center_outside_viewport",
+                "auto_scroll_attempted": scrolled,
+                "bounds": elem.bounds.model_dump(),
+            },
+        )
+    return elem, live_fence, scrolled

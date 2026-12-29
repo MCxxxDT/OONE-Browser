@@ -11,6 +11,7 @@ from .action_drag import resolve_drag_endpoints, run_drag_with_probe
 from .action_probes import (
     clamp_box_to_viewport,
     enforce_hit_test_guard,
+    ensure_elem_in_viewport,
     probe_active_input_state,
     probe_click_target,
     probe_scroll_state,
@@ -237,8 +238,10 @@ class ActionExecutor:
         partial_coords_msg: str,
         negative_coords_msg: str,
         allow_offscreen_ref: bool = False,
+        profile: str = "default",
+        fast: bool | None = None,
     ) -> tuple[float | None, float | None, float, float, str | None, SnapshotElement | None]:
-        """Validate and resolve `--ref @eN` (with page-fence + viewport clamp) or explicit `(x, y)`."""
+        """Validate and resolve `--ref @eN` (with page-fence + human auto-scroll + viewport clamp) or `(x, y)`."""
         resolved_ref: str | None = None
         resolved_elem: SnapshotElement | None = None
         if ref is not None:
@@ -252,12 +255,15 @@ class ActionExecutor:
                 live_fence=live_fence,
             )
             elem = await self._refresh_drifted_elem_bounds(session, store, elem, live_fence)
-            if not allow_offscreen_ref and (elem.bounds.center_x < 0 or elem.bounds.center_y < 0):
-                raise TargetNotFoundError(
-                    f"Target {elem.ref} center ({elem.bounds.center_x}, {elem.bounds.center_y}) is outside the viewport; scroll into view or pass --force.",
-                    code=ErrorCode.ELEMENT_OCCLUDED,
-                    details={"ref": elem.ref, "reason": "center_outside_viewport", "bounds": elem.bounds.model_dump()},
-                )
+            eff_fast = is_fast_mode(fast)
+            elem, live_fence, _ = await ensure_elem_in_viewport(
+                session, elem, live_fence,
+                allow_offscreen_ref=allow_offscreen_ref,
+                make_human_input=lambda: self._make_human_input(session, fast=eff_fast, profile=profile, command="scroll"),
+                refresh_fn=lambda e, f: self._refresh_drifted_elem_bounds(session, store, e, f),
+                read_fence_fn=read_page_fence,
+                fast=eff_fast, sleep_fn=self._sleep_fn,
+            )
             vp_w = float((live_fence or {}).get("viewport_w") or 0.0)
             vp_h = float((live_fence or {}).get("viewport_h") or 0.0)
             x, y, width, height = clamp_box_to_viewport(
@@ -383,7 +389,7 @@ class ActionExecutor:
             session, store, x=x, y=y, ref=ref, width=width, height=height, required=True,
             partial_coords_msg="Provide either --ref @eN or both --x and --y.",
             negative_coords_msg="Click coordinates and box dimensions must be non-negative.",
-            allow_offscreen_ref=force,
+            allow_offscreen_ref=force, profile=profile, fast=fast,
         )
         assert rx is not None and ry is not None
         if click_count < 1 or click_count > 3:
@@ -424,21 +430,11 @@ class ActionExecutor:
 
         verb = "正在长按" if hold_val > 0 else "正在点击"
         return await self._execute_guarded_action(
-            session,
-            store,
-            profile=profile,
-            command="click",
+            session, store, profile=profile, command="click",
             overlay_label=f"{verb} {resolved_ref}" if resolved_ref else f"{verb}目标",
-            pace=pace,
-            fast=fast,
-            visibility=visibility,
-            ownership=ownership,
+            pace=pace, fast=fast, visibility=visibility, ownership=ownership,
             lease_ttl=max(60.0, 30.0 + hold_val / 1000.0),
-            track_tabs=True,
-            in_batch=in_batch,
-            before_x=float(rx),
-            before_y=float(ry),
-            run_fn=_do_click,
+            track_tabs=True, in_batch=in_batch, before_x=float(rx), before_y=float(ry), run_fn=_do_click,
         )
 
     async def drag(
@@ -516,27 +512,16 @@ class ActionExecutor:
         ownership: OwnershipMode = "none",
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
         rx, ry, width, height, resolved_ref, resolved_elem = await self._resolve_target_box(
-            session,
-            store,
-            x=x,
-            y=y,
-            ref=ref,
-            width=width,
-            height=height,
-            required=False,
+            session, store, x=x, y=y, ref=ref, width=width, height=height, required=False,
             partial_coords_msg="Both --x and --y must be provided together when focusing before typing.",
             negative_coords_msg="Coordinates and box dimensions must be non-negative.",
+            allow_offscreen_ref=force, profile=profile, fast=fast,
         )
         if not force and resolved_elem is not None and resolved_elem.disabled:
             raise TargetNotFoundError(
                 f"Target {resolved_elem.ref} ({resolved_elem.role} {resolved_elem.name!r}) is disabled; refusing type (pass --force to override).",
                 code=ErrorCode.ELEMENT_DISABLED,
-                details={
-                    "ref": resolved_elem.ref,
-                    "role": resolved_elem.role,
-                    "name": resolved_elem.name,
-                    "reason": "snapshot_disabled",
-                },
+                details={"ref": resolved_elem.ref, "role": resolved_elem.role, "name": resolved_elem.name, "reason": "snapshot_disabled"},
             )
 
         async def _do_type(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
@@ -632,6 +617,7 @@ class ActionExecutor:
             session, store, x=x, y=y, ref=ref, width=width, height=height, required=False,
             partial_coords_msg="Both --x and --y must be provided together when targeting a scroll box.",
             negative_coords_msg="Scroll coordinates and box dimensions must be non-negative.",
+            profile=profile, fast=fast,
         )
 
         async def _do_scroll(hi: HumanInput) -> tuple[dict[str, Any], float | None, float | None]:
@@ -689,6 +675,7 @@ class ActionExecutor:
             session, store, x=x, y=y, ref=ref, width=width, height=height, required=True,
             partial_coords_msg="Provide either --ref @eN or both --x and --y.",
             negative_coords_msg="Hover coordinates must be non-negative.",
+            profile=profile, fast=fast,
         )
         assert rx is not None and ry is not None
         dwell_clamped = max(0, min(3000, int(dwell_ms or 0)))

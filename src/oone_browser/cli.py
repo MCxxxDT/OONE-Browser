@@ -187,50 +187,23 @@ def build_parser() -> argparse.ArgumentParser:
                 arg_spec.register(sub_p)
     space_sub.add_parser("list", parents=[sub_common], help="List active Spaces on the host profile")
 
-    # 4. CLI-only lifecycle / streaming commands (`daemon`, `watch`, `mcp`).
+    # 4. CLI-only lifecycle / streaming / scripting commands (`daemon`, `watch`, `mcp`, `run`).
     p_daemon = sub.add_parser("daemon", parents=[sub_common], help="Manage per-profile local background daemon")
     p_daemon.add_argument("daemon_action", choices=["start", "status", "stop"], help="Daemon lifecycle command")
     p_daemon.add_argument("--idle-timeout", type=float, default=1800.0, help="Auto-exit idle timeout in seconds")
 
-    p_watch = sub.add_parser("watch", parents=[sub_common], help="Zero-LLM generic page state change watcher")
-    p_watch.add_argument("--modes", default="nav,title,dom_digest", help="Comma-separated modes")
-    p_watch.add_argument("--tab", dest="target_id", default=None, help="Lock watcher to a specific tab target_id")
-    p_watch.add_argument("--url-pattern", default=None, help="Lock watcher to first open tab matching URL substring/glob")
-    p_watch.add_argument("--region", default=None, help="Scoped CSS viewport clip x,y,w,h for dom_digest")
-    p_watch.add_argument("--selector", default="", help="Scoped CSS selector for dom_digest")
-    p_watch.add_argument("--title-regex", default=None, help="Only trigger title events when regex match changes")
-    p_watch.add_argument("--url-contains", default="", help="Optional generic URL substring filter for network mode")
-    p_watch.add_argument("--ws-url-contains", default="", help="Optional WebSocket URL substring filter for network mode")
-    p_watch.add_argument("--payload-contains", action="append", default=None, help="Repeatable WS payload inclusion filter (matched in memory only)")
-    p_watch.add_argument("--payload-exclude", action="append", default=None, help="Repeatable WS payload exclusion filter (e.g. heartbeat)")
-    p_watch.add_argument("--min-bytes", type=int, default=64, help="Min payload bytes for network mode")
-    p_watch.add_argument("--include-region-diff", action="store_true", help="Include redacted diff excerpt (requires --region or --selector)")
-    p_watch.add_argument("--overflow", choices=["coalesce", "queue"], default="coalesce", help="Callback overflow strategy")
-    p_watch.add_argument("--max-queue-size", type=int, default=32, help="Bounded queue size when --overflow queue")
-    p_watch.add_argument("--keep-alive", action="store_true", help="Enable periodic gentle tab liveness probes")
-    p_watch.add_argument("--keep-alive-interval", type=float, default=45.0, help="Keep-alive probe interval in seconds")
-    p_watch.add_argument("--auto-reconnect", action="store_true", help="Automatically reconnect after CDP disconnects")
-    p_watch.add_argument("--reconnect-backoff", type=float, default=2.0, help="Base reconnect backoff seconds")
-    p_watch.add_argument("--max-reconnect-attempts", type=int, default=0, help="Max reconnect attempts (0=unlimited)")
-    p_watch.add_argument("--debounce", type=float, default=1.5)
-    p_watch.add_argument("--min-interval", type=float, default=5.0)
-    p_watch.add_argument("--poll-interval", type=float, default=2.0)
-    p_watch.add_argument("--quiet-tail", type=float, default=2.0)
-    p_watch.add_argument("--exec", dest="exec_cmd", default=None, help="External callback command string")
-    p_watch.add_argument("--exec-json", default=None, help="External callback JSON argv array")
-    p_watch.add_argument("--on-health-exec", dest="on_health_exec_cmd", default=None, help="External callback command for health events")
-    p_watch.add_argument("--on-health-exec-json", default=None, help="External callback JSON argv array for health events")
-    p_watch.add_argument("--callback-timeout", type=float, default=120.0)
-    p_watch.add_argument("--no-suppress-during-callback", action="store_true")
-    p_watch.add_argument("--once", action="store_true", help="Exit after first detected change event")
-    p_watch.add_argument("--max-events", type=int, default=None, help="Stop after emitting N events")
+    from .script_runner import register_run_subparser
+    from .watcher_filters import register_watch_subparser
+
+    register_watch_subparser(sub, sub_common)
+    register_run_subparser(sub, sub_common)
 
     p_mcp = sub.add_parser("mcp", parents=[sub_common], help="Run reserved MCP Server over stdio")
     p_mcp.add_argument("--transport", choices=["stdio"], default="stdio")
     p_mcp.add_argument(
         "--toolsets",
         default="all",
-        help="MCP toolset preset or comma-separated groups (all, minimal [standalone 5-tool preset], core, files, control, overlay, recipes, state)",
+        help="MCP toolset preset or comma-separated groups (all, minimal [standalone 5-tool preset], core, spaces, files, control, overlay, recipes, state)",
     )
 
     return parser
@@ -488,7 +461,18 @@ async def _execute_cli_only_command(
     ndjson_writer: Any,
     *,
     injected_service: BrowserService | None = None,
+    stdin_text: str | None = None,
 ) -> tuple[CommandResponse, int]:
+    if cmd == "run":
+        from .script_runner import execute_run_cli_command
+
+        try:
+            return await execute_run_cli_command(
+                args, paths, injected_service=injected_service, stdin_text=stdin_text
+            )
+        except OoneBrowserError as exc:
+            return _error_response("run", args.profile, exc)
+
     if cmd == "daemon":
         from .daemon import ensure_daemon_running, ping_daemon, stop_daemon
         from .models import CommandResponse
@@ -655,6 +639,7 @@ async def _execute_parsed_args(
         _get_service,
         ndjson_writer,
         injected_service=service,
+        stdin_text=stdin_text,
     )
 
 
@@ -781,6 +766,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not resp.ok:
             sys.stderr.write(resp.model_dump_json() + "\n")
             sys.stderr.flush()
+    elif resp.command == "run" and not bool(getattr(args, "output_json", False)):
+        out_text = str((resp.data or {}).get("output") or "")
+        if not out_text and resp.error is not None:
+            out_text = f"[oone error: {resp.error.code}] {resp.error.message}"
+        if out_text:
+            sys.stdout.write(out_text.rstrip("\n") + "\n")
+            sys.stdout.flush()
     elif compact:
         _write_cli_output(resp.model_dump(), compact=True)
     else:
