@@ -18,7 +18,7 @@ OONE Browser operates on a **single-machine, single-OS-user desktop** where a co
 ### Explicit Non-Goals (Where OONE Browser Is NOT a Security Boundary)
 - **Not a defense against a compromised OS user account or local malware**: any process running under the same OS user (or root/Administrator) already has access to the user's Chrome profile, `0600` local files, UDS sockets, and `127.0.0.1` loopback ports.
 - **Not a browser sandbox**: untrusted web pages are isolated by Chromium's own site isolation and OS sandbox, not by OONE Browser.
-- **Not a semantic prompt-injection firewall**: page content returned by `read`, `snapshot`, or `screenshot` originates from untrusted websites and enters the host agent's context window. The host agent and user remain responsible for treating web content as untrusted data (OONE's structural gates — `EXTERNAL_STATE_IMPORT_BLOCKED`, `NEW_TAB_BLOCKED`, recipe risk gates, and click-to-takeover — act as defense-in-depth checkpoints, not a semantic LLM classifier).
+- **Not a semantic prompt-injection firewall**: page content returned by `read`, `snapshot`, `wait_change`, or `screenshot` originates from untrusted websites and enters the host agent's context window. OONE strips visually hidden DOM traps (`display:none`, `visibility:hidden`, `opacity < 0.05`, `1px` overflow-clipped/tiny-font spans, `font-size < 1px`, transparent text `rgba(...,0)`, zero-clip/scale) across `read`, `snapshot`, `wait_change`, and `watch`, and marks returned page text with lightweight untrusted-data boundaries (`<<<UNTRUSTED_PAGE_DATA>>>` in compact/MCP replies, `content_trust: "untrusted_page_data"` in JSON, plus MCP server `instructions`). However, visible phishing messages rendered normally on the page (such as an unsigned external chat message) still enter context as data; the host agent and user remain responsible for treating web content as untrusted data (OONE's structural gates — `EXTERNAL_STATE_IMPORT_BLOCKED`, `NEW_TAB_BLOCKED`, recipe risk gates, and click-to-takeover — act as defense-in-depth checkpoints, not a semantic LLM classifier).
 
 ---
 
@@ -104,7 +104,7 @@ OONE Browser operates on a **single-machine, single-OS-user desktop** where a co
 
 ### Honest Limits (Non-Goals)
 - **Heuristic coverage**: redaction relies on field types, labels, and regexes. Non-standard proprietary tokens without known prefixes/labels, free-form PII (street addresses, non-CN phone formats, bank numbers in body prose), or secrets rendered visually inside `screenshot` pixel buffers are **not** automatically masked.
-- **Not a DLP or prompt-injection filter**: visible non-secret page text returned by `read` or `snapshot` is passed to the calling agent as-is.
+- **Not a DLP or semantic prompt-injection filter**: visually hidden DOM traps (`opacity:0`, `1px×1px` hidden/clipped spans, `font-size:0`, `color:transparent`) are stripped before extraction, and compact/MCP perception replies wrap external page text in `<<<UNTRUSTED_PAGE_DATA>>>` boundaries (neutralizing nested breakout markers); visible non-secret page text is still passed to the calling agent as untrusted data.
 
 ---
 

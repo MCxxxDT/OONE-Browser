@@ -1,7 +1,7 @@
 [project]
 name = "oone-browser"
 version = "0.14.0"
-description = "General-purpose, human-paced raw CDP browser interaction CLI and MCP server for multimodal Coding Agents."
+description = "Default first-choice stock-browser automation CLI & MCP server for Coding Agents — open URLs, click, fill forms, screenshot, extract data, QA & watch with zero-Runtime.enable stealth, compact snapshots, multi-window Spaces, local decoding, and native human takeover."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"

@@ -46,7 +46,8 @@ _VISIBILITY_HELPERS_JS = r"""
   };
   const isZeroClip = (st) => {
     const clip = st.clip || '';
-    if (/rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)/i.test(clip)) return true;
+    const rm = clip.match(/rect\(\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*\)/i);
+    if (rm && (parseFloat(rm[2]) - parseFloat(rm[4]) <= 1 || parseFloat(rm[3]) - parseFloat(rm[1]) <= 1)) return true;
     const cp = st.clipPath || '';
     if (!cp || cp === 'none') return false;
     if (/inset\(\s*(?:50%|100%)/i.test(cp) || /circle\(\s*0(?:px|%)?/i.test(cp)) return true;
@@ -74,6 +75,12 @@ _VISIBILITY_HELPERS_JS = r"""
         } else if (CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY)) {
           const r = el.getBoundingClientRect();
           if (r.width <= 1 || r.height <= 1) hidden = true;
+        } else {
+          const fs = parseFloat(st.fontSize || '12');
+          if (!Number.isNaN(fs) && fs <= 2) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 && r.height <= 1) hidden = true;
+          }
         }
       }
     }
@@ -198,9 +205,18 @@ _VISIBILITY_HELPERS_JS = r"""
     if (right - left < 4 || bottom - top < 4) return null;
     return { left, top, right, bottom, width: right - left, height: bottom - top };
   };
+  const isTextVisuallyHidden = (el, win) => {
+    if (!el || el.nodeType !== 1) return false;
+    const st = (win || window).getComputedStyle(el);
+    if (!st) return false;
+    if (parseBgAlpha(st.color) < 0.05) return true;
+    const fs = parseFloat(st.fontSize || '12');
+    return !Number.isNaN(fs) && fs < 1;
+  };
   const fastText = (el, win) => {
     if (!el) return '';
     if (el.childElementCount === 0) {
+      if (isTextVisuallyHidden(el, win)) return '';
       return String(el.textContent || '').replace(/\s+/g, ' ').trim();
     }
     const parts = [];
@@ -210,6 +226,7 @@ _VISIBILITY_HELPERS_JS = r"""
       const node = stack.pop();
       if (!node) continue;
       if (node.nodeType === 3) {
+        if (node.parentElement && isTextVisuallyHidden(node.parentElement, win)) continue;
         const s = String(node.nodeValue || '').trim();
         if (s) parts.push(s);
         continue;

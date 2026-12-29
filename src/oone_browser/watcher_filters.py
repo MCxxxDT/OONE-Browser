@@ -50,9 +50,25 @@ _SCOPED_DIGEST_JS_TEMPLATE = r"""
       if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return true;
       const op = parseFloat(st.opacity || '1');
       if (!Number.isNaN(op) && op < 0.05) return true;
+      if (st.overflow === 'hidden' || st.overflow === 'clip' || st.overflowX === 'hidden' || st.overflowY === 'hidden') {
+        const r = cur.getBoundingClientRect();
+        if (r.width <= 1 || r.height <= 1) return true;
+      }
+      const clip = st.clip || '';
+      const rm = clip.match(/rect\(\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*\)/i);
+      if (rm && (parseFloat(rm[2]) - parseFloat(rm[4]) <= 1 || parseFloat(rm[3]) - parseFloat(rm[1]) <= 1)) return true;
       cur = cur.parentElement;
     }
     return false;
+  };
+  const isTextHidden = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const st = window.getComputedStyle(el);
+    if (!st) return false;
+    const c = st.color || '';
+    if (c === 'transparent' || /rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*0(?:\.0+)?\s*\)/i.test(c)) return true;
+    const fs = parseFloat(st.fontSize || '12');
+    return !Number.isNaN(fs) && fs < 1;
   };
 
   const intersectsRegion = (rc) => {
@@ -94,7 +110,7 @@ _SCOPED_DIGEST_JS_TEMPLATE = r"""
       const chunk = (node.nodeValue || '').trim();
       if (!chunk) continue;
       if (REGION || SELECTOR) {
-        if (parent && isHidden(parent)) continue;
+        if (parent && (isHidden(parent) || isTextHidden(parent))) continue;
       }
       if (REGION) {
         let rc = null;

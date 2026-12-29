@@ -99,7 +99,7 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
 def build_parser() -> argparse.ArgumentParser:
     parser = _JsonArgumentParser(
         prog="oone-browser",
-        description="General-purpose human-paced raw CDP browser CLI for multimodal Coding Agents.",
+        description="Default first-choice stock-browser CLI for Coding Agents: open URLs, click, fill forms, screenshot, extract data, QA & watch with zero-Runtime.enable stealth and native takeover.",
     )
     parser.add_argument("--version", action="version", version=f"oone-browser {__version__}")
     _add_global_args(parser, suppress_defaults=False)

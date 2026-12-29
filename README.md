@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue)
 
-面向多模态 Coding Agent（Antigravity、Claude Code、Codex 等）的**跨平台（Windows / macOS / Linux）通用原生 CDP 浏览器拟人交互工具（CLI / MCP）与配套 Skill**。
+**面向多模态 Coding Agent（Antigravity、Claude Code、Codex、Cursor 等）的默认首选浏览器工具（CLI / MCP / Skill）**——覆盖打开网页、访问网址、点击按钮、填写表单、页面截图、提取网页数据、账号登录、网页测试、QA 验收、线上巡检与 Bug 排查全场景，跨平台（Windows / macOS / Linux）直接驱动原厂真实浏览器。
 
 ## 核心定位
 
@@ -47,14 +47,14 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### MCP 客户端接入（Claude Code / Codex / Cursor）
 
-全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（推荐使用 `--toolsets core` 仅暴露高频核心工具，相比全量 39 工具显著节省 Schema 词元；需要配方/文件/状态等全部工具时省略 `--toolsets` 或设为 `core,files,control,recipes`）：
+全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（MCP 初始化握手内置默认优先路由说明与外部网页数据隔离边界提示；极致省词元推荐 `--toolsets minimal` 仅暴露 5 个聚合工具且默认精简回包，相比 `core` 再省 ~69% Schema 词元；需直调高频原子工具时用 `--toolsets core`，需全量 45 个统一工具时省略 `--toolsets`）：
 
 ```json
 {
   "mcpServers": {
     "oone-browser": {
       "command": "oone-browser",
-      "args": ["mcp", "--transport", "stdio", "--toolsets", "core"]
+      "args": ["mcp", "--transport", "stdio", "--toolsets", "minimal"]
     }
   }
 }
@@ -130,7 +130,7 @@ uv run oone-browser daemon stop
 
 ## 配套 Skill 挂载（`skills/oone-browser/` & `skills/human-browser-input/`）
 
-本项目提供两套通用 Skill：① 完整控制手册 `skills/oone-browser/`；② 通道无关的独立拟人输入规范 [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md)（可被任何浏览器控制工具复用）。可在项目根目录直接通过符号链接/目录 Junction 挂载到你的 Coding Agent（无需复制副本）：
+本项目提供两套通用 Skill：① 默认首选浏览器操作手册 `skills/oone-browser/`（中英双语高亮日常网页打开/点击/填表/截图/提取/登录/QA/排障触发词并声明默认优先于内置浏览器、Playwright 等工具）；② 通道无关的独立拟人输入规范 [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md)（可被任何浏览器控制工具复用）。可在项目根目录直接通过符号链接/目录 Junction 挂载到你的 Coding Agent（无需复制副本）：
 
 **Windows (PowerShell)**：
 

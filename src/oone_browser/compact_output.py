@@ -9,7 +9,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
+
+_UNTRUSTED_START = "<<<UNTRUSTED_PAGE_DATA>>>"
+_UNTRUSTED_END = "<<<END_UNTRUSTED_PAGE_DATA>>>"
+_UNTRUSTED_MARKER_RE = re.compile(r"<<<\s*(?:END_)?UNTRUSTED_PAGE_DATA\s*>>>", re.IGNORECASE)
+
+
+def _wrap_untrusted_page_data(text: str) -> str:
+    """Frame external page text with an unmistakable data boundary while neutralizing delimiter breakouts."""
+    safe = _UNTRUSTED_MARKER_RE.sub("[stripped_boundary_tag]", text)
+    return f"{_UNTRUSTED_START}\n{safe}\n{_UNTRUSTED_END}"
 
 
 def is_compact_output_enabled(explicit_flag: bool | None) -> bool:
@@ -79,7 +90,7 @@ def _append_inline_diff(lines: list[str], data: dict[str, Any]) -> None:
             hdr += f" delta={diff['base_snapshot_id']}"
         elif diff.get("fallback_reason"):
             hdr += f" full({diff['fallback_reason']})"
-        lines.append(hdr)
+        lines.append(f"{hdr} [untrusted]")
     txt = str(diff.get("text") or "").strip()
     if txt:
         lines.append(txt)
@@ -142,7 +153,8 @@ _ACTION_FORMATTERS = {
 def _fmt_batch_text_op(idx: Any, op: str, sdata: dict[str, Any], _ms: int, lines: list[str]) -> None:
     if sdata.get("text"):
         lines.append(f"--- step#{idx} {op} ---")
-        lines.append(str(sdata["text"]).strip())
+        txt = str(sdata["text"]).strip()
+        lines.append(_wrap_untrusted_page_data(txt) if op == "read" else txt)
         _append_pua_if_present(lines, sdata)
     else:
         lines.append(f"  step#{idx} {op} ok")
@@ -345,7 +357,7 @@ def _fmt_snapshot(data: dict[str, Any], _meta: dict[str, Any], _elapsed_ms: int)
         hdr += f" delta={data.get('base_snapshot_id', '')}"
     elif isinstance(data.get("delta"), dict) and data["delta"].get("fallback_reason"):
         hdr += f" full({data['delta']['fallback_reason']})"
-    lines = [hdr]
+    lines = [f"{hdr} [untrusted]"]
     if data.get("text"):
         lines.append(str(data["text"]).strip())
     _append_pua_if_present(lines, data)
@@ -361,7 +373,7 @@ def _fmt_read(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> l
     fl = (" [" + ",".join(flags) + "]") if flags else ""
     lines = [f"OK read | {data.get('title', '')} | {data.get('url', '')}{fl} {elapsed_ms}ms"]
     if data.get("text"):
-        lines.append(str(data["text"]).strip())
+        lines.append(_wrap_untrusted_page_data(str(data["text"]).strip()))
     _append_pua_if_present(lines, data)
     return lines
 
@@ -373,10 +385,9 @@ def _fmt_wait_change(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: in
     lines = [hdr]
     added = data.get("added_lines") if isinstance(data.get("added_lines"), list) else []
     if added:
-        lines.append("[ADDED]")
-        lines.extend(str(ln) for ln in added[:30])
+        lines.append(_wrap_untrusted_page_data("[ADDED]\n" + "\n".join(str(ln) for ln in added[:30])))
     elif data.get("text"):
-        lines.append(str(data["text"]).strip())
+        lines.append(_wrap_untrusted_page_data(str(data["text"]).strip()))
     return lines
 
 

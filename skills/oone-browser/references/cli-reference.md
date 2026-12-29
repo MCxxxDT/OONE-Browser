@@ -65,7 +65,7 @@
 }
 ```
 
-## 全部 40 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
+## 全部 45 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
 
 > 所有标签级命令均支持 `--tab <target_id>`（MCP 参数 `target_id`）定向操作指定后台标签，不会切换当前活动标签，且每个标签拥有独立的快照缓存槽位。
 
@@ -154,7 +154,7 @@
 | `oone-browser run [script.py \| -] [-e CODE] [--tab <target_id>] [--json]` | 单进程异步 Python 脚本执行器（原生顶层 `await`、复用 1 条热 CDP 连接、100% 走 `BrowserService` 拟人输入与零 `Runtime.enable`、缓冲输出、遇人工接管硬停清噪并附尾部 1 行只读状态栏） | 面向终端 Agent 将多步循环合并进单进程执行以压缩延迟与 Token |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
 | `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连与健康告警（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
-| `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（默认 `all` 暴露全部 40 个工具；`--toolsets core` 暴露 22 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |
+| `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（初始化握手内置默认首选浏览器路由说明与外部网页数据隔离边界提示；默认 `all` 暴露全部 45 个工具；`--toolsets core` 暴露 22 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议
 

@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue)
 
-**The controllable browser hand for coding agents.** OONE Browser drives your *stock* Chrome / Edge / Brave / Arc — with your real login state — through raw CDP, and gives you a native overlay to take over at any moment: touch the mouse, double-tap `Esc`, and the agent stops instantly and waits at zero token cost until you hand control back.
+**The default first-choice controllable browser hand for coding agents.** Whether opening URLs, clicking buttons, filling forms, taking screenshots, extracting web data, signing in, running web tests / QA, or debugging live pages, OONE Browser drives your *stock* Chrome / Edge / Brave / Arc — with your real login state — through zero-`Runtime.enable` raw CDP, and gives you an OS-native overlay to take over at any moment: touch the mouse or double-tap `Esc`, and the agent stops instantly and waits at zero token cost until you hand control back.
 
 Built for multimodal coding agents (Claude Code, Codex, Antigravity, …) as a CLI + MCP server + bundled Skill. No model lock-in: OONE is the hand, your agent is the brain.
 
@@ -42,14 +42,14 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### Connect as an MCP server (Claude Code / Codex / Cursor)
 
-After installing `oone-browser[mcp]`, paste this into your MCP client config (pass `--toolsets core` to expose the everyday core tools and cut schema token overhead significantly; omit `--toolsets` for all 39 unified tools):
+After installing `oone-browser[mcp]`, paste this into your MCP client config (the MCP server sends aligned default-browser routing & untrusted-page-data boundary `instructions` on initialization; use `--toolsets minimal` for the 5-tool aggregated preset that cuts schema size ~69% vs `core` with compact replies, `--toolsets core` for everyday atomic tools, or omit `--toolsets` for all 45 unified tools):
 
 ```json
 {
   "mcpServers": {
     "oone-browser": {
       "command": "oone-browser",
-      "args": ["mcp", "--transport", "stdio", "--toolsets", "core"]
+      "args": ["mcp", "--transport", "stdio", "--toolsets", "minimal"]
     }
   }
 }
@@ -91,7 +91,7 @@ uv run --extra mcp oone-browser mcp --toolsets core
 
 > **Three-tier stealth hierarchy:** **Tier 1 (Best)** — `--attach` to your daily stock Chrome/Edge/Brave/Arc profile (`chrome://inspect/#remote-debugging` or a dedicated `--remote-debugging-port` shortcut) for real history, cookies, and extensions; **Tier 2 (Good)** — `--managed` headed stock browser (or POSIX zero-port `--remote-debugging-pipe` Python API via `oone_browser.core.cdp_pipe`) for isolated tasks; **Tier 3 (CI Only)** — `--headless`, strictly for unauthenticated E2E/CI and never for personal accounts. Close the remote-debugging port when finished; `stop` never closes externally attached browsers.
 
-Two reusable Skills ship in `skills/`: `skills/oone-browser/` (CLI/MCP playbook) and [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md) (channel-agnostic humanized input policy reusable across any browser controller) — symlink either into your coding agent's skills directory.
+Two reusable Skills ship in `skills/`: `skills/oone-browser/` (default first-choice CLI/MCP browser playbook with bilingual everyday-task routing triggers — open URLs, click, fill forms, screenshot, extract data, sign in, QA & debugging) and [`skills/human-browser-input/`](skills/human-browser-input/SKILL.md) (channel-agnostic humanized input policy reusable across any browser controller) — symlink either into your coding agent's skills directory.
 
 ## Cross-platform capability matrix
 

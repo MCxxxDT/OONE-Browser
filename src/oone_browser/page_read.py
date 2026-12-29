@@ -18,6 +18,7 @@ from .screenshot import parse_clip_spec
 _READ_TEXT_JS_TEMPLATE = r"""
 (() => {
   const REGION = __REGION_JSON__;
+  const SELECTOR = __SELECTOR_JSON__;
   const FULL_PAGE = __FULL_PAGE__;
   const MAX_CHARS = __MAX_CHARS__;
   const REDACT = __REDACT__;
@@ -97,7 +98,8 @@ _READ_TEXT_JS_TEMPLATE = r"""
 
   const isZeroClip = (st) => {
     const clip = st.clip || '';
-    if (/rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)/i.test(clip)) return true;
+    const rm = clip.match(/rect\(\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*,?\s*([-\d.]+)(?:px)?\s*\)/i);
+    if (rm && (parseFloat(rm[2]) - parseFloat(rm[4]) <= 1 || parseFloat(rm[3]) - parseFloat(rm[1]) <= 1)) return true;
     const cp = st.clipPath || '';
     if (!cp || cp === 'none') return false;
     if (/inset\(\s*(?:50%|100%)/i.test(cp) || /circle\(\s*0(?:px|%)?/i.test(cp)) return true;
@@ -189,6 +191,12 @@ _READ_TEXT_JS_TEMPLATE = r"""
         } else if ((CLIP_OVERFLOWS.has(st.overflow) || CLIP_OVERFLOWS.has(st.overflowX) || CLIP_OVERFLOWS.has(st.overflowY))) {
           const r = el.getBoundingClientRect();
           if (r.width <= 1 || r.height <= 1) hidden = true;
+        } else {
+          const fs = parseFloat(st.fontSize || '12');
+          if (!Number.isNaN(fs) && fs <= 2) {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 && r.height <= 1) hidden = true;
+          }
         }
       }
     }
@@ -349,8 +357,10 @@ _READ_TEXT_JS_TEMPLATE = r"""
           }
         } else if (node.nodeType === 3) {
           const txt = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
-          if (txt) {
-            const pel = node.parentElement;
+          const pel = node.parentElement;
+          const pst = pel ? (win || window).getComputedStyle(pel) : null;
+          const pfs = pst ? parseFloat(pst.fontSize || '12') : 12;
+          if (txt && !(pst && (parseBgAlpha(pst.color) < 0.05 || (!Number.isNaN(pfs) && pfs < 1)))) {
             const hasPua = PUA_RE.test(txt);
             const hardOnly = FULL_PAGE && !REGION;
             let measuredRc = null;
@@ -390,9 +400,10 @@ _READ_TEXT_JS_TEMPLATE = r"""
       flushLine();
     };
 
-    const root = document.body || document.documentElement;
-    if (root) walkSubtree(root, document, window, 0, 0);
-    return { lines, puaSpans, truncated, overlayDropped };
+    const root = SELECTOR ? document.querySelector(SELECTOR) : (document.body || document.documentElement);
+    if (SELECTOR && !root) return { found: false, lines, puaSpans, truncated, overlayDropped };
+    if (root && !(SELECTOR && isHiddenEl(root, window))) walkSubtree(root, document, window, 0, 0);
+    return { found: Boolean(root), lines, puaSpans, truncated, overlayDropped };
   };
 
   let pass = runReadPass(false);
@@ -403,6 +414,7 @@ _READ_TEXT_JS_TEMPLATE = r"""
   }
 
   return JSON.stringify({
+    found: pass.found,
     url: location.href || '',
     title: document.title || '',
     ready_state: String(document.readyState || ''),
@@ -465,28 +477,7 @@ def _text_matches(haystack: str, needle: str, *, case_sensitive: bool) -> bool:
     return needle.lower() in haystack.lower()
 
 
-async def read_page_text(
-    session: RawCdpSession,
-    *,
-    region: str | dict[str, Any] | None = None,
-    full_page: bool = False,
-    max_chars: int = 4000,
-    redact: bool = True,
-    timeout: float = 4.0,
-) -> dict[str, Any]:
-    """Read clean visible text from the current viewport, CSS region, or full page without Runtime.enable."""
-    if max_chars <= 0 or max_chars > 50000:
-        raise InvalidArgsError(f"max_chars must be between 1 and 50000, got {max_chars}")
-    parsed_region = parse_clip_spec(region)
-    expr = (
-        _READ_TEXT_JS_TEMPLATE.replace(
-            "__REGION_JSON__", json.dumps(parsed_region) if parsed_region is not None else "null"
-        )
-        .replace("__FULL_PAGE__", "true" if full_page else "false")
-        .replace("__MAX_CHARS__", str(int(max_chars)))
-        .replace("__REDACT__", "true" if redact else "false")
-    )
-    parsed: dict[str, Any] = {}
+async def _eval_read_payload(session: RawCdpSession, expr: str, timeout: float) -> dict[str, Any]:
     for attempt in range(2):
         raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
         if isinstance(raw, str) and raw.startswith("{"):
@@ -496,8 +487,34 @@ async def read_page_text(
                     if obj.get("is_top") is False and attempt == 0:
                         clear_session_isolated_worlds(session)
                         continue
-                    parsed = obj
+                    return obj
         break
+    return {}
+
+
+async def read_page_text(
+    session: RawCdpSession,
+    *,
+    region: str | dict[str, Any] | None = None,
+    selector: str | None = None,
+    full_page: bool = False,
+    max_chars: int = 4000,
+    redact: bool = True,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Read clean visible text from the current viewport, CSS region/selector, or full page without Runtime.enable."""
+    if max_chars <= 0 or max_chars > 50000:
+        raise InvalidArgsError(f"max_chars must be between 1 and 50000, got {max_chars}")
+    parsed_region = parse_clip_spec(region)
+    clean_sel = str(selector).strip() if selector and str(selector).strip() else None
+    expr = (
+        _READ_TEXT_JS_TEMPLATE.replace("__REGION_JSON__", json.dumps(parsed_region) if parsed_region is not None else "null")
+        .replace("__SELECTOR_JSON__", json.dumps(clean_sel) if clean_sel is not None else "null")
+        .replace("__FULL_PAGE__", "true" if full_page else "false")
+        .replace("__MAX_CHARS__", str(int(max_chars)))
+        .replace("__REDACT__", "true" if redact else "false")
+    )
+    parsed = await _eval_read_payload(session, expr, timeout)
 
     text_val = str(parsed.get("text") or "")
     if redact:
@@ -510,7 +527,7 @@ async def read_page_text(
     has_pua = bool(pua_info["detected"] or pua_spans)
 
     result: dict[str, Any] = {
-        "target_id": str(session.tab_id or ""),
+        "target_id": str(getattr(session, "tab_id", None) or ""),
         "url": url_clean,
         "title": title_clean,
         "ready_state": ready_state,
@@ -526,8 +543,11 @@ async def read_page_text(
         "char_count": len(text_val),
         "truncated": bool(parsed.get("truncated")),
         "font_obfuscation_detected": has_pua,
+        "content_trust": "untrusted_page_data",
         "text": text_val,
     }
+    if clean_sel is not None:
+        result["found"] = bool(parsed.get("found", True))
     if parsed.get("overlay_backdrop_detected"):
         result["overlay_backdrop_detected"] = True
     if has_pua:
@@ -674,18 +694,6 @@ async def wait_for_page_text(
             wall_elapsed += step
 
 
-_SELECTOR_TEXT_JS_TEMPLATE = r"""
-(() => {
-  const sel = __SEL_JSON__;
-  const el = document.querySelector(sel);
-  if (!el) return JSON.stringify({ found: false, text: '' });
-  const raw = String(el.innerText || el.textContent || '').replace(/\r\n/g, '\n');
-  const lines = raw.split('\n').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
-  return JSON.stringify({ found: true, text: lines.join('\n') });
-})()
-"""
-
-
 async def _read_scoped_change_text(
     session: RawCdpSession,
     *,
@@ -694,23 +702,18 @@ async def _read_scoped_change_text(
     max_chars: int,
     timeout: float,
 ) -> str:
-    if selector and str(selector).strip():
-        expr = _SELECTOR_TEXT_JS_TEMPLATE.replace("__SEL_JSON__", json.dumps(str(selector).strip()))
-        raw = await session.evaluate_isolated(expr, await_promise=False, timeout=timeout)
-        if isinstance(raw, str) and raw.startswith("{"):
-            with suppress(json.JSONDecodeError):
-                obj = json.loads(raw)
-                if isinstance(obj, dict) and obj.get("found"):
-                    return redact_text(str(obj.get("text") or ""))[:max_chars]
-        return ""
+    clean_sel = str(selector).strip() if selector and str(selector).strip() else None
     res = await read_page_text(
         session,
-        region=region,
-        full_page=False,
+        region=None if clean_sel else region,
+        selector=clean_sel,
+        full_page=bool(clean_sel),
         max_chars=max_chars,
         redact=True,
         timeout=timeout,
     )
+    if clean_sel and res.get("found") is False:
+        return ""
     return str(res.get("text") or "")
 
 
@@ -767,6 +770,7 @@ async def wait_for_page_change(
                 "region": parse_clip_spec(region) if region is not None else None,
                 "added_lines": added[:40],
                 "char_count": len(cur),
+                "content_trust": "untrusted_page_data",
                 "text": cur,
             }
         elapsed_now = max(0.0, float(clk.monotonic()) - start_mono)
@@ -780,6 +784,7 @@ async def wait_for_page_change(
                 "region": parse_clip_spec(region) if region is not None else None,
                 "added_lines": [],
                 "char_count": len(last_text),
+                "content_trust": "untrusted_page_data",
                 "text": last_text,
             }
         step = soak_step if max(elapsed_now, wall_elapsed) >= 5.0 else fast_step
