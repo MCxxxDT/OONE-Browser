@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sys
 import threading
 import time
 from typing import Any, Literal
@@ -219,14 +220,41 @@ def read_overlay_info(paths: BrowserPaths, profile: str = "default") -> dict[str
         return None
 
 
+def _get_pid_start_time_darwin(pid: int) -> int | None:
+    """Return an O(1) microsecond process start timestamp via Darwin libproc `PROC_PIDTBSDINFO`."""
+    import ctypes
+    import struct
+
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        proc_pidinfo = lib.proc_pidinfo
+        proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        proc_pidinfo.restype = ctypes.c_int
+        # Darwin <sys/proc_info.h>: PROC_PIDTBSDINFO == 3, sizeof(struct proc_bsdinfo) == 136;
+        # pbi_status @ 4 (SZOMB == 5), pbi_pid @ 12, pbi_start_tvsec @ 120, pbi_start_tvusec @ 128.
+        buf = ctypes.create_string_buffer(136)
+        if proc_pidinfo(int(pid), 3, 0, buf, 136) < 136:
+            return None
+        pbi_status, _pbi_xstatus, pbi_pid = struct.unpack_from("=III", buf.raw, 4)
+        if pbi_pid != int(pid) or pbi_status == 5:
+            return None
+        sec, usec = struct.unpack_from("=QQ", buf.raw, 120)
+        val = int(sec) * 1_000_000 + int(usec)
+        return val if val > 0 else None
+    except (OSError, AttributeError, ValueError, struct.error):
+        return None
+
+
 def get_pid_start_time(pid: int) -> int | None:
-    """Return an O(1) OS-specific process creation/start timestamp token (Windows FILETIME / Linux procfs ticks)."""
+    """Return an O(1) OS-specific process creation/start timestamp token (Windows / macOS / Linux)."""
     if pid <= 0:
         return None
     if os.name == "nt":
         from .win32_gdiplus import get_pid_start_time_win32
 
         return get_pid_start_time_win32(pid)
+    if sys.platform == "darwin":
+        return _get_pid_start_time_darwin(pid)
     stat_path = Path(f"/proc/{int(pid)}/stat")
     try:
         raw = stat_path.read_text(encoding="utf-8", errors="ignore")

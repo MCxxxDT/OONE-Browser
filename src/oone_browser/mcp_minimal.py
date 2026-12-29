@@ -180,13 +180,25 @@ async def _dispatch_tools(svc: BrowserService, action: str, kw: dict[str, Any]) 
     if action == "state_import":
         if not kw["file_path"]:
             raise InvalidArgsError("state_import requires file_path.")
-        return await svc.state_import(file_path=kw["file_path"], profile=prof, port=port)
+        return await svc.state_import(
+            file_path=kw["file_path"],
+            allow_external=bool(kw["allow_external"]),
+            dry_run=bool(kw["dry_run"]),
+            profile=prof,
+            port=port,
+        )
     if action == "recipe_list":
         return await svc.recipe_list(profile=prof)
     if action == "recipe_run":
         if not kw["recipe_name"]:
             raise InvalidArgsError("recipe_run requires recipe_name.")
-        return await svc.recipe_run(kw["recipe_name"], variables=kw["variables"], profile=prof, port=port)
+        return await svc.recipe_run(
+            kw["recipe_name"],
+            variables=kw["variables"],
+            dry_run=bool(kw["dry_run"]),
+            profile=prof,
+            port=port,
+        )
     raise InvalidArgsError(f"Unsupported browser_tools action: {action!r}")
 
 
@@ -354,6 +366,8 @@ def register_minimal_mcp_tools(
         ref: Annotated[str | None, Field(description="Upload @eN ref")] = None,
         selector: Annotated[str | None, Field(description="CSS selector")] = None,
         file_path: Annotated[str | None, Field(description="State JSON path")] = None,
+        allow_external: Annotated[bool, Field(description="Allow external state_import")] = False,
+        dry_run: Annotated[bool, Field(description="Preview without writing")] = False,
         sub_action: Annotated[str | None, Field(description="Downloads sub-action")] = None,
         initiator: Annotated[str | None, Field(description="Logs initiator csv")] = None,
         exclude_url: Annotated[str | None, Field(description="Logs exclude csv")] = None,

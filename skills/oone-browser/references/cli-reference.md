@@ -112,7 +112,7 @@
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
 | `oone-browser state export --out <path> [--no-cookies] [--no-storage] [--url <url>]` | `browser_state_export` | 将 Cookie 与 `localStorage`/`sessionStorage` 导出为本机 `0600` 权限 JSON 文件；命令行仅回显条数与域名摘要，**零明文凭证泄露** |
-| `oone-browser state import --file <path> [--no-cookies] [--no-storage]` | `browser_state_import` | 从本地 JSON 恢复 Cookie 与 Web Storage，全程零明文回显 |
+| `oone-browser state import --file <path> [--no-cookies] [--no-storage] [--dry-run] [--allow-external]` | `browser_state_import` | 从本地 JSON 恢复 Cookie 与 Web Storage（零明文回显；对外接日常浏览器默认拦截 `EXTERNAL_STATE_IMPORT_BLOCKED` 附脱敏域名预览，可用 `--dry-run` 预检或 `--allow-external` 显式放行） |
 
 ### 5. 人工接管控制门（4 个）
 
@@ -163,7 +163,7 @@
 | `10` | `PORT_CONFLICT` | 端口被占用，或同 `profile` 已有存活 Chrome 锁定配置目录（请省略 `--port` 直接复用，或先 `stop`） |
 | `11` | `TAB_NOT_FOUND` / `STALE_TARGET` / `ELEMENT_DISABLED` / `ELEMENT_OCCLUDED` / `ASSERTION_FAILED` / `RECIPE_NOT_FOUND` / `RECIPE_STEP_FAILED` | 目标标签关闭、页面世代栅栏过期、控件禁用或被顶栏/浮层遮挡（确认后可 `--force`）、批内 `assert_text` 断言未满足，或配方步骤锚点失效/歧义 |
 | `12` | `ACTION_TIMEOUT` / `SCREENSHOT_FAILED` | 操作或截屏超时；**对有状态提交禁止盲目重试**，先 `status` + `read`/`snapshot` 核实现状 |
-| `13` | `NEW_TAB_BLOCKED` / `FORBIDDEN_CDP_METHOD` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签、物理拦截禁用 CDP 域，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
+| `13` | `NEW_TAB_BLOCKED` / `EXTERNAL_STATE_IMPORT_BLOCKED` / `FORBIDDEN_CDP_METHOD` / `RECIPE_PRECONDITION_MISMATCH` | 拦截非点击 URL 新开标签、拒绝向外部日常浏览器静默覆盖登录态（可 `--dry-run` 预检或 `--allow-external` 放行）、物理拦截禁用 CDP 域，或当前页面不满足配方前置网址/必选锚点（零点击退回常规 AI 流程） |
 | `13` | `JS_DIALOG_OPEN` | 在 `--dialog-policy manual` 下检测到未处理的浏览器原生弹窗（`alert`/`confirm`/`prompt`），可切回 `dismiss`/`accept` 或交由人工处理 |
 | `13` | `EXECUTION_PAUSED` / `EXECUTION_ABORTED` | 人工已暂停或中止执行；`paused` 时可执行 `await-resume` 等待交还，`aborted` 时彻底停止 |
 | `14` | `LOCK_TIMEOUT` | 同 profile 正有其他命令执行中（默认 60s 超时），等待片刻后再试 |

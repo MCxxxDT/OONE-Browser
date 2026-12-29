@@ -207,12 +207,25 @@ async def test_issue10_cookie_and_storage_export_import_never_leaks_secrets_to_s
         assert secret_token not in exp_json
         assert state_file.is_file()
 
-        r_imp, c_imp = await execute_cli_args(["state", "import", "--file", str(state_file)], service=svc)
+        # Attached external browser blocks state import by default (#46) with redacted domain preview.
+        r_blk, c_blk = await execute_cli_args(["state", "import", "--file", str(state_file)], service=svc)
+        assert r_blk.ok is False and c_blk == 13
+        assert r_blk.error is not None and r_blk.error.code == "EXTERNAL_STATE_IMPORT_BLOCKED"
+        assert ".example.invalid" in (r_blk.error.details.get("cookie_domains") or [])
+        assert secret_cookie not in r_blk.model_dump_json()
+        assert secret_token not in r_blk.model_dump_json()
+        assert imported_cookies == [] and not written_storage
+
+        r_imp, c_imp = await execute_cli_args(
+            ["state", "import", "--file", str(state_file), "--allow-external"],
+            service=svc,
+        )
         assert r_imp.ok is True and c_imp == 0
         assert r_imp.data is not None
         assert r_imp.data["cookies_imported"] == 1
         assert r_imp.data["local_storage_imported"] == 2
         assert r_imp.data["session_storage_imported"] == 1
+        assert r_imp.data["allow_external_used"] is True
         assert secret_cookie not in r_imp.model_dump_json()
         assert len(imported_cookies) == 1 and imported_cookies[0]["value"] == secret_cookie
         assert written_storage.get("called") is True

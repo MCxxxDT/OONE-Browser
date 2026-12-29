@@ -107,6 +107,7 @@ _COMMON_PARAM_DESCRIPTIONS: dict[str, str] = {
     "reading_chars": "Estimated chars for reading delay.",
     "cooldown": "Wait remaining pacing cooldown.",
     "dry_run": "Validate/plan without executing.",
+    "allow_external": "Allow overwriting cookies/storage in an externally attached browser (default: false).",
     "clip": "CSS crop 'x,y,width,height' or {x,y,width,height}.",
     "region": "CSS region 'x,y,width,height' or {x,y,width,height}.",
     "selector": "CSS selector scoping snapshot elements.",

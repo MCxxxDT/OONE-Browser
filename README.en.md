@@ -129,10 +129,13 @@ Rather than subjective star ratings, all OONE figures below come from our reprod
 
 If you need a full DevTools debugger, use Chrome DevTools MCP. If you need parallel task workspaces and don't mind switching browsers, ego is great. If you want your agent to operate *your* browser, with your accounts, while you can grab control back at any second — that's OONE.
 
-## Safety model
+## Safety & security model
+
+Full guarantee boundaries, explicit opt-out switches, and non-goals are documented in **[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md)** (and private vulnerability reporting in [SECURITY.md](SECURITY.md)):
 
 - Zero `Runtime.enable`; page JS runs in an isolated world; main-world fallback is **off by default** and explicitly marked when enabled.
-- Passwords and sensitive URLs are redacted from snapshots and reads.
+- `state import` **blocks writes to externally attached (`--attach`) daily browsers by default** (`EXTERNAL_STATE_IMPORT_BLOCKED`, exit `13`) with a redacted domain preview — use `--dry-run` to inspect or `--allow-external` to override.
+- Passwords and sensitive URLs are redacted from snapshots and reads; `type` never echoes typed text.
 - JavaScript dialogs are handled by policy (`--dialog-policy dismiss|accept|manual`, default dismiss) instead of bricking the page.
 - Daemon forwarding never re-executes a non-idempotent action on uncertain delivery; requests carry IDs with an idempotency cache.
 - `stop` verifies process identity before terminating anything it owns, and never closes an externally attached browser.
@@ -140,6 +143,7 @@ If you need a full DevTools debugger, use Chrome DevTools MCP. If you need paral
 
 ## Deep-dive docs & benchmarks
 
+- **Security Model & Guarantee Boundaries**: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) · [SECURITY.md](SECURITY.md)
 - **CDP Exposure Surface & Behavioral Stealth**: [docs/CDP_EXPOSURE_AND_STEALTH.md](docs/CDP_EXPOSURE_AND_STEALTH.md)
 - **Reproducible 5-Metric Benchmark Report**: [benchmarks/RESULTS.md](benchmarks/RESULTS.md) (`uv run python benchmarks/run_benchmark.py --offline --runs 5`)
 - **Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)

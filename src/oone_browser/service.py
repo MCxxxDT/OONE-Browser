@@ -373,11 +373,16 @@ class BrowserService(
                 with suppress(OSError):
                     self._paths.pending_dialog_flag_path(profile).touch()
             safe_details = redact_mapping(exc.details)
+            err_own = (
+                exc.details["ownership"]
+                if ownership == "none" and exc.details.get("ownership") in {"managed", "external", "none"}
+                else ownership
+            )
             return await self._build_error_response(
                 command=command,
                 profile=profile,
                 visibility=visibility,
-                ownership=ownership,
+                ownership=err_own,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 code=exc.code.value,
                 message=exc.message,

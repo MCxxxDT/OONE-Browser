@@ -175,8 +175,9 @@ OONE_RUN_E2E=1 uv run --extra mcp pytest -q -s tests/e2e/
 
 默认测试均基于本地内存模拟 CDP 通道、`FakeClock` 与临时目录运行，不访问外网、不启动真实浏览器、不写入系统真实用户数据目录；真实无头 Chrome E2E 默认跳过，仅在显式设置 `OONE_RUN_E2E=1` 或 `--run-e2e` 时运行。
 
-## 演进路线图、防风控文档与公开评测
+## 演进路线图、安全模型、防风控文档与公开评测
 
+- **安全模型与保证边界**（`recipe` 门禁 / `state import` 外部浏览器拦截 / 覆盖层与人工接管 / 脱敏范围 / 本地 CDP 与守护假设）：[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md)（漏洞私密上报见 [SECURITY.md](SECURITY.md)）
 - 演进路线图与协作规范：[docs/ROADMAP.md](docs/ROADMAP.md)
 - CDP 协议暴露面与行为防风控说明：[docs/CDP_EXPOSURE_AND_STEALTH.md](docs/CDP_EXPOSURE_AND_STEALTH.md)
 - 可复现五指标公开跑分报告：[benchmarks/RESULTS.md](benchmarks/RESULTS.md)（脚本见 [benchmarks/run_benchmark.py](benchmarks/run_benchmark.py)）

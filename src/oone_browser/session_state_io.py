@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .core.clock import Clock, DEFAULT_CLOCK, ensure_utc
 from .core.redaction import redact_text, redact_url
@@ -259,6 +260,66 @@ async def _write_web_storage(
     return 0, 0, {}
 
 
+def _extract_cookie_domains(clean_cookies: list[dict[str, Any]]) -> list[str]:
+    domains: set[str] = set()
+    for item in clean_cookies:
+        dom = str(item.get("domain") or "").strip()
+        if not dom and item.get("url"):
+            dom = (urlsplit(str(item["url"])).hostname or "").strip()
+        if dom:
+            domains.add(dom)
+    return sorted(domains)[:50]
+
+
+def _load_state_file(file_path: str | Path) -> tuple[Path, dict[str, Any]]:
+    clean_in = str(file_path or "").strip()
+    if not clean_in:
+        raise InvalidArgsError("Provide --file <path> pointing to a state export JSON file.")
+    src = Path(clean_in).expanduser().resolve()
+    if not src.is_file():
+        raise InvalidArgsError(f"State file not found: {src}", details={"path": str(src)})
+    try:
+        parsed = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise InvalidArgsError(f"Invalid state JSON file: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise InvalidArgsError("State JSON file must decode to a JSON object.")
+    return src, parsed
+
+
+def preview_session_state_import(
+    file_path: str | Path,
+    *,
+    include_cookies: bool = True,
+    include_storage: bool = True,
+) -> dict[str, Any]:
+    """Parse a state export JSON file and return a zero-secret preview of affected domains & storage counts."""
+    src, parsed = _load_state_file(file_path)
+    clean_cookies = _sanitize_import_cookies(parsed.get("cookies")) if include_cookies else []
+    loc_map = (
+        parsed.get("local_storage")
+        if include_storage and isinstance(parsed.get("local_storage"), dict)
+        else {}
+    )
+    ses_map = (
+        parsed.get("session_storage")
+        if include_storage and isinstance(parsed.get("session_storage"), dict)
+        else {}
+    )
+    raw_origin = str(parsed.get("origin") or "").strip()
+    return {
+        "path": str(src),
+        "origin": redact_url(raw_origin) if raw_origin else "",
+        "cookie_count": len(clean_cookies),
+        "cookie_domains": _extract_cookie_domains(clean_cookies),
+        "local_storage_count": len(loc_map),
+        "local_storage_keys": [redact_text(str(k)) for k in sorted(loc_map.keys())[:50]],
+        "session_storage_count": len(ses_map),
+        "session_storage_keys": [redact_text(str(k)) for k in sorted(ses_map.keys())[:50]],
+        "secrets_redacted_from_stdout": True,
+    }
+
+
 async def import_session_state(
     session: RawCdpSession,
     *,
@@ -268,23 +329,14 @@ async def import_session_state(
     timeout: float = 6.0,
 ) -> dict[str, Any]:
     """Import cookies & Web Storage from a local JSON file with zero secret echo in output."""
-    clean_in = str(file_path or "").strip()
-    if not clean_in:
-        raise InvalidArgsError("Provide --file <path> pointing to a state export JSON file.")
-    src = Path(clean_in).expanduser().resolve()
-    if not src.is_file():
-        raise InvalidArgsError(f"State file not found: {src}", details={"path": str(src)})
-
-    try:
-        parsed = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise InvalidArgsError(f"Invalid state JSON file: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise InvalidArgsError("State JSON file must decode to a JSON object.")
+    src, parsed = _load_state_file(file_path)
+    raw_origin = str(parsed.get("origin") or "").strip()
 
     cookies_imported = 0
+    cookie_domains: list[str] = []
     if include_cookies:
         clean_cookies = _sanitize_import_cookies(parsed.get("cookies"))
+        cookie_domains = _extract_cookie_domains(clean_cookies)
         if clean_cookies:
             await session.send("Network.setCookies", {"cookies": clean_cookies}, session_id=session.sid, timeout=timeout)
             cookies_imported = len(clean_cookies)
@@ -298,7 +350,9 @@ async def import_session_state(
     out: dict[str, Any] = {
         "imported": True,
         "path": str(src),
+        "origin": redact_url(raw_origin) if raw_origin else "",
         "cookies_imported": cookies_imported,
+        "cookie_domains": cookie_domains,
         "local_storage_imported": local_imported,
         "session_storage_imported": session_imported,
         "secrets_redacted_from_stdout": True,

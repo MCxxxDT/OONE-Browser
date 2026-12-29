@@ -53,7 +53,7 @@ metadata:
 1. **先复用、多标签隔离、不抢焦点**：先用只读 `status` 查活再 `start`；多标签快照按 `target_id` 自动分槽，后台定向操作一律传 `--tab <id>`，关闭标签用 `tab close <id>`；日常操作严禁无故 `show` 抢占前台焦点。
 2. **严禁非点击式 URL 新开标签**：进站后禁止 `navigate --new-tab`（默认硬拦截 `NEW_TAB_BLOCKED`），站内切换必须点击页面元素；`navigate` 支持 `--wait-until auto|complete|interactive|domcontentloaded|snapshot-ready`。
 3. **弹窗遮罩与滚动容器防踩坑**：`snapshot` 顶部出现 `[OVERLAY]` 先点浮层关闭/确认键；不带 `--ref/--x/--y` 的 `scroll` 会滚当前指针所在容器（滚整页请显式传空白坐标）；有状态提交结果不确定时严禁盲目重试。
-4. **节拍、文件、状态与零注入诊断**：默认 `--pace auto`（新独立任务可用 `wait --reset-pacing` 清零计数）；上传用 `upload`、下载用 `downloads`、登录态用 `state export/import`（本地 `0600` 零明文回显）；查接口报错用 `logs --initiator fetch,xhr --exclude-url "track,telemetry"`（全程零 `Runtime.enable`/`Console.enable`）。
+4. **节拍、文件、状态与诊断**：默认 `--pace auto`（新任务可 `wait --reset-pacing` 清零）；`upload`/`downloads` 传文件，`state export/import` 迁移登录态（`0600` 零明文；外接浏览器 `import` 默认拦截，可 `--dry-run` 预检或 `--allow-external` 放行）；`logs --initiator fetch,xhr --exclude-url "track,telemetry"` 查报错（零 `Runtime.enable`）。
 5. **原生覆盖层与零 Token 人工接管**：Windows/macOS 下 `start` 默认贴合零 DOM 覆盖层（`--no-overlay` 关闭，`OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 可从录屏隐藏）；用户点击页面（一碰即停）、0.8s 内双按 `Esc` 或点 `接管` 即静默挂起。遇登录/扫码/验证/支付立即 `show` + `pause --reason "manual_step"` + `await-resume`（零 Token 不断对话）。**恢复后出现 `paused_and_resumed: true` 必须先重新 `snapshot`/`screenshot`，严禁按旧坐标盲重放！**
 6. **固定流程 `recipe` 严格白名单**：仅用于用户明确确认的高频重复固定流程，**严禁用于探索性/一次性任务**；`recipe run` 遇接管默认 `--after-takeover handoff` 交回复核，不可逆步骤标 `irreversible: true`。
 7. **7×24 盯屏用 `watch`**：持续变化监听交由零 LLM `watch`（支持 `--tab`/`--url-pattern`/`--selector`/`--include-region-diff`/`--keep-alive`/`--auto-reconnect`/`--on-health-exec`，详见 `references/watch-recipes.md`），被唤醒的单轮任务做完即退。

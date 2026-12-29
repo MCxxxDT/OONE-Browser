@@ -12,7 +12,7 @@ from uuid import uuid4
 from ..core.clock import ensure_utc
 from ..core.redaction import redact_text
 from ..diagnostics import collect_page_logs
-from ..errors import BrowserConnectionError, InvalidArgsError, TargetNotFoundError
+from ..errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
 from ..overlay.protocol import resolve_overlay_hold_seconds
 from ..file_transfer import (
     configure_download_directory,
@@ -22,7 +22,7 @@ from ..file_transfer import (
 )
 from ..hooks import enforce_control_gate
 from ..models import CommandResponse, DialogPolicy, PauseBehavior, WatchEvent
-from ..session_state_io import export_session_state, import_session_state
+from ..session_state_io import export_session_state, import_session_state, preview_session_state_import
 from ..watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
 from ..watcher_filters import pick_target_id_by_url_pattern
 
@@ -157,28 +157,81 @@ class IoServiceMixin:
         *,
         include_cookies: bool = True,
         include_storage: bool = True,
+        allow_external: bool = False,
+        dry_run: bool = False,
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
     ) -> CommandResponse:
-        """Import cookies & Web Storage from a JSON file without echoing secrets."""
+        """Import cookies & Web Storage from a JSON file without echoing secrets.
+
+        Safety gate (#46): blocks writes into externally attached (`ownership != 'managed'`)
+        browsers by default so a misaddressed command cannot silently overwrite daily login state.
+        Pass `dry_run=True` to preview affected domains or `allow_external=True` to override.
+        """
         async def _op():
+            preview = preview_session_state_import(
+                file_path,
+                include_cookies=include_cookies,
+                include_storage=include_storage,
+            )
             async with self._sessions.attached_session(
                 profile=profile,
                 cdp_http=cdp_http,
                 port=port,
                 preserve_dialog_policy=True,
-            ) as (_store, _state, host, session, own):
+            ) as (_store, state, host, session, own):
                 vis = await host.async_get_window_visibility_state(session=session)
+                cdp_port = int(state.cdp_port or port or 0)
+                is_external = own != "managed"
+                if dry_run:
+                    data = {
+                        **preview,
+                        "dry_run": True,
+                        "imported": False,
+                        "ownership": own,
+                        "cdp_port": cdp_port,
+                        "requires_allow_external": is_external,
+                        "would_be_blocked": bool(is_external and not allow_external),
+                    }
+                    return data, vis, own, 0.0, None
+                if is_external and not allow_external:
+                    domains_preview = ", ".join(preview["cookie_domains"][:10]) or "(none)"
+                    raise OoneBrowserError(
+                        ErrorCode.EXTERNAL_STATE_IMPORT_BLOCKED,
+                        (
+                            f"Refused to import session state into externally attached browser "
+                            f"(ownership={own}, port={cdp_port}) to protect existing login sessions "
+                            f"(would write {preview['cookie_count']} cookies across [{domains_preview}] "
+                            f"and {preview['local_storage_count']}+{preview['session_storage_count']} "
+                            f"Web Storage entries). Inspect with --dry-run, target a --managed profile, "
+                            f"or re-run with --allow-external."
+                        ),
+                        recoverable=True,
+                        details={
+                            "ownership": own,
+                            "cdp_port": cdp_port,
+                            "allow_external_required": True,
+                            "cookie_count": preview["cookie_count"],
+                            "cookie_domains": preview["cookie_domains"],
+                            "origin": preview["origin"],
+                            "local_storage_count": preview["local_storage_count"],
+                            "session_storage_count": preview["session_storage_count"],
+                            "secrets_redacted_from_stdout": True,
+                        },
+                    )
                 data = await import_session_state(
                     session,
                     file_path=file_path,
                     include_cookies=include_cookies,
                     include_storage=include_storage,
                 )
+                data["dry_run"] = False
+                data["ownership"] = own
+                data["allow_external_used"] = bool(is_external and allow_external)
                 return data, vis, own, 0.0, None
 
-        return await self._run_command(command="state", profile=profile, use_lock=True, fn=_op)
+        return await self._run_command(command="state", profile=profile, use_lock=(not dry_run), fn=_op)
 
     async def logs(
         self: Any,
