@@ -21,7 +21,7 @@
 - **省 Token、提速、多窗口防撞车、本地解码四合一**：
   - **单浏览器多窗口空间隔离（Spaces）与档案盘点（`profiles`）**：一个 Chrome 内通过 `space start <name>` / `--space <name>` 为并行 Agent 各自创建独立窗口，共享真实登录态同时隔离标签、暂停门禁与按窗口句柄独立吸附的原生蓝框覆盖层（`space finish <name>` 仅关当前空间），`status` 停机时主动上报本机持久化登录态与唤醒提示，`profiles` 一键盘点本机所有档案；
   - **全模型极速脚本执行器（`oone-browser run`）+ 离屏自动拟人滚动**：将多步“读→判断→点击/输入/等待”循环收口进单进程顶层 `await` Python 脚本（1 条热 CDP 连接、缓冲输出、遇接管硬停清噪、尾部 1 行只读状态栏，100% 走 `BrowserService` 零 `Runtime.enable` 拟人输入）；点击/输入离屏 `@eN` 时自动用物理滚轮滚入视野（绝不注入 JS `scrollIntoView`）；
-  - **零视觉 Token 本地加密数字解码（`decode` / `read --decode-pua`）**：内置三层离线解码管线（零依赖纯 stdlib 7 段/几何像素数字解码 + Windows WinRT / macOS Vision 零安装原生 OCR + 可选 `[ocr]` 扩展），配合同页 PUA 码点缓存，直接解出 WebFont PUA 字体、CSS 诱饵、Canvas 与 SVG 加密数字，低置信度诚实返回 `needs_vision: true` 绝不瞎猜；
+  - **零视觉 Token 本地加密数字解码（`decode` / `read --decode-pua`）**：内置两层零依赖离线解码管线（纯 stdlib 7 段/几何像素数字解码 + Windows WinRT / macOS Vision 零安装原生 OCR），配合同页 PUA 码点缓存，直接解出 WebFont PUA 字体、CSS 诱饵、Canvas 与 SVG 加密数字；低置信度（含 Linux 常规字体）诚实返回 `needs_vision: true` 与极窄微裁坐标交多模态视觉模型读图，绝不瞎猜亦不引入重型第三方 OCR/ML 依赖；
   - `snapshot` / `read` / `batch` / `watch` / `daemon` / `recipe`：零 `Runtime.enable` 紧凑增量快照（`--since last`）、毫秒级可见文本速读、单连接批执行、7×24 零 LLM 监听、默认自动热守护与 0 Token 门禁配方。
 - **原生零 DOM 注入覆盖层、防自看隐身、一碰即停、前台双击 `Esc` 急停与零 Token 无缝等待**：
   - Windows（Win32 + GDI+ PARGB 双层分层透明窗，精准 `0px` 贴合浏览器真实视口）与 macOS（原生 AppKit / CoreGraphics 伴生窗）在操作系统窗口层贴合渲染微光边、随拟人轨迹移动的 Agent 光标与状态标签，以及顶部居中内凹控制胶囊（官方 OONE 标识 + `接管 / 交回 Agent / 终止任务`），**绝不向网页注入任何脚本或 DOM 节点**，默认对系统截屏可见方便复盘（可按需设 `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 排除出系统采集流），Z 轴仅紧贴目标浏览器正上方绝不压盖其他软件（Linux 端当前自动优雅降级，不渲染原生 OS 覆盖层与点击接管，核心 CDP/CLI/MCP/守护功能完整可用）；

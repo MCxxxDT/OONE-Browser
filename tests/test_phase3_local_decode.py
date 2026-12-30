@@ -190,3 +190,29 @@ async def test_cli_decode_file_and_compact_output(tmp_path: Path) -> None:
     compact = format_compact_response(resp.model_dump())
     assert "OK decode '907451'" in compact
     assert "stdlib_blocky_digits" in compact
+
+
+def test_linux_non_blocky_fallback_stays_zero_dep_and_honest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Issue #51 decision: no `[ocr]` extra / rapidocr dependency; Linux non-blocky text falls back cleanly."""
+    import oone_browser.local_decode as local_decode_mod
+
+    assert not hasattr(local_decode_mod, "_run_optional_rapidocr")
+    monkeypatch.setattr(local_decode_mod.sys, "platform", "linux")
+
+    blank_png = encode_gray_to_png(80, 40, bytearray([240] * (80 * 40)))
+    res = decode_image_bytes_sync(blank_png, digits_only=False)
+    assert res["decoded"] is False
+    assert res["needs_vision"] is True
+    assert res["engine"] == "none"
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for rel in (
+        "pyproject.toml",
+        "README.md",
+        "README.en.md",
+        "src/oone_browser/local_decode.py",
+        "skills/oone-browser/references/cli-reference.md",
+    ):
+        text = (repo_root / rel).read_text(encoding="utf-8")
+        assert "rapidocr" not in text.lower(), f"stale rapidocr reference in {rel}"
+        assert "[ocr]" not in text.lower(), f"stale [ocr] extra reference in {rel}"

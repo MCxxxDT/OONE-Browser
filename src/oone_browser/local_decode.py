@@ -1,10 +1,10 @@
-"""Zero-vision-token local encrypted-number & PUA WebFont decoder (3-layer offline pipeline).
+"""Zero-vision-token local encrypted-number & PUA WebFont decoder (2-layer zero-dep offline pipeline).
 
-Pipeline order (strictly 0 mandatory third-party deps, 0 network calls, 0 Vision LLM tokens on hit):
+Pipeline order (strictly 0 third-party ML/OCR deps, 0 network calls, 0 Vision LLM tokens on hit):
   Layer 1: Pure-Python stdlib 7-segment / blocky geometric digit decoder (<15ms, Windows/macOS/Linux).
   Layer 2: Zero-install OS-native OCR (Windows `Windows.Media.Ocr` / macOS `Vision`), batched across spans.
-  Layer 3: Optional `rapidocr_onnxruntime` if user installed `oone-browser[ocr]` (never mandatory).
-  Fallback: Honest `decoded=False, needs_vision=True, clip=[x,y,w,h]` when confidence < 0.85.
+  Fallback: Honest `decoded=False, needs_vision=True, clip=[x,y,w,h]` below 0.85 confidence (including
+            non-blocky glyphs on Linux) so multimodal agents read only a tiny micro-crop screenshot.
 """
 
 from __future__ import annotations
@@ -203,32 +203,6 @@ def _run_macos_vision_ocr_batch(paths: list[Path]) -> list[dict[str, Any]]:
     return [{"path": str(p), "ok": False, "lines": [], "text": ""} for p in paths]
 
 
-def _run_optional_rapidocr(image_bytes: bytes) -> dict[str, Any] | None:
-    """Layer 3 optional fallback when user explicitly installs `oone-browser[ocr]` (`rapidocr-onnxruntime`)."""
-    try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    try:
-        engine = RapidOCR()
-        result, _ = engine(image_bytes)
-        if not result:
-            return None
-        lines = [str(item[1]).strip() for item in result if len(item) >= 3 and str(item[1]).strip()]
-        confs = [float(item[2]) for item in result if len(item) >= 3]
-        if not lines:
-            return None
-        return {
-            "ok": True,
-            "lines": lines,
-            "text": "\n".join(lines),
-            "confidence": round(sum(confs) / max(1, len(confs)), 3),
-            "engine": "rapidocr_onnxruntime",
-        }
-    except (OSError, RuntimeError, ValueError, TypeError):
-        return None
-
-
 def _score_ocr_digit_line(line: str) -> tuple[str, str, float]:
     """Extract clean numeric value from one OCR line while rejecting garbled kanji/letter hallucinations."""
     compact = re.sub(r"\s+", "", str(line or ""))
@@ -328,7 +302,7 @@ def decode_image_bytes_sync(
     digits_only: bool = False,
     file_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the 3-layer offline local decoder synchronously on raw PNG/JPEG bytes."""
+    """Run the 2-layer zero-dependency offline local decoder synchronously on raw PNG/JPEG bytes."""
     t0 = time.monotonic()
     png_bytes = raw_bytes if raw_bytes[:8] == PNG_MAGIC else None
     if png_bytes is None and file_path is not None and sys.platform == "win32":
@@ -363,16 +337,6 @@ def decode_image_bytes_sync(
             l2["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
             return l2
         best_fail = l2
-
-    # Layer 3: Optional rapidocr_onnxruntime if user installed `oone-browser[ocr]`.
-    rapid = _run_optional_rapidocr(raw_bytes)
-    if rapid is not None:
-        l3 = _interpret_ocr_output(rapid, digits_only=digits_only, engine_name="rapidocr_onnxruntime")
-        if l3.get("decoded"):
-            l3["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
-            return l3
-        if float(l3.get("confidence") or 0.0) > float(best_fail.get("confidence") or 0.0):
-            best_fail = l3
 
     best_fail["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     best_fail["hint"] = "Local confidence below 0.85; fall back to targeted `screenshot --clip` for visual reading."
@@ -513,14 +477,10 @@ async def _run_pua_layer2_batch(
     engine_name, batch_res = await asyncio.to_thread(
         _run_os_ocr_batch_sync, [(png, "png") for _, png in pending_l2]
     )
-    for (idx, png_bytes), raw_entry in zip(pending_l2, batch_res):
+    for (idx, _png_bytes), raw_entry in zip(pending_l2, batch_res):
         span = target_spans[idx]
         raw_txt = str(span.get("raw_text") or "")
         l2 = _interpret_ocr_output(raw_entry, digits_only=False, engine_name=engine_name)
-        if not l2.get("decoded"):
-            rapid = await asyncio.to_thread(_run_optional_rapidocr, png_bytes)
-            if rapid is not None:
-                l2 = _interpret_ocr_output(rapid, digits_only=False, engine_name="rapidocr_onnxruntime")
         if l2.get("decoded") and l2.get("decoded_text"):
             dec_val = str(l2["decoded_text"])
             span.update({"decoded_text": dec_val, "digits": l2.get("digits"), "confidence": l2["confidence"], "engine": l2["engine"], "needs_vision": False})
