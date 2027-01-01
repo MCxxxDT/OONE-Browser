@@ -599,9 +599,10 @@ class HumanInput:
     ) -> tuple[int, int, int]:
         segs = 0
         idx = 0
+        fast_long_chunk = is_fast_mode(self._fast_mode) and len(run) > 24
         while idx < len(run):
             await self._check_control()
-            step = min(len(run) - idx, rng.randint(2, 5))
+            step = min(len(run) - idx, 24 if fast_long_chunk else rng.randint(2, 5))
             code = rng.choice(_IME_PROCESS_CODES)
             # Pair every IME chunk with trusted Process(vk=229) keyDown/keyUp so no direct insert occurs without keydown.
             ime_key = {

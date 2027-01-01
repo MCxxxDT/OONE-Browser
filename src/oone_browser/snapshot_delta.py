@@ -421,11 +421,67 @@ def compute_snapshot_delta(
     return delta_meta, delta_text
 
 
+async def resolve_ax_elements_progressive(
+    session: RawCdpSession,
+    candidates: list[dict[str, Any]],
+    *,
+    priority_roles: frozenset[str],
+    max_elements: int,
+    include_offscreen: bool,
+    vp_w: float,
+    vp_h: float,
+    scroll_y: float,
+    scope_bounds: tuple[float, float, float, float] | None,
+    resolve_one: Any,
+    build_elements: Any,
+    timeout: float = 2.0,
+) -> tuple[list[SnapshotElement], int, bool]:
+    """Resolve AX node bounds in progressive chunks so deep-scrolled/scoped views are never starved by offscreen top nodes."""
+    import asyncio
+
+    priority_cands = [c for c in candidates if c["role"] in priority_roles]
+    other_cands = [c for c in candidates if c["role"] not in priority_roles]
+    ordered = priority_cands + other_cands
+    if not ordered:
+        return [], 0, False
+
+    first_budget = max(max_elements, 240) if scope_bounds is not None else max_elements
+    chunk_size = max(first_budget * 2 + 40, 280)
+    allow_deep = (not include_offscreen) and (scope_bounds is not None or scroll_y > 0.0)
+    max_scan = min(len(ordered), 2400 if allow_deep else chunk_size)
+
+    sem = asyncio.Semaphore(32)
+    elements: list[SnapshotElement] = []
+    offscreen_count = 0
+    scanned = 0
+    while scanned < max_scan:
+        batch = ordered[scanned : min(scanned + chunk_size, max_scan)]
+        bounds_list = await asyncio.gather(
+            *[resolve_one(session, c["backend_id"], sem=sem, timeout=timeout) for c in batch]
+        )
+        batch_els, batch_off = build_elements(
+            batch, bounds_list, include_offscreen=include_offscreen, vp_w=vp_w, vp_h=vp_h
+        )
+        elements.extend(batch_els)
+        offscreen_count += batch_off
+        scanned += len(batch)
+        if not allow_deep:
+            break
+        if scope_bounds is not None:
+            in_scope, _ = filter_elements_by_scope(elements, scope_bounds)
+            if len(in_scope) >= max_elements:
+                break
+        elif len(elements) >= max_elements:
+            break
+    return elements, offscreen_count, scanned < len(ordered)
+
+
 __all__ = [
     "assign_stable_refs",
     "can_compute_delta",
     "capture_inline_snapshot_diff",
     "compute_snapshot_delta",
     "filter_elements_by_scope",
+    "resolve_ax_elements_progressive",
     "resolve_snapshot_scope_bounds",
 ]

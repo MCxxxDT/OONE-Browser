@@ -168,6 +168,12 @@ class PageHandle:
             self.target_id = str(data["target_id"])
         return data
 
+    async def back(self, *, steps: int = 1, wait_timeout: float = 8.0, wait_until: str = "auto") -> dict[str, Any]:
+        return await self._invoke("back", steps=steps, wait_timeout=wait_timeout, wait_until=wait_until)
+
+    async def forward(self, *, steps: int = 1, wait_timeout: float = 8.0, wait_until: str = "auto") -> dict[str, Any]:
+        return await self._invoke("forward", steps=steps, wait_timeout=wait_timeout, wait_until=wait_until)
+
     async def snapshot(self, *, interactive_only: bool = True, include_offscreen: bool = False,
                        include_elements: bool = False, max_elements: int = 120, since: str | None = None,
                        region: Any = None, selector: str | None = None, ref: str | None = None) -> dict[str, Any]:

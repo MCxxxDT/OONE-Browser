@@ -263,7 +263,7 @@ class SessionManager:
 
     async def start(
         self, *, profile: str = "default", cdp_http: str | None = None, port: int | None = None,
-        url: str | None = None, attach_only: bool = False, managed_only: bool = False,
+        url: str | None = None, resume_last_url: bool = False, attach_only: bool = False, managed_only: bool = False,
         browser_exe: str | None = None, wait_timeout: float = 10.0, new_tab: bool = False,
         allow_url_new_tab: bool = False,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
@@ -273,7 +273,7 @@ class SessionManager:
         explicit_http, explicit_port = _normalize_cdp_http(cdp_http, port)
         return await execute_session_start(
             self, profile=profile, explicit_http=explicit_http, explicit_port=explicit_port,
-            url=url, attach_only=attach_only, managed_only=managed_only, browser_exe=browser_exe,
+            url=url, resume_last_url=resume_last_url, attach_only=attach_only, managed_only=managed_only, browser_exe=browser_exe,
             wait_timeout=wait_timeout, new_tab=new_tab, allow_url_new_tab=allow_url_new_tab,
         )
 
@@ -680,6 +680,12 @@ class SessionManager:
                     await session.connect(timeout=2.0)
 
         try:
+            if session is not None and session.is_connected:
+                with suppress(Exception):
+                    pages = await session.get_page_targets()
+                    chosen = next((p for p in pages if p.get("targetId") == state.active_target_id), None) or (pages[0] if pages else None)
+                    if chosen and chosen.get("url"):
+                        store.record_last_url(redact_url(str(chosen["url"])))
             shutdown_res = await host.shutdown(session=session, force=force, include_external=include_external)
         finally:
             if owns_temp and session is not None:

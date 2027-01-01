@@ -98,11 +98,13 @@ def inspect_profile_persistence(paths: BrowserPaths, profile: str = "default") -
                 mtime_candidates.append(cand)
 
     db_updated = 0.0
+    last_url = ""
     db_path = paths.state_db_path(profile)
     if db_path.is_file():
         with suppress(OSError, ValueError):
             st = ProfileStateStore(db_path, profile=profile).load_state()
             db_updated = float(st.updated_at_utc or 0.0)
+            last_url = str(st.last_url or "")
 
     latest_ts = max(db_updated, _latest_mtime(mtime_candidates))
     active_spaces = [] if space_name else read_spaces_registry_names(paths, host_profile)
@@ -113,6 +115,8 @@ def inspect_profile_persistence(paths: BrowserPaths, profile: str = "default") -
         "last_used_at_utc": _fmt_epoch_utc(latest_ts),
         "active_spaces": active_spaces,
     }
+    if last_url:
+        result["last_url"] = last_url
     if space_name:
         result["space"] = space_name
         result["host_profile"] = host_profile
@@ -125,6 +129,12 @@ def build_stopped_resume_hint(persistence: dict[str, Any], *, profile: str) -> s
         return ""
     login_note = "saved login/cookie state detected" if persistence.get("has_saved_login_state") else "initialized profile data"
     prof_arg = f" --profile {profile}" if profile != "default" else ""
+    last_url = str(persistence.get("last_url") or "")
+    if last_url:
+        return (
+            f"Persistent managed profile found on disk ({login_note}; last_url={last_url}); "
+            f"run `oone-browser start --managed --resume{prof_arg}` to reopen the last page."
+        )
     return f"Persistent managed profile found on disk ({login_note}); run `oone-browser start --managed{prof_arg}` to resume."
 
 
@@ -180,6 +190,7 @@ def list_local_profiles(
                 "overlay_running": overlay_alive,
                 "daemon_running": daemon_alive,
                 "active_spaces": list(persistence["active_spaces"]),
+                "last_url": str(persistence.get("last_url") or ""),
                 "last_used_at_utc": persistence["last_used_at_utc"],
             }
         )

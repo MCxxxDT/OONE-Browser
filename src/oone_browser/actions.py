@@ -314,7 +314,7 @@ class ActionExecutor:
         run_fn: Callable[[HumanInput], Awaitable[tuple[dict[str, Any], float | None, float | None]]],
     ) -> tuple[dict[str, Any], float, dict[str, Any]]:
         """Shared control-gate, pacing, observer, tab-diff, and suppression-lease wrapper."""
-        eff_fast = is_fast_mode(fast)
+        eff_fast = is_fast_mode(fast) or (pace == "none")
         await enforce_control_gate(self._control_gate, profile=profile, command=command)
 
         paced_wait = await self._apply_pre_pace(store, pace=pace, fast=eff_fast, in_batch=in_batch)
@@ -398,7 +398,7 @@ class ActionExecutor:
             session, store, x=x, y=y, ref=ref, width=width, height=height, required=True,
             partial_coords_msg="Provide either --ref @eN or both --x and --y.",
             negative_coords_msg="Click coordinates and box dimensions must be non-negative.",
-            allow_offscreen_ref=force, profile=profile, fast=fast,
+            allow_offscreen_ref=force, profile=profile, fast=(True if pace == "none" else fast),
         )
         assert rx is not None and ry is not None
         if click_count < 1 or click_count > 3:
@@ -524,7 +524,7 @@ class ActionExecutor:
             session, store, x=x, y=y, ref=ref, width=width, height=height, required=False,
             partial_coords_msg="Both --x and --y must be provided together when focusing before typing.",
             negative_coords_msg="Coordinates and box dimensions must be non-negative.",
-            allow_offscreen_ref=force, profile=profile, fast=fast,
+            allow_offscreen_ref=force, profile=profile, fast=(True if pace == "none" else fast),
         )
         if not force and resolved_elem is not None and resolved_elem.disabled:
             raise TargetNotFoundError(

@@ -307,6 +307,7 @@ async def execute_session_start(
     explicit_http: str | None,
     explicit_port: int | None,
     url: str | None,
+    resume_last_url: bool = False,
     attach_only: bool,
     managed_only: bool,
     browser_exe: str | None,
@@ -317,11 +318,17 @@ async def execute_session_start(
     """Execute Scheme A start workflow cleanly on `SessionManager`."""
     if attach_only and managed_only:
         raise InvalidArgsError("Cannot specify both --attach and --managed.")
+    if resume_last_url and url is not None and str(url).strip():
+        raise InvalidArgsError("Provide either --url or --resume, not both.")
     if url is not None and str(url).strip():
         url = validate_chrome_start_url(url)
 
     store = mgr.make_store(profile)
     state = store.load_state()
+    resumed_from_last_url = False
+    if resume_last_url and not url and state.last_url:
+        url = validate_chrome_start_url(state.last_url)
+        resumed_from_last_url = True
     if state.control_status == "aborted":
         store.set_control_status("running", reason="")
         state = store.load_state()
@@ -409,6 +416,7 @@ async def execute_session_start(
         active_target_id=target_id,
         owned_pids=target.owned_pids,
     )
+    store.record_last_url(str(page_info.get("url") or ""))
 
     data: dict[str, Any] = {
         "cdp_http": target.cdp_http,
@@ -416,6 +424,7 @@ async def execute_session_start(
         "ownership": target.ownership,
         "launched_new": launched_new,
         "reused_existing": target.reused_existing,
+        "resumed_last_url": resumed_from_last_url,
         "browser_name": browser_name,
         "target_id": target_id,
         "navigated": navigated,
@@ -542,7 +551,7 @@ async def execute_session_navigate(
                             "timed_out": False,
                         },
                     )
-            store.clear_snapshot()
+            store.invalidate_active_snapshot(target_id=session.tab_id)
             commit_info = await wait_for_navigation_commit(
                 session,
                 expected_url=clean_url,
@@ -559,6 +568,7 @@ async def execute_session_navigate(
                 host.async_get_window_visibility_state(session=session),
                 mgr.collect_runtime_counts(session, host),
             )
+            store.record_last_url(str(page_info.get("url") or ""))
             dialogs_handled = session.consume_handled_dialogs()
             mw_fallback = session.consume_main_world_fallback_flag()
             is_partial = bool(commit_info.get("partial"))

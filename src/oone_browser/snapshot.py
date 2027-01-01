@@ -26,6 +26,7 @@ from .snapshot_delta import (
     can_compute_delta,
     compute_snapshot_delta,
     filter_elements_by_scope,
+    resolve_ax_elements_progressive,
     resolve_snapshot_scope_bounds,
 )
 from .snapshot_dom import collect_dom_supplement_full, merge_dom_supplement
@@ -381,20 +382,6 @@ def _extract_ax_candidates(
     return candidates
 
 
-def _select_candidates_for_lookup(
-    candidates: list[dict[str, Any]],
-    max_elements: int,
-) -> tuple[list[dict[str, Any]], bool]:
-    # Cap backend DOM lookups before resolving geometry while preserving form/action controls.
-    lookup_cap = min(len(candidates), max_elements * 2 + 40)
-    if len(candidates) <= lookup_cap:
-        return candidates, False
-    priority_cands = [c for c in candidates if c["role"] in FORM_PRIORITY_ROLES]
-    other_cands = [c for c in candidates if c["role"] not in FORM_PRIORITY_ROLES]
-    selected = priority_cands[:lookup_cap] + other_cands[: max(0, lookup_cap - len(priority_cands))]
-    return selected, True
-
-
 def _build_ax_elements(
     selected_candidates: list[dict[str, Any]],
     bounds_list: list[ElementBounds | None],
@@ -510,14 +497,20 @@ async def capture_ax_snapshot(
         session, frame_ids, timeout=timeout, main_frame_nodes=main_ax_nodes
     )
     candidates = _extract_ax_candidates(raw_entries, interactive_only=interactive_only)
-    lookup_budget = max(max_elements, 240) if scope_bounds is not None else max_elements
-    selected_candidates, truncated = _select_candidates_for_lookup(candidates, lookup_budget)
-    sem = asyncio.Semaphore(32)
-    bounds_list = await asyncio.gather(
-        *[_resolve_backend_node_bounds(session, c["backend_id"], sem=sem, timeout=min(2.0, timeout)) for c in selected_candidates]
-    )
-    elements, offscreen_count = _build_ax_elements(
-        selected_candidates, bounds_list, include_offscreen=include_offscreen, vp_w=vp_w, vp_h=vp_h
+    scroll_y_val = float(page_info.get("scroll_y") or 0.0)
+    elements, offscreen_count, truncated = await resolve_ax_elements_progressive(
+        session,
+        candidates,
+        priority_roles=FORM_PRIORITY_ROLES,
+        max_elements=max_elements,
+        include_offscreen=include_offscreen,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        scroll_y=scroll_y_val,
+        scope_bounds=scope_bounds,
+        resolve_one=_resolve_backend_node_bounds,
+        build_elements=_build_ax_elements,
+        timeout=min(2.0, timeout),
     )
     elements, occluded_count = await audit_ax_elements_visibility_detailed(
         session, elements, include_offscreen=include_offscreen, vp_w=vp_w, vp_h=vp_h, timeout=min(2.0, timeout)
@@ -575,6 +568,11 @@ async def capture_ax_snapshot(
         overlay_detected=overlay_detected,
         occluded_count=occluded_count,
     )
+    if scope_bounds is not None and not elements:
+        compact_text = (
+            f"{compact_text}\n[INFO] scoped snapshot returned 0 elements "
+            "(content may be non-interactive or lazy-rendered; try `read --region` or scroll slightly)"
+        )
     if visual_targets:
         vis_parts = []
         for vt in visual_targets:

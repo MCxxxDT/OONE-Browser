@@ -1,6 +1,6 @@
 # oone-browser CLI 与 MCP 全量参考手册（v0.14.0）
 
-> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **45 个服务级命令（CLI / MCP / Daemon 共享）** 与 **4 个 CLI 专属生命周期/流式/脚本命令（`run`、`daemon`、`watch`、`mcp`）**。
+> 本手册与统一命令注册表（`src/oone_browser/command_registry.py`、`src/oone_browser/command_registry_extra.py`）保持同步，覆盖全部 **47 个服务级命令（CLI / MCP / Daemon 共享）** 与 **4 个 CLI 专属生命周期/流式/脚本命令（`run`、`daemon`、`watch`、`mcp`）**。
 
 ## 全局选项
 
@@ -65,22 +65,24 @@
 }
 ```
 
-## 全部 45 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
+## 全部 47 个统一服务命令速查（CLI ↔ MCP 1:1 映射）
 
 > 所有标签级命令均支持 `--tab <target_id>`（MCP 参数 `target_id`）定向操作指定后台标签，不会切换当前活动标签，且每个标签拥有独立的快照缓存槽位。
 
-### 1. 会话与标签页管理（8 个）
+### 1. 会话与标签页管理（10 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser start [--url <url>] [--attach \| --managed] [--browser-exe <path>] [--wait-timeout 10] [--new-tab] [--allow-url-new-tab] [--overlay \| --no-overlay]` | `browser_start` | 复用当前 profile 或探测已有调试口，必要时拉起独立托管窗口（单实例防多窗） |
-| `oone-browser status [--tab <target_id>]` | `browser_status` | 纯只读查询连接状态、窗口可见性、脱敏 URL/标题、视口、`page_tab_count`、`window_count` 与节拍 |
+| `oone-browser start [--url <url> \| --resume] [--attach \| --managed] [--browser-exe <path>] [--wait-timeout 10] [--new-tab] [--allow-url-new-tab] [--overlay \| --no-overlay]` | `browser_start` | 复用当前 profile 或探测已有调试口，必要时拉起独立托管窗口（单实例防多窗；`--resume` 可按需重开该档案上次停留的脱敏 URL） |
+| `oone-browser status [--tab <target_id>]` | `browser_status` | 纯只读查询连接状态、窗口可见性、脱敏 URL/标题、视口、`page_tab_count`、`window_count` 与节拍；停机时上报持久化登录态与 `last_url` |
 | `oone-browser show` | `browser_show` | 显式将浏览器窗口与绑定标签页切到前台（用于请用户人工登录/操作） |
-| `oone-browser stop [--force] [--include-external]` | `browser_stop` | 优雅关闭托管浏览器（杀进程前跨平台核验 PID 身份防误杀）或从外部浏览器干净断开 |
+| `oone-browser stop [--force] [--include-external]` | `browser_stop` | 优雅关闭托管浏览器（停机前记录 `last_url`，杀进程前跨平台核验 PID 身份防误杀）或从外部浏览器干净断开 |
 | `oone-browser tabs` | `browser_tabs` | 列出全部已打开页面标签（自动脱敏 URL 与标题） |
 | `oone-browser tab <target_id>` | `browser_select_tab` | 绑定指定标签页（窗口最小化时不抢前台焦点，返回 `activation_skipped_minimized`） |
 | `oone-browser tab close <target_id>` | `browser_close_tab` | 关闭指定页面标签，并在关闭当前绑定标签时自动重绑剩余存活标签 |
-| `oone-browser navigate <url> [--tab <target_id>] [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8] [--wait-until auto\|complete\|interactive\|domcontentloaded\|snapshot-ready]` | `browser_navigate` | 在绑定或指定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；支持分级完成判定与已渲染页 `partial` 可用降级） |
+| `oone-browser navigate <url> [--tab <target_id>] [--new-tab] [--allow-url-new-tab] [--wait-seconds 0] [--wait-timeout 8] [--wait-until auto\|complete\|interactive\|domcontentloaded\|snapshot-ready]` | `browser_navigate` | 在绑定或指定标签页跳转网址（默认硬拦截非点击式 URL 新开标签；支持分级完成判定与已渲染页 `partial` 可用降级，并自动失效旧快照） |
+| `oone-browser back [--steps 1] [--tab <target_id>] [--wait-timeout 8] [--wait-until auto\|...]` | `browser_back` | 零 `Runtime.enable` 浏览器历史后退（基于 CDP `Page.navigateToHistoryEntry`），自动失效旧快照并保留页面历史栈 |
+| `oone-browser forward [--steps 1] [--tab <target_id>] [--wait-timeout 8] [--wait-until auto\|...]` | `browser_forward` | 零 `Runtime.enable` 浏览器历史前进（基于 CDP `Page.navigateToHistoryEntry`），自动失效旧快照 |
 
 ### 2. 页面感知、读取与诊断（4 个）
 
@@ -89,7 +91,7 @@
 | `oone-browser snapshot [--tab <target_id>] [--all] [--include-offscreen] [--include-elements] [--max-elements 120] [--since <snapshot_id\|last>] [--region x,y,w,h] [--selector <css\|@eN>] [--ref @eN]` | `browser_snapshot` | 零 `Runtime.enable` 紧凑 AX+DOM 混合快照（内置 CSS 隐藏/遮罩过滤、九宫格高 z-index 浮层探测、同源 iframe/Shadow DOM 穿透、`pua_spans` 精准框与 `[OVERLAY]` 提示）；`--region`/`--selector`/`--ref` 支持局部定向扫描省词元；`--since` 保持 `@eN` 稳定并感知正文变化；过期或已移除的 `@eN` 统一返回 `STALE_TARGET`（`details.reason=stale_ref\|dom_detached`）与未知 ref 区分 |
 | `oone-browser read [--tab <target_id>] [--region x,y,w,h] [--full-page] [--max-chars 4000] [--decode-pua]` | `browser_read` | 零 `Runtime.enable` 毫秒级可见文本速读（自动过滤隐藏 DOM/隐藏水平轮播、穿透同源 iframe/open Shadow DOM、返回 `ready_state`/`loading`、`overlay_backdrop_detected` 及加密字体 `pua_spans[*].bbox`；加 `--decode-pua` 启用零视觉 Token 本地解码并原地回填明文） |
 | `oone-browser decode [--clip x,y,w,h \| --ref eN \| --selector <css> \| --file <path>] [--digits] [--document-coords] [--scale 2.0] [--tab <target_id>]` | `browser_decode` | 零视觉 Token 两层零依赖本地离线解码（纯 stdlib 7 段/几何像素数字解码 + Windows WinRT / macOS Vision 原生 OCR），适用于 PUA 字体、CSS 诱饵、Canvas 与 SVG 加密数字，低置信度（含 Linux 常规字体）诚实返回 `needs_vision: true` 与微裁坐标交多模态读图 |
-| `oone-browser screenshot [--tab <target_id>] [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（`clip` 兼容字符串与 `[x,y,w,h]` 数组，滚动页自动对齐当前视口；MCP 支持 `out_path` 落盘并默认直出图片内容 + 元数据） |
+| `oone-browser screenshot [--tab <target_id>] [--clip x,y,w,h] [--document-coords] [--full-page] [--format png\|jpeg] [--quality 85] [--scale 1.0] [--out <path>]` | `browser_screenshot` | 按需视口/局部/整页截屏（默认按 1:1 CSS 逻辑视口像素输出，免 1.5x/2x 高分屏坐标换算；并在输出中附带 `css_width`/`css_height`/`coord_scale`；`clip` 兼容字符串与 `[x,y,w,h]` 数组，滚动页自动对齐当前视口；MCP 支持 `out_path` 落盘并默认直出图片内容 + 元数据） |
 | `oone-browser logs [--tab <target_id>] [--listen-seconds 0] [--url-contains <str>] [--exclude-url <csv>] [--initiator <csv>] [--status-min 0] [--limit 50] [--no-resources]` | `browser_logs` | 零 `Runtime.enable` / 零 `Console.enable` 页面诊断：支持 `--initiator fetch,xhr`（自动兼容 `xmlhttprequest`）、`--exclude-url` 过滤埋点、上报 `spa_route_changed` 与可见错误告警条，自动脱敏凭据与通用身份查询参数 |
 
 ### 3. 拟人交互、文件传输与批处理（10 个）
@@ -99,7 +101,7 @@
 | `oone-browser click [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--button left\|right\|middle] [--count 1] [--hold-ms 0] [--no-jitter] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_click` | 拟人右偏 Sigma-Lognormal 曲线点击或长按（支持 `--hold-ms 0..15000` 微漂移、原生 `force=0.5`/`buttons` 位掩码、禁用/遮挡拦截；加 `--with-diff` 顺带返回 `[PAGE DELTA]` 并刷新缓存 `@eN`） |
 | `oone-browser drag [--tab <target_id>] [--ref/--from-ref eN \| --x/--from-x <x> --y/--from-y <y>] (--to-ref eM \| --to-x <x> --to-y <y> \| --dx <px> [--dy <px>]) [--steps N] [--duration-ms ms] [--button left\|right\|middle] [--no-jitter] [--no-overshoot] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_drag` | 拟人滑块拖拽与拖放（`buttons` 位掩码 + `force=0.5` + 右偏缓入缓出贝塞尔轨道 + 可选微过冲回正 + 异常安全抬键 + 可选 `--with-diff` 增量回传） |
 | `oone-browser hover [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--width 0] [--height 0] [--dwell-ms 0] [--pace auto\|brisk\|stealth\|none]` | `browser_hover` | 拟人贝塞尔轨迹移入目标并悬停，用于触发展开 `:hover` 下拉菜单、悬浮卡片或工具提示（不产生点击） |
-| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_type` | 拟人中英混排逐字输入（支持 `contenteditable` 富文本区、禁用拦截、零明文长度变更 `verification` 核验与可选 `--with-diff` 增量回传） |
+| `oone-browser type (--text <str> \| --text-file <path> \| --stdin) [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--clear] [--newline shift-enter\|enter] [--force] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_type` | 拟人中英混排逐字输入（支持 `contenteditable` 富文本区、禁用拦截、零明文长度变更 `verification` 核验与长度不一致自动告警 `[WARN: content_length_mismatch]`、以及可选 `--with-diff` 增量回传；`--pace none` 跳过全部步间与动作内拟人停顿） |
 | `oone-browser key --key <name> [--tab <target_id>] [--modifiers ctrl,shift,alt,meta] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_key` | 发送原生键盘按键或组合快捷键（支持 `--with-diff` 增量回传） |
 | `oone-browser scroll --dy <px> [--tab <target_id>] [--ref eN \| --x <x> --y <y>] [--steps N] [--pace auto\|brisk\|stealth\|none] [--with-diff]` | `browser_scroll` | 拟人正弦曲线滚轮滚动（未指定 `--ref/--x/--y` 时跟随当前指针所在可滚动容器；滚完自动短暂等待落稳，支持 `--with-diff` 增量回传） |
 | `oone-browser batch (--steps <json> \| --steps-file <path> \| --stdin) [--tab <target_id>] [--continue-on-error] [--with-diff]` | `browser_batch` | 单进程单连接批执行，支持 `click`（含 `hold_ms`）/`drag`/`hover`/`type`/`key`/`scroll`/`scroll_to_text`（合法字段：`contains`、`ref`/`x`/`y`、`dy`/`delta_y`、`max_scrolls`、`click_matched`、`optional`、`pace`）/`upload`/`wait`/`wait_text`/`assert_text`/`read`/`snapshot`（支持 `region`/`selector`）/`screenshot`/`status`、单步 `dialog_policy`、语义 `match`、`follow_new_tab: true`、`--with-diff` 批后增量回传；子步失败中止时外层统一返回 `ok: false` |
@@ -154,7 +156,7 @@
 | `oone-browser run [script.py \| -] [-e CODE] [--tab <target_id>] [--json]` | 单进程异步 Python 脚本执行器（原生顶层 `await`、复用 1 条热 CDP 连接、100% 走 `BrowserService` 拟人输入与零 `Runtime.enable`、缓冲输出、遇人工接管硬停清噪并附尾部 1 行只读状态栏） | 面向终端 Agent 将多步循环合并进单进程执行以压缩延迟与 Token |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
 | `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连与健康告警（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
-| `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（初始化握手内置默认首选浏览器路由说明与外部网页数据隔离边界提示；默认 `all` 暴露全部 45 个工具；`--toolsets core` 暴露 22 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |
+| `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（初始化握手内置默认首选浏览器路由说明与外部网页数据隔离边界提示；默认 `all` 暴露全部 47 个工具；`--toolsets core` 暴露 24 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议
 

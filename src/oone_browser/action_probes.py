@@ -515,26 +515,40 @@ def summarize_type_verification(
     after_len = int(after_input.get("value_length") or 0)
     delta = after_len - before_len
     editable = bool(after_input.get("editable"))
-    if len(text) == 0:
+    norm_text = str(text or "").replace("\r\n", "\n")
+    expected_chars = len(norm_text)
+    newline_tol = norm_text.count("\n")
+    if expected_chars == 0:
         verified = editable or (clear_first and after_len == 0)
     elif clear_first:
         verified = editable and after_len > 0
     else:
         verified = editable and (after_len > before_len or (after_len > 0 and delta != 0))
-    out: dict[str, Any] = {
-        "verification": {
-            "probed": True,
-            "editable": editable,
-            "active_tag": str(after_input.get("tag") or ""),
-            "input_type": str(after_input.get("input_type") or ""),
-            "value_length_before": before_len,
-            "value_length_after": after_len,
-            "value_length_delta": delta,
-            "verified": verified,
-        }
+    actual_added = after_len if clear_first else delta
+    length_mismatch = bool(
+        verified and expected_chars > 0 and abs(actual_added - expected_chars) > newline_tol
+    )
+    ver_obj: dict[str, Any] = {
+        "probed": True,
+        "editable": editable,
+        "active_tag": str(after_input.get("tag") or ""),
+        "input_type": str(after_input.get("input_type") or ""),
+        "value_length_before": before_len,
+        "value_length_after": after_len,
+        "value_length_delta": delta,
+        "expected_chars": expected_chars,
+        "length_mismatch": length_mismatch,
+        "verified": verified,
     }
+    if length_mismatch:
+        ver_obj["length_diff"] = actual_added - expected_chars
+    out: dict[str, Any] = {"verification": ver_obj}
     if not verified:
         out["verification_warning"] = "active_element_not_editable" if not editable else "value_length_unchanged"
+    elif length_mismatch:
+        out["verification_warning"] = (
+            f"content_length_mismatch(expected={expected_chars},actual={actual_added})"
+        )
     return out
 
 

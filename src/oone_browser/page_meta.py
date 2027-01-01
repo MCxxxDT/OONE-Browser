@@ -109,6 +109,22 @@ async def read_page_fence(
                         "viewport_h": float(parsed.get("viewport_h") or 0.0),
                     }
         break
+    # Fallback when isolated world is mid-navigation: still read live tab URL via Target.getTargets (zero Runtime.enable).
+    with suppress(Exception):
+        for page in await session.get_page_targets():
+            if str(page.get("targetId") or "") == str(session.tab_id or ""):
+                raw_url = str(page.get("url") or "")
+                if raw_url:
+                    return {
+                        "target_id": str(session.tab_id or ""),
+                        "url": redact_url(raw_url),
+                        "url_fingerprint": build_url_fingerprint(raw_url),
+                        "scroll_x": 0.0,
+                        "scroll_y": 0.0,
+                        "viewport_w": 0.0,
+                        "viewport_h": 0.0,
+                    }
+                break
     return {}
 
 

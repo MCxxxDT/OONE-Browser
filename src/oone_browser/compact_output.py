@@ -119,7 +119,8 @@ def _fmt_hover(data: dict[str, Any], elapsed_ms: int) -> str:
 def _fmt_type(data: dict[str, Any], elapsed_ms: int) -> str:
     ver = data.get("verification") if isinstance(data.get("verification"), dict) else {}
     v_note = f" len:{ver.get('value_length_before')}->{ver.get('value_length_after')}" if ver.get("probed") else ""
-    return f"OK type {data.get('chars', 0)}ch{v_note} {elapsed_ms}ms"
+    warn = f" [WARN: {data['verification_warning']}]" if data.get("verification_warning") else ""
+    return f"OK type {data.get('chars', 0)}ch{v_note}{warn} {elapsed_ms}ms"
 
 
 def _fmt_key(data: dict[str, Any], elapsed_ms: int) -> str:
@@ -244,11 +245,12 @@ def _fmt_status(data: dict[str, Any], meta: dict[str, Any], _elapsed_ms: int) ->
         login = bool(data.get("has_saved_login_state"))
         resume = bool(data.get("can_resume_managed"))
         last = f" last_used={data['last_used_at_utc']}" if data.get("last_used_at_utc") else ""
+        last_u = f" last_url={data['last_url']}" if data.get("last_url") else ""
         spaces = data.get("active_spaces") or []
         sp_s = f" spaces={','.join(str(s) for s in spaces)}" if spaces else ""
         lines = [
             f"OK status running=False persistent_profile={pers} saved_login={login} "
-            f"can_resume_managed={resume}{ctrl}{sp_s}{last}"
+            f"can_resume_managed={resume}{ctrl}{sp_s}{last_u}{last}"
         ]
         if data.get("resume_hint"):
             lines.append(f"[HINT] {data['resume_hint']}")
@@ -329,10 +331,32 @@ def _fmt_stop(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> l
 def _fmt_screenshot(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
     w = data.get("image_width", data.get("width", 0))
     h = data.get("image_height", data.get("height", 0))
+    css_w = data.get("css_width")
+    css_h = data.get("css_height")
+    scale = data.get("coord_scale")
+    scale_note = ""
+    if css_w and css_h and scale:
+        s_val = float(scale)
+        if abs(s_val - 1.0) <= 0.03:
+            scale_note = f" (css={_fmt_num(css_w)}x{_fmt_num(css_h)} 1:1)"
+        else:
+            scale_note = (
+                f" (css={_fmt_num(css_w)}x{_fmt_num(css_h)} scale={_fmt_num(round(s_val, 2))}; "
+                f"click/hover use css_xy=img_xy/{_fmt_num(round(s_val, 2))})"
+            )
     return [
-        f"OK screenshot {data.get('path', '')} {w}x{h} "
+        f"OK screenshot {data.get('path', '')} {w}x{h}{scale_note} "
         f"{data.get('format', '')} {data.get('bytes', 0)}B {elapsed_ms}ms"
     ]
+
+
+def _fmt_history_nav(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    direction = str(data.get("direction") or "back")
+    if not data.get("navigated"):
+        reason = str(data.get("reason") or "no_history")
+        return [f"OK {direction} ({reason}) | {data.get('title', '')} | {data.get('url', '')} {elapsed_ms}ms"]
+    state_lbl = f"partial({data.get('ready_state') or 'loading'})" if data.get("partial") else str(data.get("completion_status") or "ok")
+    return [f"OK {direction} {state_lbl} | {data.get('title', '')} | {data.get('url', '')} {elapsed_ms}ms"]
 
 
 def _fmt_navigate(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
@@ -424,6 +448,8 @@ _COMMAND_FORMATTERS = {
     "screenshot": _fmt_screenshot,
     "decode": _fmt_decode,
     "navigate": _fmt_navigate,
+    "back": _fmt_history_nav,
+    "forward": _fmt_history_nav,
     "snapshot": _fmt_snapshot,
     "read": _fmt_read,
     "wait_change": _fmt_wait_change,

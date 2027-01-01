@@ -24,6 +24,7 @@ class SessionServiceMixin:
         cdp_http: str | None = None,
         port: int | None = None,
         url: str | None = None,
+        resume_last_url: bool = False,
         attach_only: bool = False,
         managed_only: bool = False,
         browser_exe: str | None = None,
@@ -38,6 +39,7 @@ class SessionServiceMixin:
                 cdp_http=cdp_http,
                 port=port,
                 url=url,
+                resume_last_url=resume_last_url,
                 attach_only=attach_only,
                 managed_only=managed_only,
                 browser_exe=browser_exe,
@@ -336,6 +338,96 @@ class SessionServiceMixin:
 
         return await self._run_command(
             command="navigate",
+            profile=profile,
+            use_lock=True,
+            fn=_op,
+            on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout,
+            cdp_http=cdp_http,
+            port=port,
+        )
+
+    async def back(
+        self: Any,
+        *,
+        steps: int = 1,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        wait_timeout: float = 8.0,
+        wait_until: str = "auto",
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Navigate browser tab history backward using CDP Page.navigateToHistoryEntry."""
+        return await self._history_nav(
+            direction="back", steps=steps, profile=profile, cdp_http=cdp_http, port=port, target_id=target_id,
+            wait_timeout=wait_timeout, wait_until=wait_until, on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout, dialog_policy=dialog_policy,
+        )
+
+    async def forward(
+        self: Any,
+        *,
+        steps: int = 1,
+        profile: str = "default",
+        cdp_http: str | None = None,
+        port: int | None = None,
+        target_id: str | None = None,
+        wait_timeout: float = 8.0,
+        wait_until: str = "auto",
+        on_pause: PauseBehavior = "fail",
+        pause_wait_timeout: float = 600.0,
+        dialog_policy: DialogPolicy | None = None,
+    ) -> CommandResponse:
+        """Navigate browser tab history forward using CDP Page.navigateToHistoryEntry."""
+        return await self._history_nav(
+            direction="forward", steps=steps, profile=profile, cdp_http=cdp_http, port=port, target_id=target_id,
+            wait_timeout=wait_timeout, wait_until=wait_until, on_pause=on_pause,
+            pause_wait_timeout=pause_wait_timeout, dialog_policy=dialog_policy,
+        )
+
+    async def _history_nav(
+        self: Any,
+        *,
+        direction: Any,
+        steps: int,
+        profile: str,
+        cdp_http: str | None,
+        port: int | None,
+        target_id: str | None,
+        wait_timeout: float,
+        wait_until: str,
+        on_pause: PauseBehavior,
+        pause_wait_timeout: float,
+        dialog_policy: DialogPolicy | None,
+    ) -> CommandResponse:
+        async def _op():
+            from ..session_history import execute_session_history_nav
+
+            store = self.get_store(profile)
+            await enforce_control_gate(self._control_gate_for(store), profile=profile, command=str(direction))
+            lbl = "正在后退页面" if direction == "back" else "正在前进页面"
+            self._overlay.notify_action(profile, str(direction), label=lbl)
+            data, vis, own = await execute_session_history_nav(
+                self._sessions,
+                direction=direction,
+                steps=steps,
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                target_id=target_id,
+                wait_timeout=wait_timeout,
+                wait_until=wait_until,
+                quiet_tail_seconds=self._quiet_tail_seconds,
+                dialog_policy=dialog_policy,
+            )
+            return data, vis, own, 0.0, None
+
+        return await self._run_command(
+            command=str(direction),
             profile=profile,
             use_lock=True,
             fn=_op,

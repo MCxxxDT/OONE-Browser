@@ -42,7 +42,7 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### Connect as an MCP server (Claude Code / Codex / Cursor)
 
-After installing `oone-browser[mcp]`, paste this into your MCP client config (the MCP server sends aligned default-browser routing & untrusted-page-data boundary `instructions` on initialization; use `--toolsets minimal` for the 5-tool aggregated preset that cuts schema size ~69% vs `core` with compact replies, `--toolsets core` for everyday atomic tools, or omit `--toolsets` for all 45 unified tools):
+After installing `oone-browser[mcp]`, paste this into your MCP client config (the MCP server sends aligned default-browser routing & untrusted-page-data boundary `instructions` on initialization; use `--toolsets minimal` for the 5-tool aggregated preset that cuts schema size ~69% vs `core` with compact replies, `--toolsets core` for everyday atomic tools, or omit `--toolsets` for all 47 unified tools):
 
 ```json
 {

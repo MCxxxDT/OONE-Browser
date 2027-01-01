@@ -59,6 +59,8 @@ MCP_TOOLSET_GROUPS: dict[str, frozenset[str]] = {
         "browser_select_tab",
         "browser_close_tab",
         "browser_navigate",
+        "browser_back",
+        "browser_forward",
         "browser_snapshot",
         "browser_read",
         "browser_screenshot",

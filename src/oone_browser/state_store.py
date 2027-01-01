@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS profile_state (
     last_click_x REAL,
     last_click_y REAL,
     last_click_no_jitter INTEGER NOT NULL DEFAULT 0,
+    last_url TEXT NOT NULL DEFAULT '',
     updated_at_utc REAL NOT NULL DEFAULT 0.0
 );
 
@@ -215,6 +216,7 @@ class ProfileStateStore:
                 ("last_click_x", "REAL"),
                 ("last_click_y", "REAL"),
                 ("last_click_no_jitter", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_url", "TEXT NOT NULL DEFAULT ''"),
             )
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -259,7 +261,7 @@ class ProfileStateStore:
         "SELECT profile, cdp_http, cdp_port, ownership, active_target_id, owned_pids_json, "
         "cursor_x, cursor_y, cursor_updated_at, consecutive_actions, total_actions, "
         "micro_rest_count, last_action_at_utc, recent_timestamps_json, next_recommended_cooldown, "
-        "suppressed_until_utc, control_status, control_reason, updated_at_utc "
+        "suppressed_until_utc, control_status, control_reason, last_url, updated_at_utc "
         "FROM profile_state WHERE id = 1"
     )
 
@@ -315,6 +317,7 @@ class ProfileStateStore:
             suppressed_until_utc=float(row["suppressed_until_utc"] or 0.0),
             control_status=ctrl_status,
             control_reason=str(row["control_reason"] or ""),
+            last_url=str(row["last_url"] or ""),
             updated_at_utc=float(row["updated_at_utc"] or 0.0),
         )
 
@@ -517,14 +520,25 @@ class ProfileStateStore:
                         ]
             history.append({"id": snapshot.snapshot_id, "target_id": snapshot.target_id, "json": encoded})
             history = history[-16:]
-            conn.execute(
-                """
-                UPDATE profile_state
-                SET last_snapshot_json = ?, snapshot_history_json = ?, updated_at_utc = ?
-                WHERE id = 1
-                """,
-                (encoded, json.dumps(history, ensure_ascii=False), now_ts),
-            )
+            clean_url = str(snapshot.url or "").strip()
+            if clean_url.startswith(("http://", "https://")):
+                conn.execute(
+                    """
+                    UPDATE profile_state
+                    SET last_snapshot_json = ?, snapshot_history_json = ?, last_url = ?, updated_at_utc = ?
+                    WHERE id = 1
+                    """,
+                    (encoded, json.dumps(history, ensure_ascii=False), clean_url, now_ts),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE profile_state
+                    SET last_snapshot_json = ?, snapshot_history_json = ?, updated_at_utc = ?
+                    WHERE id = 1
+                    """,
+                    (encoded, json.dumps(history, ensure_ascii=False), now_ts),
+                )
 
     def load_snapshot(self, *, target_id: str | None = None) -> SnapshotPayload | None:
         self.initialize()
@@ -548,7 +562,7 @@ class ProfileStateStore:
                 raw_hist = json.loads(str(row["snapshot_history_json"]))
                 if isinstance(raw_hist, list):
                     for item in reversed(raw_hist):
-                        if not isinstance(item, dict) or not item.get("json"):
+                        if not isinstance(item, dict) or not item.get("json") or item.get("invalidated"):
                             continue
                         item_tab = str(item.get("target_id") or "")
                         if item_tab and item_tab != want_tab:
@@ -637,6 +651,47 @@ class ProfileStateStore:
                 if any(el.ref == clean_ref for el in snap.elements):
                     return snap.snapshot_id
         return None
+
+    def record_last_url(self, url: str) -> None:
+        """Persist a sanitized non-blank HTTP(S) URL so stopped status & `start --resume` can recover it."""
+        clean = str(url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return
+        now_ts = self._now_ts()
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE profile_state SET last_url = ?, updated_at_utc = ? WHERE id = 1",
+                (clean, now_ts),
+            )
+
+    def invalidate_active_snapshot(self, *, target_id: str | None = None) -> None:
+        """Invalidate active snapshot for `target_id` (or all) while keeping history for STALE_TARGET reporting."""
+        now_ts = self._now_ts()
+        want_tab = str(target_id or "").strip()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT last_snapshot_json, snapshot_history_json FROM profile_state WHERE id = 1"
+            ).fetchone()
+            new_last = str(row["last_snapshot_json"] or "") if row else ""
+            if new_last:
+                if not want_tab:
+                    new_last = ""
+                else:
+                    with suppress(ValueError):
+                        if SnapshotPayload.model_validate_json(new_last).target_id == want_tab:
+                            new_last = ""
+            new_hist_json = str(row["snapshot_history_json"] or "[]") if row else "[]"
+            with suppress(json.JSONDecodeError, ValueError, TypeError):
+                raw_hist = json.loads(new_hist_json)
+                if isinstance(raw_hist, list):
+                    for item in raw_hist:
+                        if isinstance(item, dict) and (not want_tab or str(item.get("target_id") or "") == want_tab):
+                            item["invalidated"] = True
+                    new_hist_json = json.dumps(raw_hist, ensure_ascii=False)
+            conn.execute(
+                "UPDATE profile_state SET last_snapshot_json = ?, snapshot_history_json = ?, updated_at_utc = ? WHERE id = 1",
+                (new_last, new_hist_json, now_ts),
+            )
 
     def clear_snapshot(self) -> None:
         now_ts = self._now_ts()

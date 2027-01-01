@@ -70,6 +70,7 @@ async def _dispatch_session(svc: BrowserService, action: str, kw: dict[str, Any]
     if action == "start":
         return await svc.start(
             url=kw["url"],
+            resume_last_url=bool(kw.get("resume_last_url")),
             profile=prof,
             port=port,
             attach_only=bool(kw["attach_only"]),
@@ -92,6 +93,10 @@ async def _dispatch_session(svc: BrowserService, action: str, kw: dict[str, Any]
         if not kw["url"]:
             raise InvalidArgsError("navigate requires url.")
         return await svc.navigate(kw["url"], profile=prof, port=port, target_id=tid, on_pause="wait")
+    if action == "back":
+        return await svc.back(profile=prof, port=port, target_id=tid, on_pause="wait")
+    if action == "forward":
+        return await svc.forward(profile=prof, port=port, target_id=tid, on_pause="wait")
     raise InvalidArgsError(f"Unsupported browser_session action: {action!r}")
 
 
@@ -253,8 +258,9 @@ def register_minimal_mcp_tools(
 
     @mcp.tool(name="browser_session")
     async def browser_session(
-        action: Annotated[Literal["start", "status", "profiles", "space_start", "spaces", "space_finish", "stop", "tabs", "select_tab", "close_tab", "navigate"], Field(description="Op")],
+        action: Annotated[Literal["start", "status", "profiles", "space_start", "spaces", "space_finish", "stop", "tabs", "select_tab", "close_tab", "navigate", "back", "forward"], Field(description="Op")],
         url: Annotated[str | None, Field(description="URL")] = None,
+        resume_last_url: Annotated[bool, Field(description="Reopen last URL on start")] = False,
         target_id: Annotated[str | None, Field(description="Tab ID")] = None,
         space: Annotated[str | None, Field(description="Space name")] = None,
         keep: Annotated[bool, Field(description="Keep Space tabs")] = False,

@@ -99,6 +99,7 @@ class ProfileState(BaseModel):
     suppressed_until_utc: float = 0.0
     control_status: ControlStatus = "running"
     control_reason: str = ""
+    last_url: str = ""
     updated_at_utc: float = 0.0
 
 

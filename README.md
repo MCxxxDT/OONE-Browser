@@ -47,7 +47,7 @@ pipx install git+https://github.com/MCxxxDT/OONE-Browser.git
 
 ### MCP 客户端接入（Claude Code / Codex / Cursor）
 
-全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（MCP 初始化握手内置默认优先路由说明与外部网页数据隔离边界提示；极致省词元推荐 `--toolsets minimal` 仅暴露 5 个聚合工具且默认精简回包，相比 `core` 再省 ~69% Schema 词元；需直调高频原子工具时用 `--toolsets core`，需全量 45 个统一工具时省略 `--toolsets`）：
+全局安装 `oone-browser[mcp]` 后，将以下配置粘贴到 MCP 客户端配置即可（MCP 初始化握手内置默认优先路由说明与外部网页数据隔离边界提示；极致省词元推荐 `--toolsets minimal` 仅暴露 5 个聚合工具且默认精简回包，相比 `core` 再省 ~69% Schema 词元；需直调高频原子工具时用 `--toolsets core`，需全量 47 个统一工具时省略 `--toolsets`）：
 
 ```json
 {

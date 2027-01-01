@@ -172,8 +172,15 @@ async def _read_viewport_and_scroll(
     sy = float(layout.get("pageY") if layout.get("pageY") is not None else visual.get("pageY") or 0.0)
     dpr = float(visual.get("scale") or 1.0)
     with suppress(Exception):
-        raw_dpr = await session.evaluate_isolated("window.devicePixelRatio || 1", await_promise=False, timeout=min(2.0, timeout))
-        if isinstance(raw_dpr, (int, float)) and float(raw_dpr) > 0:
+        import json as _json
+        from .page_meta import _DPR_JS
+
+        raw_dpr = await session.evaluate_isolated(_DPR_JS, await_promise=False, timeout=min(2.0, timeout))
+        if isinstance(raw_dpr, str) and raw_dpr.startswith("{"):
+            parsed_dpr = _json.loads(raw_dpr)
+            if isinstance(parsed_dpr, dict) and float(parsed_dpr.get("dpr") or 0.0) > 0:
+                dpr = float(parsed_dpr["dpr"])
+        elif isinstance(raw_dpr, (int, float)) and float(raw_dpr) > 0:
             dpr = float(raw_dpr)
     viewport = ViewportMetrics(
         width=float(layout.get("clientWidth") or 0.0),
@@ -217,6 +224,15 @@ def _build_capture_params(
         effective_clip = {"x": 0.0, "y": 0.0, "width": content_w, "height": content_h, "scale": float(scale)}
         params["clip"] = effective_clip
         params["captureBeyondViewport"] = True
+    elif float(viewport.width or 0.0) > 0.0 and float(viewport.height or 0.0) > 0.0:
+        # Render viewport at CSS 1:1 pixels (scale=1.0 default) even on 1.5x/2x HiDPI screens so image coords == click/hover CSS coords.
+        params["clip"] = {
+            "x": round(scroll_x, 2),
+            "y": round(scroll_y, 2),
+            "width": float(viewport.width),
+            "height": float(viewport.height),
+            "scale": float(scale),
+        }
     return params, effective_clip
 
 
@@ -285,7 +301,7 @@ async def capture_screenshot(
     clk = clock or DEFAULT_CLOCK
     viewport, scroll_x, scroll_y = await _read_viewport_and_scroll(
         session,
-        need_scroll=(parsed_clip is not None and not document_coords),
+        need_scroll=(not full_page and not document_coords),
         timeout=min(4.0, timeout),
     )
     params, effective_clip = _build_capture_params(
@@ -327,12 +343,24 @@ async def capture_screenshot(
     )
 
     img_w, img_h = inspect_image_dimensions(raw_bytes, image_format)
+    if parsed_clip is not None:
+        css_w, css_h = float(parsed_clip["width"]), float(parsed_clip["height"])
+    elif full_page and effective_clip is not None:
+        css_w, css_h = float(effective_clip["width"]), float(effective_clip["height"])
+    else:
+        css_w, css_h = float(viewport.width or 0.0), float(viewport.height or 0.0)
+    coord_scale = round(img_w / css_w, 3) if (img_w > 0 and css_w > 0.0) else round(float(scale), 3)
+    coord_space = "css_1to1" if abs(coord_scale - 1.0) <= 0.03 else "scaled_pixels"
     return {
         "path": str(dest),
         "format": image_format,
         "bytes": len(raw_bytes),
         "image_width": img_w,
         "image_height": img_h,
+        "css_width": round(css_w, 1),
+        "css_height": round(css_h, 1),
+        "coord_scale": coord_scale,
+        "coord_space": coord_space,
         "viewport": viewport.model_dump(),
         "clip": effective_clip,
         "full_page": bool(full_page),
