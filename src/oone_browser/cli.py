@@ -53,7 +53,7 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
     d_prof = argparse.SUPPRESS if suppress_defaults else "default"
     d_false = argparse.SUPPRESS if suppress_defaults else False
     d_pause = argparse.SUPPRESS if suppress_defaults else "wait"
-    d_pwait = argparse.SUPPRESS if suppress_defaults else 600.0
+    d_pwait = argparse.SUPPRESS if suppress_defaults else None
     parser.add_argument("--profile", default=d_prof, help="Logical profile name (default: default)")
     parser.add_argument("--space", default=d_none, help="Isolated window Space name on the host browser (e.g. boss, pdd)")
     parser.add_argument("--port", type=int, default=d_none, help="Explicit local CDP port (e.g. 9222)")
@@ -71,7 +71,7 @@ def _add_global_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
         "--pause-wait-timeout",
         type=float,
         default=d_pwait,
-        help="Max seconds to wait for user resume when --on-pause wait is active",
+        help="Max seconds per pause-wait segment when --on-pause wait is active (default 45; env OONE_BROWSER_PAUSE_WAIT_TIMEOUT)",
     )
     parser.add_argument(
         "--dialog-policy",
@@ -424,6 +424,13 @@ def _apply_custom_cli_params(
         params["variables"] = _resolve_recipe_vars(args)
 
 
+def _effective_pause_wait_timeout(args: argparse.Namespace) -> float:
+    from .overlay.protocol import resolve_pause_wait_timeout
+
+    raw = getattr(args, "pause_wait_timeout", None)
+    return resolve_pause_wait_timeout() if raw is None else float(raw)
+
+
 def _prepare_registry_call(
     args: argparse.Namespace,
     *,
@@ -439,7 +446,7 @@ def _prepare_registry_call(
         args,
         fast_flag=fast_flag,
         on_pause=str(args.on_pause),
-        pause_wait_timeout=float(args.pause_wait_timeout),
+        pause_wait_timeout=_effective_pause_wait_timeout(args),
     )
     _apply_custom_cli_params(cli_path, args, params, stdin_text=stdin_text)
     dialog_policy: str | None = str(args.dialog_policy) if getattr(args, "dialog_policy", None) else None
@@ -449,8 +456,8 @@ def _prepare_registry_call(
 
 
 def _daemon_rpc_timeout(args: argparse.Namespace, params: dict[str, Any]) -> float:
-    extra_wait = float(params.get("timeout", 0.0) or 0.0)
-    return max(60.0, float(args.pause_wait_timeout) + 60.0, extra_wait + 60.0)
+    extra_wait = float(params.get("timeout") or 0.0)
+    return max(60.0, _effective_pause_wait_timeout(args) + 60.0, extra_wait + 60.0)
 
 
 async def _execute_cli_only_command(
@@ -492,56 +499,33 @@ async def _execute_cli_only_command(
             return _error_response("daemon", args.profile, exc)
 
     if cmd == "watch":
+        from .watcher_filters import build_watch_service_kwargs
+
         stream = ndjson_writer or sys.stdout
+        has_ev_sink = bool(args.exec_cmd or args.exec_json or getattr(args, "wake_exec_cmd", None) or getattr(args, "wake_exec_json", None))
+        has_hlth_sink = bool(
+            args.on_health_exec_cmd
+            or args.on_health_exec_json
+            or (getattr(args, "wake_on_health", False) and (getattr(args, "wake_exec_cmd", None) or getattr(args, "wake_exec_json", None)))
+        )
 
         def _emit_ndjson(ev: Any) -> None:
-            if not args.exec_cmd and not args.exec_json:
+            if not has_ev_sink:
                 stream.write(ev.model_dump_json() + "\n")
                 stream.flush()
 
         def _emit_health_ndjson(ev: Any) -> None:
-            if not args.on_health_exec_cmd and not args.on_health_exec_json:
+            if not has_hlth_sink:
                 stream.write(ev.model_dump_json() + "\n")
                 stream.flush()
 
-        resp = await get_service().watch(
-            profile=args.profile,
-            cdp_http=args.cdp_http,
-            port=args.port,
-            target_id=args.target_id,
-            url_pattern=args.url_pattern,
-            modes=args.modes,
-            region=args.region,
-            selector=args.selector,
-            title_regex=args.title_regex,
-            url_contains=args.url_contains,
-            ws_url_contains=args.ws_url_contains,
-            payload_contains=args.payload_contains,
-            payload_exclude=args.payload_exclude,
-            min_bytes=args.min_bytes,
-            include_region_diff=args.include_region_diff,
-            overflow=args.overflow,
-            max_queue_size=args.max_queue_size,
-            keep_alive=args.keep_alive,
-            keep_alive_interval_seconds=args.keep_alive_interval,
-            auto_reconnect=args.auto_reconnect,
-            reconnect_backoff_seconds=args.reconnect_backoff,
-            max_reconnect_attempts=args.max_reconnect_attempts,
-            debounce_seconds=args.debounce,
-            min_interval_seconds=args.min_interval,
-            poll_interval_seconds=args.poll_interval,
-            quiet_tail_seconds=args.quiet_tail,
-            suppress_during_callback=not args.no_suppress_during_callback,
-            exec_cmd=args.exec_cmd,
-            exec_json=args.exec_json,
-            on_health_exec_cmd=args.on_health_exec_cmd,
-            on_health_exec_json=args.on_health_exec_json,
-            callback_timeout=args.callback_timeout,
-            once=args.once,
-            max_events=args.max_events,
+        watch_kw = build_watch_service_kwargs(
+            args,
+            pause_wait_timeout=_effective_pause_wait_timeout(args),
             on_event=_emit_ndjson,
             on_health_event=_emit_health_ndjson,
         )
+        resp = await get_service().watch(**watch_kw)
         return resp, _exit_code_for_response(resp)
 
     if cmd == "mcp":

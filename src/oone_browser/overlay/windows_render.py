@@ -432,7 +432,9 @@ def _format_notch_status(is_paused: bool, action_label: str, *, has_logo: bool) 
     raw = str(action_label or "").strip()
     if raw.startswith("Agent "):
         raw = raw[6:].strip()
-    if not raw or raw in {"控制中", "正在控制", "已连接", "正在恢复", "工作中"}:
+    if raw in {"正在恢复", "唤醒中"}:
+        return "唤醒中..." if has_logo else "OONE 唤醒中..."
+    if not raw or raw in {"控制中", "正在控制", "已连接", "工作中"}:
         return "工作中..." if has_logo else "OONE 工作中..."
     short = raw.replace("正在", "").strip()
     if len(short) > 6:

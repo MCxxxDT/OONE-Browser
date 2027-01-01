@@ -86,6 +86,8 @@ final class OverlayRuntimeState {
     var globalClickMonitorActive: Bool = false
     var activeUntil: TimeInterval = 0
     var waitingUntil: TimeInterval = 0
+    var confirmedWaitingUntil: TimeInterval = 0
+    var handoffUntil: TimeInterval = 0
     var holdUntil: TimeInterval = ProcessInfo.processInfo.systemUptime + 4.0
     var lastActivityMono: TimeInterval = ProcessInfo.processInfo.systemUptime
 
@@ -94,29 +96,54 @@ final class OverlayRuntimeState {
         active: Bool,
         waiting: Bool = false,
         ttlSeconds: TimeInterval = 90.0,
-        holdSeconds: TimeInterval = 4.0
+        holdSeconds: TimeInterval = 4.0,
+        confirmed: Bool = true
     ) {
         lastActivityMono = now
         if active {
             activeUntil = max(activeUntil, now + max(1.0, ttlSeconds))
             waitingUntil = 0
+            confirmedWaitingUntil = 0
+            handoffUntil = 0
             holdUntil = max(holdUntil, now + max(0.0, holdSeconds))
         } else if waiting {
             activeUntil = 0
-            waitingUntil = max(waitingUntil, now + max(1.0, ttlSeconds))
+            handoffUntil = 0
+            let until = now + max(1.0, ttlSeconds)
+            waitingUntil = max(waitingUntil, until)
+            if confirmed {
+                confirmedWaitingUntil = max(confirmedWaitingUntil, until)
+            }
             holdUntil = 0
         } else {
             activeUntil = 0
             waitingUntil = 0
+            confirmedWaitingUntil = 0
+            handoffUntil = 0
             holdUntil = holdSeconds > 0 ? now + holdSeconds : 0
         }
     }
 
+    func hasConfirmedWaiter(_ now: TimeInterval) -> Bool {
+        return now < confirmedWaitingUntil
+    }
+
+    func onHandoffResume(now: TimeInterval, graceSeconds: TimeInterval = 6.0) -> Bool {
+        let hadWaiter = hasConfirmedWaiter(now)
+        lastActivityMono = now
+        activeUntil = 0
+        waitingUntil = 0
+        confirmedWaitingUntil = 0
+        holdUntil = 0
+        handoffUntil = hadWaiter ? (now + max(1.0, graceSeconds)) : 0
+        return hadWaiter
+    }
+
     func isLeaseVisible(_ now: TimeInterval) -> Bool {
         if controlStatus == "paused" {
-            return true
+            return now < waitingUntil
         }
-        return now < activeUntil || now < waitingUntil || now < holdUntil
+        return now < activeUntil || now < waitingUntil || now < holdUntil || now < handoffUntil
     }
 
     func isTakeoverArmed(_ now: TimeInterval) -> Bool {
@@ -550,14 +577,21 @@ final class MacOverlayCoordinator: NSObject {
         let now = ProcessInfo.processInfo.systemUptime
         if state.controlStatus == "paused" {
             state.controlStatus = "running"
-            state.actionLabel = "Agent 正在恢复"
             state.lastResumeMonotonic = now
-            state.onLease(now: now, active: false, waiting: false, ttlSeconds: 90.0, holdSeconds: 2.0)
+            let hadWaiter = state.onHandoffResume(now: now, graceSeconds: 6.0)
+            state.actionLabel = hadWaiter ? "唤醒中..." : ""
             invokeControlBridge(action: "resume")
+            if !hadWaiter {
+                state.targetVisible = false
+                state.hideCursor()
+                glowWindow.orderOut(nil)
+                pillWindow.orderOut(nil)
+                return
+            }
         } else {
             state.controlStatus = "paused"
             state.actionLabel = "已接管 · 待交回"
-            state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
+            state.onLease(now: now, active: false, waiting: true, ttlSeconds: 25.0, holdSeconds: 0.0, confirmed: false)
             invokeControlBridge(action: "pause", reason: "user_takeover_button")
         }
         glowView.needsDisplay = true
@@ -588,7 +622,7 @@ final class MacOverlayCoordinator: NSObject {
                self.state.targetPids.contains(frontPid) {
                 self.state.controlStatus = "paused"
                 self.state.actionLabel = "已接管 · 待交回"
-                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
+                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 25.0, holdSeconds: 0.0, confirmed: false)
                 self.invokeControlBridge(action: "pause", reason: "user_clicked_browser")
                 self.glowView.needsDisplay = true
                 self.pillView.needsDisplay = true
@@ -614,7 +648,7 @@ final class MacOverlayCoordinator: NSObject {
                 self.state.lastEscPressMonotonic = 0
                 self.state.controlStatus = "paused"
                 self.state.actionLabel = "已接管 · 待交回"
-                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 15.0, holdSeconds: 4.0)
+                self.state.onLease(now: now, active: false, waiting: true, ttlSeconds: 25.0, holdSeconds: 0.0, confirmed: false)
                 self.invokeControlBridge(action: "pause", reason: "user_double_esc")
                 self.glowView.needsDisplay = true
                 self.pillView.needsDisplay = true
@@ -705,19 +739,13 @@ final class MacOverlayCoordinator: NSObject {
             let waiting = (obj["waiting"] as? Bool) ?? false
             let ttl = (obj["ttl_seconds"] as? Double) ?? 90.0
             let hold = (obj["hold_seconds"] as? Double) ?? 4.0
-            if active {
-                state.activeUntil = max(state.activeUntil, now + max(1.0, ttl))
-                state.waitingUntil = 0
-                state.holdUntil = max(state.holdUntil, now + max(0.0, hold))
-            } else if waiting {
-                state.activeUntil = 0
-                state.waitingUntil = max(state.waitingUntil, now + max(1.0, ttl))
-                state.holdUntil = 0
+            state.onLease(now: now, active: active, waiting: waiting, ttlSeconds: ttl, holdSeconds: hold, confirmed: true)
+            if active && (state.actionLabel.isEmpty || state.actionLabel == "唤醒中..." || state.actionLabel == "已接管 · 待交回") {
+                state.actionLabel = "Agent 正在控制"
+            }
+            if waiting {
                 state.hideCursor()
-            } else {
-                state.activeUntil = 0
-                state.waitingUntil = 0
-                state.holdUntil = hold > 0 ? (now + hold) : 0
+            } else if !active {
                 state.releaseCursorHold(now: now, holdSeconds: hold)
             }
             glowView.needsDisplay = true
@@ -749,13 +777,20 @@ final class MacOverlayCoordinator: NSObject {
             glowView.needsDisplay = true
         case "control":
             if let st = obj["status"] as? String {
+                let prev = state.controlStatus
                 state.controlStatus = st
                 if st == "paused" {
                     state.actionLabel = "已由您接管（暂停中）"
                     state.hideCursor()
                 } else if st == "running" {
-                    state.actionLabel = "Agent 正在控制"
-                    state.lastResumeMonotonic = ProcessInfo.processInfo.systemUptime
+                    let nowR = ProcessInfo.processInfo.systemUptime
+                    state.lastResumeMonotonic = nowR
+                    if prev == "paused" {
+                        let hadWaiter = state.onHandoffResume(now: nowR, graceSeconds: 6.0)
+                        state.actionLabel = hadWaiter ? "唤醒中..." : ""
+                    } else {
+                        state.actionLabel = "Agent 正在控制"
+                    }
                 } else if st == "aborted" {
                     shutdown()
                     return

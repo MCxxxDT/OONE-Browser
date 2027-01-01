@@ -12,7 +12,7 @@
 - `--no-daemon`：绕过本机 profile 守护进程直接执行（默认 `start` 及活跃会话命令会自动拉起轻量热守护加速并在 `stop` 后自动退出；设环境变量 `OONE_BROWSER_NO_AUTO_DAEMON=1` 可全局关闭自动守护）。
 - `-c` / `--compact`（或环境变量 `OONE_BROWSER_COMPACT=1`）：面向 Coding Agent 的超精简无转义文本输出（可砍掉约 70%–80% 命令行回包词元，同时完整保留人工接管恢复、弹窗处理、新标签、加密字体框与错误码）；传入 `--no-compact` 可强制切回标准 JSON 信封。
 - `--on-pause <wait|fail>`：遇到用户人工介入暂停时，默认 `wait`（释放锁并零 Token 静默等待交还，不断对话）；传入 `fail` 则立即返回退出码 `13`。
-- `--pause-wait-timeout <seconds>`：`--on-pause wait` 最大静默等待时长（默认 `600` 秒）。
+- `--pause-wait-timeout <seconds>`：`--on-pause wait` 单轮静默等待分段时长（默认 `45` 秒，避免被 60–120s 宿主超时掐断；支持通过环境变量 `OONE_BROWSER_PAUSE_WAIT_TIMEOUT` 覆盖，长超时客户端可设 `600` 秒零轮次静默硬等；到期仍在暂停时返回 `[STILL_PAUSED]` 强指令续等）。
 - `--dialog-policy <dismiss|accept|manual>`：遇到网页原生 `alert`/`confirm`/`prompt` 弹窗时的处置策略（默认 `dismiss` 毫秒级自动取消并脱敏上报弹窗内容；`manual` 立即报错 `JS_DIALOG_OPEN` 退出码 `13` 绝不卡死）。
 
 ## 统一 JSON 输出格式
@@ -125,13 +125,13 @@
 | `oone-browser pause [--reason <text>]` | `browser_pause` | 挂起控制门，让人工接管浏览器 |
 | `oone-browser resume` | `browser_resume` | 将控制权交回 Agent 并唤醒等待中的命令 |
 | `oone-browser abort [--reason <text>]` | `browser_abort` | 彻底终止当前 profile 的 Agent 任务 |
-| `oone-browser await-resume [--timeout 600]` | `browser_await_resume` | 零 LLM Token 静默等待用户交回并返回最新页面状态 |
+| `oone-browser await-resume [--timeout 45]` | `browser_await_resume` | 零 LLM Token 静默等待用户交回（默认分段 45 秒，可用 `--timeout` 或 `OONE_BROWSER_PAUSE_WAIT_TIMEOUT` 调整；仍在暂停返回 `[STILL_PAUSED]` 循环续等，交回返回最新页面与 `[RESUMED]` 强续跑提示） |
 
 ### 6. 原生零 DOM 注入覆盖层（3 个）
 
 | CLI 命令 | 对应 MCP 工具 | 说明 |
 | :--- | :--- | :--- |
-| `oone-browser overlay start [--no-click-takeover]` | `browser_overlay_start` | 启动 Windows / macOS 原生贴合视口微光边、拟人光标与顶部居中接管胶囊（空闲默认 60 秒自动隐身，支持 `OONE_BROWSER_OVERLAY_HOLD_SECONDS` 自定义；暂停待交回期间常驻不隐身；默认对系统截图可见，可设 `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 排除出系统采集） |
+| `oone-browser overlay start [--no-click-takeover]` | `browser_overlay_start` | 启动 Windows / macOS 原生贴合视口微光边、拟人光标与顶部居中接管胶囊（完工后默认 15 秒自动隐身，支持 `OONE_BROWSER_OVERLAY_HOLD_SECONDS` 自定义；暂停态严格按活 Agent 心跳显隐，无 Agent 时自动隐身且点交回立即撤框；默认对系统截图可见，可设 `OONE_BROWSER_OVERLAY_EXCLUDE_CAPTURE=1` 排除出系统采集） |
 | `oone-browser overlay status` | `browser_overlay_status` | 查看覆盖层运行状态、平台能力及探活诊断信息（`probe_error`） |
 | `oone-browser overlay stop` | `browser_overlay_stop` | 停止原生覆盖层（不关闭浏览器，强杀前校验进程身份） |
 
@@ -155,7 +155,7 @@
 | :--- | :--- | :--- |
 | `oone-browser run [script.py \| -] [-e CODE] [--tab <target_id>] [--json]` | 单进程异步 Python 脚本执行器（原生顶层 `await`、复用 1 条热 CDP 连接、100% 走 `BrowserService` 拟人输入与零 `Runtime.enable`、缓冲输出、遇人工接管硬停清噪并附尾部 1 行只读状态栏） | 面向终端 Agent 将多步循环合并进单进程执行以压缩延迟与 Token |
 | `oone-browser daemon start \| status \| stop [--idle-timeout 1800]` | 管理本机轻量常驻守护（macOS/Linux 走 `0600` UDS，Windows 走回环随机端口 + Bearer 令牌） | 用于加速 CLI 多进程调用；MCP Server 自身已是常驻热连接进程 |
-| `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连与健康告警（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
+| `oone-browser watch [--tab <id> \| --url-pattern <glob>] [--modes nav,title,dom_digest,network] [--region x,y,w,h] [--selector <css>] [--title-regex <re>] [--url-contains <str>] [--ws-url-contains <str>] [--payload-contains <str>] [--payload-exclude <str>] [--min-bytes 64] [--include-region-diff] [--overflow coalesce\|queue] [--max-queue-size 32] [--keep-alive] [--keep-alive-interval 45] [--auto-reconnect] [--reconnect-backoff 2] [--max-reconnect-attempts 0] [--debounce 1.5] [--min-interval 5] [--exec <cmd> \| --exec-json <json>] [--on-health-exec <cmd> \| --on-health-exec-json <json>] [--wake-router <cmd> \| --wake-router-json <json>] [--wake-exec <cmd> \| --wake-exec-json <json>] [--wake-cooldown 15] [--wake-prompt-template <tpl>] [--wake-timeout 180] [--wake-on-health] [--once] [--max-events N]` | 零 LLM 消耗 7×24 页面变化监听器，支持后台标签锁定、局部/标题/WS 过滤、脱敏 diff 摘要、串行队列、保活重连、人工接管静默挂起与交回自动续盯、健康告警及 0 Token 过滤后单轮唤醒外部 Agent（详见 `references/watch-recipes.md`） | 属于长驻流式监听/事件推送进程，与请求-响应式 MCP 工具调用模型不同 |
 | `oone-browser mcp [-c] [--transport stdio] [--toolsets all\|core\|minimal\|files,control,...]` | 启动常驻热连接 stdio MCP Server（初始化握手内置默认首选浏览器路由说明与外部网页数据隔离边界提示；默认 `all` 暴露全部 47 个工具；`--toolsets core` 暴露 24 个核心工具；传 `-c`/`--compact` 或设 `OONE_BROWSER_COMPACT=1` 后 `all`/`core`/分组预设均返回超精简文本回包；`--toolsets minimal` 为独立互斥的 5 工具聚合预设，比 `core` 再省 ~69% Schema 词元并默认精简回包，支持 `wait_change` 零轮询变化等待） | 本身即 MCP 服务宿主入口 |
 
 ## 错误码与恢复建议

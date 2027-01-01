@@ -589,10 +589,10 @@ _CORE_COMMAND_SPECS: tuple[CommandSpec, ...] = (
         service_method="await_resume",
         cli_path=("await-resume",),
         mcp_name="browser_await_resume",
-        description="Wait quietly (zero LLM tokens) until user resumes or aborts.",
+        description="Wait quietly (zero LLM tokens) until user resumes or aborts; loops cleanly on still_paused.",
         cli_help="Wait quietly (zero LLM tokens) until user resumes or aborts",
         cli_include_cdp=True,
-        cli_args=(CliArgSpec(("--timeout",), param="timeout", arg_type=float, default=600.0, has_default=True, coerce=float, help="Max wait timeout in seconds"),),
+        cli_args=(CliArgSpec(("--timeout",), param="timeout", arg_type=float, default=None, has_default=True, help="Per-segment wait timeout in seconds (default 45; env OONE_BROWSER_PAUSE_WAIT_TIMEOUT)"),),
         mcp_params=("profile", "port", "timeout"),
     ),
 )

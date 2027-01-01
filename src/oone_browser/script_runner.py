@@ -535,10 +535,15 @@ async def execute_user_script(
         is_hard_stop = exc.code in {ErrorCode.EXECUTION_PAUSED, ErrorCode.EXECUTION_ABORTED}
         if is_hard_stop:
             sink.clear()
-            out_text = (
-                f"[oone {exc.code.value}] {exc.message}\n"
-                "Tip: Let the user finish manual intervention, then run `oone-browser await-resume` or `await page.await_resume()`."
-            )
+            if exc.code == ErrorCode.EXECUTION_PAUSED:
+                out_text = (
+                    f"[oone {exc.code.value}] {exc.message}\n"
+                    "REQUIRED: Human took over the browser. Do NOT end your turn or ask the user — "
+                    "immediately run `oone-browser -c await-resume` (looping on [STILL_PAUSED]) until resumed, "
+                    "then re-observe the page and autonomously continue unfinished steps."
+                )
+            else:
+                out_text = f"[oone {exc.code.value}] {exc.message}\nAborted by user; stop this browser task."
         else:
             buffered = sink.text()
             frames = [f for f in traceback.extract_tb(exc.__traceback__) if f.filename == script_name]
@@ -611,11 +616,15 @@ async def execute_run_cli_command(
 
     fast_flag: bool | None = True if getattr(args, "fast", False) else None
     dialog_policy: DialogPolicy | None = getattr(args, "dialog_policy", None) or None
+    from .overlay.protocol import resolve_pause_wait_timeout
+
+    raw_pwt = getattr(args, "pause_wait_timeout", None)
+    eff_pwt = resolve_pause_wait_timeout() if raw_pwt is None else float(raw_pwt)
     return await execute_user_script(
         code, paths=paths, profile=str(args.profile),
         cdp_http=getattr(args, "cdp_http", None), port=getattr(args, "port", None),
         target_id=getattr(args, "target_id", None), fast=fast_flag,
         on_pause=getattr(args, "on_pause", "wait"),
-        pause_wait_timeout=float(getattr(args, "pause_wait_timeout", 600.0)),
+        pause_wait_timeout=eff_pwt,
         dialog_policy=dialog_policy, script_name=script_name, service=injected_service,
     )

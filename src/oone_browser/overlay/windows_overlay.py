@@ -171,14 +171,18 @@ class WindowsOverlayApp:
         with suppress(Exception):
             dec = self._store.get_control_status()
             if dec.status != self._control_status:
+                prev = self._control_status
                 self._control_status = dec.status
                 if dec.status == "paused":
-                    self._action_label = "已由您接管（暂停中）"
+                    self._action_label, self._cursor_alpha = "已由您接管（暂停中）", 0.0
                     self._cursor_hold.hide()
-                    self._cursor_alpha = 0.0
                 elif dec.status == "running":
-                    self._action_label = "Agent 正在控制"
-                    self._last_resume_mono = time.monotonic()
+                    now = time.monotonic()
+                    self._last_resume_mono = now
+                    if prev == "paused":
+                        self._action_label = "唤醒中" if self._lease.on_handoff_resume(now, grace_seconds=6.0) else ""
+                    else:
+                        self._action_label = "工作中"
                 elif dec.status == "aborted":
                     self._action_label = "任务已终止"
                 self._redraw_pill()
@@ -261,22 +265,22 @@ class WindowsOverlayApp:
 
     def _enter_paused_state(self, now: float, *, reason: str, chrome_hwnd: int | None = None) -> None:
         self._store.set_control_status("paused", reason=reason)
-        self._control_status = "paused"
-        self._action_label = "已接管 · 待交回"
+        self._control_status, self._action_label, self._cursor_alpha = "paused", "已接管 · 待交回", 0.0
         self._cursor_hold.hide()
-        self._cursor_alpha = 0.0
-        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=15.0)
+        self._lease.on_lease(now, active=False, waiting=True, ttl_seconds=25.0, confirmed=False)
         self._position_pill_for_frame(chrome_hwnd=chrome_hwnd, update_glow=True, udp_dirty=True)
 
     def _handle_primary_button(self) -> None:
         now = time.monotonic()
         if self._control_status == "paused":
             self._store.set_control_status("running", reason="")
-            self._control_status = "running"
-            self._action_label = "Agent 正在恢复"
-            self._last_resume_mono = now
-            self._lease.on_lease(now, active=False, waiting=False, hold_seconds=self._default_hold_seconds)
-            self._position_pill_for_frame(update_glow=True, udp_dirty=True)
+            self._control_status, self._last_resume_mono = "running", now
+            if self._lease.on_handoff_resume(now, grace_seconds=6.0):
+                self._action_label = "唤醒中"
+                self._position_pill_for_frame(update_glow=True, udp_dirty=True)
+            else:
+                self._action_label = ""
+                self._hide_overlay_windows()
         else:
             self._enter_paused_state(now, reason="user_takeover_button")
 
@@ -415,6 +419,7 @@ class WindowsOverlayApp:
                 "backend": "windows_win32", "control_status": self._control_status,
                 "target_visible": self._target_visible, "overlay_shown": self._overlay_shown,
                 "lease_active": self._lease.is_active(now), "lease_waiting": self._lease.is_waiting(now),
+                "lease_confirmed_waiter": self._lease.has_confirmed_waiter(now), "lease_handoff": self._lease.is_handoff(now),
                 "target_hwnd": self._target_hwnd, "pinned_hwnd": self._pinned_hwnd,
                 "click_to_takeover": bool(self._mouse_hook), "capture_excluded": bool(self._capture_excluded_applied),
                 "double_esc_takeover": True, "cursor_visible": self._cursor_visible,
@@ -423,6 +428,22 @@ class WindowsOverlayApp:
         }
         with suppress(OSError):
             self._udp_sock.sendto(json.dumps(reply, ensure_ascii=False).encode("utf-8"), sender)
+
+    def _apply_udp_lease(self, msg: dict[str, Any]) -> None:
+        now = time.monotonic()
+        active, waiting = bool(msg.get("active")), bool(msg.get("waiting"))
+        hold_s = float(msg.get("hold_seconds") if msg.get("hold_seconds") is not None else self._default_hold_seconds)
+        self._lease.on_lease(
+            now, active=active, waiting=waiting,
+            ttl_seconds=float(msg.get("ttl_seconds") or 90.0), hold_seconds=hold_s, confirmed=True,
+        )
+        if active and self._action_label in {"", "唤醒中", "Agent 正在恢复", "已接管 · 待交回", "已由您接管（暂停中）"}:
+            self._action_label = "工作中"
+        if waiting:
+            self._cursor_hold.hide()
+            self._cursor_alpha = 0.0
+        elif not active:
+            self._cursor_hold.on_lease_release(now, hold_seconds=hold_s)
 
     def _apply_udp_message(self, msg: dict[str, Any], sender: Any) -> tuple[bool, bool]:
         """Apply one authenticated UDP message; return `(dirty, should_exit)`."""
@@ -434,24 +455,7 @@ class WindowsOverlayApp:
             self._request_exit()
             return False, True
         if kind == "lease":
-            now = time.monotonic()
-            active = bool(msg.get("active"))
-            waiting = bool(msg.get("waiting"))
-            hold_s = float(
-                msg.get("hold_seconds") if msg.get("hold_seconds") is not None else self._default_hold_seconds
-            )
-            self._lease.on_lease(
-                now,
-                active=active,
-                waiting=waiting,
-                ttl_seconds=float(msg.get("ttl_seconds") or 90.0),
-                hold_seconds=hold_s,
-            )
-            if waiting:
-                self._cursor_hold.hide()
-                self._cursor_alpha = 0.0
-            elif not active:
-                self._cursor_hold.on_lease_release(now, hold_seconds=hold_s)
+            self._apply_udp_lease(msg)
             return True, False
         if kind in {"cursor", "action"}:
             now = time.monotonic()
@@ -488,14 +492,18 @@ class WindowsOverlayApp:
     def _apply_udp_control(self, status: str) -> tuple[bool, bool]:
         if status not in {"running", "paused", "aborted"}:
             return False, False
+        prev = self._control_status
         self._control_status = status
         if status == "paused":
-            self._action_label = "已由您接管（暂停中）"
+            self._action_label, self._cursor_alpha = "已由您接管（暂停中）", 0.0
             self._cursor_hold.hide()
-            self._cursor_alpha = 0.0
         elif status == "running":
-            self._action_label = "Agent 正在控制"
-            self._last_resume_mono = time.monotonic()
+            now = time.monotonic()
+            self._last_resume_mono = now
+            self._action_label = (
+                ("唤醒中" if self._lease.on_handoff_resume(now, grace_seconds=6.0) else "")
+                if prev == "paused" else "工作中"
+            )
         elif status == "aborted":
             self._request_exit()
             return False, True
@@ -620,8 +628,8 @@ class WindowsOverlayApp:
             self._cursor_alpha = self._cursor_hold.alpha(now)
         if was_cursor_vis and not self._cursor_hold.visible:
             udp_dirty = True
-        lease_visible = self._lease.is_visible(now) or paused
-        if not paused and self._lease.should_auto_exit(now):
+        lease_visible = self._lease.is_paused_visible(now) if paused else self._lease.is_visible(now)
+        if not lease_visible and self._lease.should_auto_exit(now):
             self._request_exit()
             return
 
@@ -653,12 +661,7 @@ class WindowsOverlayApp:
             return
 
         self._esc_detector.reset()
-        if self._overlay_shown or self._target_visible:
-            self._target_visible = False
-            self._overlay_shown = False
-            self._cursor_visible = False
-            self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
-            self._api.user32.ShowWindow(self._pill_hwnd, _SW_HIDE)
+        self._hide_overlay_windows()
         if self._tick_count % 10 == 0:
             pinned_dead = self._pinned_hwnd > 0 and not self._api.user32.IsWindow(self._pinned_hwnd)
             if pinned_dead or (self._target_pids and not any(_is_pid_alive_win32(p) for p in self._target_pids)):
@@ -667,6 +670,12 @@ class WindowsOverlayApp:
                     self._request_exit()
             else:
                 self._missing_ticks = 0
+
+    def _hide_overlay_windows(self) -> None:
+        if self._overlay_shown or self._target_visible:
+            self._target_visible = self._overlay_shown = self._cursor_visible = False
+            self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
+            self._api.user32.ShowWindow(self._pill_hwnd, _SW_HIDE)
 
     def _request_exit(self) -> None:
         self._running = False
@@ -729,23 +738,19 @@ class WindowsOverlayApp:
             return 1
         if not self._create_overlay_windows():
             return 2
-
         if self._exclude_from_capture and hasattr(self._api.user32, "SetWindowDisplayAffinity"):
             ok_glow = ok_pill = False
             with suppress(Exception):
                 ok_glow = bool(self._api.user32.SetWindowDisplayAffinity(self._glow_hwnd, _WDA_EXCLUDEFROMCAPTURE))
                 ok_pill = bool(self._api.user32.SetWindowDisplayAffinity(self._pill_hwnd, _WDA_EXCLUDEFROMCAPTURE))
             self._capture_excluded_applied = ok_glow and ok_pill
-
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp_sock.bind(("127.0.0.1", 0))
         self._udp_sock.setblocking(False)
         self._udp_port = int(self._udp_sock.getsockname()[1])
         self._sync_control_from_db()
-
         if self._auto_takeover_on_click:
             self._mouse_hook = int(self._api.user32.SetWindowsHookExW(_WH_MOUSE_LL, self._hook_cb, 0, 0) or 0)
-
         write_overlay_info(
             self._paths, self._profile,
             {
@@ -755,11 +760,9 @@ class WindowsOverlayApp:
                 "capture_excluded": bool(self._capture_excluded_applied), "double_esc_takeover": True,
             },
         )
-
         self._running = True
         self._api.user32.SetTimer(self._pill_hwnd, 1, 50, None)
         self._on_tick()
-
         msg = wintypes.MSG()
         try:
             while self._running and self._api.user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
@@ -771,25 +774,23 @@ class WindowsOverlayApp:
 
 
 def _main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="oone-browser-win-overlay")
-    parser.add_argument("--profile", default="default")
-    parser.add_argument("--data-dir", default=None)
-    parser.add_argument("--cdp-port", type=int, default=0)
-    parser.add_argument("--target-pids", default="")
-    parser.add_argument("--target-hwnd", type=int, default=0)
-    parser.add_argument("--token", default=None)
-    parser.add_argument("--no-click-takeover", action="store_true")
-    parser.add_argument("--exclude-capture", action="store_true")
-    parser.add_argument("--allow-capture", action="store_true")
-    args = parser.parse_args(argv)
-    pids = [int(p.strip()) for p in str(args.target_pids).split(",") if p.strip().isdigit()]
-    app = WindowsOverlayApp(
+    p = argparse.ArgumentParser(prog="oone-browser-win-overlay")
+    for flag, kw in (
+        ("--profile", {"default": "default"}), ("--data-dir", {"default": None}),
+        ("--cdp-port", {"type": int, "default": 0}), ("--target-pids", {"default": ""}),
+        ("--target-hwnd", {"type": int, "default": 0}), ("--token", {"default": None}),
+        ("--no-click-takeover", {"action": "store_true"}), ("--exclude-capture", {"action": "store_true"}),
+        ("--allow-capture", {"action": "store_true"}),
+    ):
+        p.add_argument(flag, **kw)
+    args = p.parse_args(argv)
+    pids = [int(x.strip()) for x in str(args.target_pids).split(",") if x.strip().isdigit()]
+    return WindowsOverlayApp(
         paths=BrowserPaths(data_dir=args.data_dir), profile=args.profile, cdp_port=args.cdp_port,
         target_pids=pids, token=str(args.token or secrets.token_hex(24)), target_hwnd=int(args.target_hwnd or 0),
         auto_takeover_on_click=not bool(args.no_click_takeover),
         exclude_from_capture=bool(args.exclude_capture) and not bool(args.allow_capture),
-    )
-    return app.run()
+    ).run()
 
 
 if __name__ == "__main__":

@@ -400,7 +400,73 @@ def register_watch_subparser(sub: Any, sub_common: Any) -> None:
     p_watch.add_argument("--exec-json", default=None, help="External callback JSON argv array")
     p_watch.add_argument("--on-health-exec", dest="on_health_exec_cmd", default=None, help="External callback command for health events")
     p_watch.add_argument("--on-health-exec-json", default=None, help="External callback JSON argv array for health events")
+    p_watch.add_argument("--wake-exec", dest="wake_exec_cmd", default=None, help="Single-turn external Agent wake command (supports {prompt}/{event_file})")
+    p_watch.add_argument("--wake-exec-json", default=None, help="Single-turn external Agent wake JSON argv array (e.g. ['claude','-p','{prompt}'])")
+    p_watch.add_argument("--wake-router", dest="wake_router_cmd", default=None, help="Optional 0-token pre-filter command returning should_wake_agent JSON")
+    p_watch.add_argument("--wake-router-json", default=None, help="Optional 0-token pre-filter JSON argv array (e.g. ['node','watch-router.mjs'])")
+    p_watch.add_argument("--wake-cooldown", type=float, default=15.0, help="Cooldown seconds between Agent wake invocations (default 15)")
+    p_watch.add_argument("--wake-prompt-template", default=None, help="Optional custom wake prompt template ({url},{title},{region_diff},{untrusted_context})")
+    p_watch.add_argument("--wake-timeout", type=float, default=180.0, help="Timeout seconds for each woken Agent command (default 180)")
+    p_watch.add_argument("--wake-on-health", action="store_true", help="Also route health alerts (session_expired/captcha/tab_closed) through wake bridge")
     p_watch.add_argument("--callback-timeout", type=float, default=120.0)
     p_watch.add_argument("--no-suppress-during-callback", action="store_true")
     p_watch.add_argument("--once", action="store_true", help="Exit after first detected change event")
     p_watch.add_argument("--max-events", type=int, default=None, help="Stop after emitting N events")
+
+
+def build_watch_service_kwargs(
+    args: Any,
+    *,
+    pause_wait_timeout: float,
+    on_event: Any,
+    on_health_event: Any,
+) -> dict[str, Any]:
+    """Extract `BrowserService.watch(...)` kwargs from parsed CLI args (keeps `cli.py` lean)."""
+    return {
+        "profile": args.profile,
+        "cdp_http": args.cdp_http,
+        "port": args.port,
+        "target_id": args.target_id,
+        "url_pattern": args.url_pattern,
+        "modes": args.modes,
+        "region": args.region,
+        "selector": args.selector,
+        "title_regex": args.title_regex,
+        "url_contains": args.url_contains,
+        "ws_url_contains": args.ws_url_contains,
+        "payload_contains": args.payload_contains,
+        "payload_exclude": args.payload_exclude,
+        "min_bytes": args.min_bytes,
+        "include_region_diff": args.include_region_diff,
+        "overflow": args.overflow,
+        "max_queue_size": args.max_queue_size,
+        "keep_alive": args.keep_alive,
+        "keep_alive_interval_seconds": args.keep_alive_interval,
+        "auto_reconnect": args.auto_reconnect,
+        "reconnect_backoff_seconds": args.reconnect_backoff,
+        "max_reconnect_attempts": args.max_reconnect_attempts,
+        "debounce_seconds": args.debounce,
+        "min_interval_seconds": args.min_interval,
+        "poll_interval_seconds": args.poll_interval,
+        "quiet_tail_seconds": args.quiet_tail,
+        "suppress_during_callback": not args.no_suppress_during_callback,
+        "exec_cmd": args.exec_cmd,
+        "exec_json": args.exec_json,
+        "on_health_exec_cmd": args.on_health_exec_cmd,
+        "on_health_exec_json": args.on_health_exec_json,
+        "wake_exec_cmd": getattr(args, "wake_exec_cmd", None),
+        "wake_exec_json": getattr(args, "wake_exec_json", None),
+        "wake_router_cmd": getattr(args, "wake_router_cmd", None),
+        "wake_router_json": getattr(args, "wake_router_json", None),
+        "wake_cooldown_seconds": float(getattr(args, "wake_cooldown", 15.0)),
+        "wake_prompt_template": getattr(args, "wake_prompt_template", None),
+        "wake_timeout_seconds": float(getattr(args, "wake_timeout", 180.0)),
+        "wake_on_health": bool(getattr(args, "wake_on_health", False)),
+        "callback_timeout": args.callback_timeout,
+        "on_pause": str(getattr(args, "on_pause", "wait")),
+        "pause_wait_timeout": pause_wait_timeout,
+        "once": args.once,
+        "max_events": args.max_events,
+        "on_event": on_event,
+        "on_health_event": on_health_event,
+    }

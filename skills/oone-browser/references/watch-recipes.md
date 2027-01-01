@@ -94,3 +94,26 @@ oone-browser watch `
 ```
 
 > **安全边界**：`session_expired` 与 `captcha_detected` 均为只读通用健康提醒信号，用于及时呼叫人工介入，工具绝不尝试绕过登录认证或人机验证。
+
+## 6. 人工接管无感续盯 + 0 Token 事件唤醒外部 Agent（Hermes 式单轮唤醒）
+
+- **人工接管不崩不退**：`oone-browser watch` 默认 `--on-pause wait`；7×24 挂机期间如果用户点击浏览器或主动点「接管」，`watch` 不再报错退出，而是 0 Token 原地静默挂起并维持「已接管」心跳；用户点「交回」后自动刷新基线（忽略人工操作期间的改动）并无缝恢复盯屏。被动挂机期间不亮假“工作中”蓝框。
+- **最后 1 米 0 Token 过滤 + 单轮唤醒 Agent**：配合 `--wake-router-json`（前置 0 Token 过滤脚本，如业务 `watch-router.mjs`，输出 `{"should_wake_agent": true|false}`）与 `--wake-exec-json`（支持 `{prompt}` 与 `{event_file}` 占位符，纯 `exec` 无 shell 注入，页面文本自动用 `<<<UNTRUSTED_PAGE_DATA>>>` 隔离），没消息 0 Token 挂机，有真实新消息单轮拉起轻量外部 Agent 回完即退：
+
+```powershell
+oone-browser watch `
+  --url-pattern "*chat*" `
+  --modes title,dom_digest `
+  --region 40,120,370,640 `
+  --include-region-diff `
+  --keep-alive --auto-reconnect `
+  --wake-router-json '["node", "watch-router.mjs", "--cooldown-sec", "15"]' `
+  --wake-exec-json '["claude", "-p", "{prompt}"]' `
+  --wake-cooldown 15 `
+  --wake-on-health
+```
+
+- 常见外部 Agent 唤醒命令替换：
+  - Claude Code：`--wake-exec-json '["claude", "-p", "{prompt}"]'`
+  - Codex CLI：`--wake-exec-json '["codex", "exec", "{prompt}"]'`
+  - 自定义网关/飞书通知脚本：`--wake-exec-json '["python", "notify_or_wake.py", "--event", "{event_file}"]'`（脚本可读取 JSON 文件或 `stdin` + `OONE_BROWSER_WAKE_*` 环境变量）。

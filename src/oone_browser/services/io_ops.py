@@ -12,8 +12,14 @@ from uuid import uuid4
 from ..core.clock import ensure_utc
 from ..core.redaction import redact_text
 from ..diagnostics import collect_page_logs
-from ..errors import BrowserConnectionError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
-from ..overlay.protocol import resolve_overlay_hold_seconds
+from ..errors import (
+    BrowserConnectionError,
+    ControlBlockedError,
+    ErrorCode,
+    InvalidArgsError,
+    OoneBrowserError,
+    TargetNotFoundError,
+)
 from ..file_transfer import (
     configure_download_directory,
     list_profile_downloads,
@@ -23,6 +29,7 @@ from ..file_transfer import (
 from ..hooks import enforce_control_gate
 from ..models import CommandResponse, DialogPolicy, PauseBehavior, WatchEvent
 from ..session_state_io import export_session_state, import_session_state, preview_session_state_import
+from ..watch_wake import WatchWakeBridge
 from ..watcher import PageChangeWatcher, parse_exec_argv, parse_watch_modes, run_external_callback
 from ..watcher_filters import pick_target_id_by_url_pattern
 
@@ -342,6 +349,52 @@ class IoServiceMixin:
         )
         await handler(ev)
 
+    def _build_watch_wake_bridge(
+        self: Any,
+        *,
+        wake_exec_cmd: str | None,
+        wake_exec_json: str | None,
+        wake_router_cmd: str | None,
+        wake_router_json: str | None,
+        wake_cooldown_seconds: float,
+        wake_prompt_template: str | None,
+        wake_timeout_seconds: float,
+    ) -> WatchWakeBridge | None:
+        wake_argv = parse_exec_argv(exec_cmd=wake_exec_cmd, exec_json=wake_exec_json)
+        router_argv = parse_exec_argv(exec_cmd=wake_router_cmd, exec_json=wake_router_json)
+        if router_argv and not wake_argv:
+            raise InvalidArgsError("--wake-router/--wake-router-json requires --wake-exec or --wake-exec-json.")
+        if not wake_argv:
+            return None
+        return WatchWakeBridge(
+            wake_argv=wake_argv,
+            router_argv=router_argv,
+            cooldown_seconds=wake_cooldown_seconds,
+            prompt_template=wake_prompt_template,
+            timeout_seconds=wake_timeout_seconds,
+            clock=self._clock,
+        )
+
+    async def _wait_watch_pause_resume(
+        self: Any,
+        *,
+        profile: str,
+        cdp_http: str | None,
+        port: int | None,
+        pause_wait_timeout: float | None,
+    ) -> None:
+        """Hold 7x24 watcher calmly across human takeover (0 tokens) and release cleanly on handoff."""
+        store = self.get_store(profile)
+        seg = max(60.0, float(pause_wait_timeout or 3600.0))
+        while store.get_control_status().status == "paused":
+            await self._wait_until_resumed_unlocked(
+                profile=profile,
+                cdp_http=cdp_http,
+                port=port,
+                timeout=seg,
+            )
+        self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=0.0)
+
     async def watch(
         self: Any,
         *,
@@ -376,29 +429,52 @@ class IoServiceMixin:
         exec_json: str | None = None,
         on_health_exec_cmd: str | None = None,
         on_health_exec_json: str | None = None,
+        wake_exec_cmd: str | None = None,
+        wake_exec_json: str | None = None,
+        wake_router_cmd: str | None = None,
+        wake_router_json: str | None = None,
+        wake_cooldown_seconds: float = 15.0,
+        wake_prompt_template: str | None = None,
+        wake_timeout_seconds: float = 180.0,
+        wake_on_health: bool = False,
         callback_timeout: float = 120.0,
+        on_pause: PauseBehavior = "wait",
+        pause_wait_timeout: float | None = None,
         once: bool = False,
         max_events: int | None = None,
         on_event: Callable[[WatchEvent], Awaitable[Any] | Any] | None = None,
         on_health_event: Callable[[WatchEvent], Awaitable[Any] | Any] | None = None,
     ) -> CommandResponse:
-        """Run generic zero-LLM change watcher without holding action.lock."""
+        """Run generic zero-LLM change watcher without holding action.lock (pause-resilient + optional wake bridge)."""
         async def _op():
             if target_id and url_pattern:
                 raise InvalidArgsError("Specify only one of --tab or --url-pattern.")
             parsed_modes = parse_watch_modes(modes)
             argv = parse_exec_argv(exec_cmd=exec_cmd, exec_json=exec_json)
             health_argv = parse_exec_argv(exec_cmd=on_health_exec_cmd, exec_json=on_health_exec_json)
+            wake_bridge = self._build_watch_wake_bridge(
+                wake_exec_cmd=wake_exec_cmd,
+                wake_exec_json=wake_exec_json,
+                wake_router_cmd=wake_router_cmd,
+                wake_router_json=wake_router_json,
+                wake_cooldown_seconds=wake_cooldown_seconds,
+                wake_prompt_template=wake_prompt_template,
+                wake_timeout_seconds=wake_timeout_seconds,
+            )
             effective_max = 1 if once else max_events
             callback_results: list[dict[str, Any]] = []
+            wake_results: list[dict[str, Any]] = []
             health_count = 0
+            pause_resumes = 0
 
             async def _handle_event(ev: WatchEvent) -> None:
                 if argv is not None:
                     cb_res = await run_external_callback(argv, ev, timeout=callback_timeout)
                     callback_results.append({"event_id": ev.event_id, **cb_res})
-                    if len(callback_results) > 200:
-                        del callback_results[:-200]
+                    del callback_results[:-200]
+                if wake_bridge is not None:
+                    wake_results.append(await wake_bridge.handle_event(ev))
+                    del wake_results[:-200]
                 if on_event is not None:
                     res = on_event(ev)
                     if inspect.isawaitable(res):
@@ -410,15 +486,21 @@ class IoServiceMixin:
                 if health_argv is not None:
                     cb_res = await run_external_callback(health_argv, ev, timeout=callback_timeout)
                     callback_results.append({"event_id": ev.event_id, "event_kind": "health", **cb_res})
-                    if len(callback_results) > 200:
-                        del callback_results[:-200]
+                    del callback_results[:-200]
+                if wake_bridge is not None and wake_on_health:
+                    wake_results.append(await wake_bridge.handle_event(ev))
+                    del wake_results[:-200]
                 if on_health_event is not None:
                     res = on_health_event(ev)
                     if inspect.isawaitable(res):
                         await res
 
             has_health_consumer = bool(
-                health_argv is not None or on_health_event is not None or keep_alive or auto_reconnect
+                health_argv is not None
+                or (wake_bridge is not None and wake_on_health)
+                or on_health_event is not None
+                or keep_alive
+                or auto_reconnect
             )
             total_emitted = 0
             reconnects = 0
@@ -493,31 +575,24 @@ class IoServiceMixin:
                             clock=self._clock,
                             sleep_fn=self._sleep_fn,
                         )
-                        stop_lease = asyncio.Event()
-
-                        async def _keep_watch_overlay_alive() -> None:
-                            while not stop_lease.is_set():
-                                self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=12.0)
-                                try:
-                                    await asyncio.wait_for(stop_lease.wait(), timeout=4.0)
-                                except TimeoutError:
-                                    continue
-
-                        lease_task = asyncio.create_task(_keep_watch_overlay_alive())
-                        try:
-                            last_vis = await host.async_get_window_visibility_state(session=session)
-                            total_emitted += await watcher.run(max_events=remaining)
-                        finally:
-                            stop_lease.set()
-                            lease_task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await lease_task
-                            if store.get_control_status().status != "paused":
-                                self._overlay.notify_lease(
-                                    profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds()
-                                )
+                        last_vis = await host.async_get_window_visibility_state(session=session)
+                        total_emitted += await watcher.run(max_events=remaining)
                     break
+                except ControlBlockedError as pause_exc:
+                    if watcher is not None:
+                        total_emitted += watcher.events_emitted
+                    if pause_exc.code != ErrorCode.EXECUTION_PAUSED or on_pause != "wait":
+                        raise
+                    pause_resumes += 1
+                    await self._wait_watch_pause_resume(
+                        profile=profile,
+                        cdp_http=cdp_http,
+                        port=port,
+                        pause_wait_timeout=pause_wait_timeout,
+                    )
                 except (BrowserConnectionError, TargetNotFoundError) as exc:
+                    if watcher is not None:
+                        total_emitted += watcher.events_emitted
                     can_retry = auto_reconnect and (
                         isinstance(exc, BrowserConnectionError) or bool(str(url_pattern or "").strip())
                     )
@@ -536,24 +611,35 @@ class IoServiceMixin:
                     reconnect_attempts += 1
                     if max_reconnect_attempts > 0 and reconnect_attempts > max_reconnect_attempts:
                         raise
-                    await enforce_control_gate(self._control_gate_for(self.get_store(profile)), profile=profile, command="watch")
+                    try:
+                        await enforce_control_gate(
+                            self._control_gate_for(self.get_store(profile)), profile=profile, command="watch"
+                        )
+                    except ControlBlockedError as pause_exc:
+                        if pause_exc.code != ErrorCode.EXECUTION_PAUSED or on_pause != "wait":
+                            raise
+                        pause_resumes += 1
+                        await self._wait_watch_pause_resume(
+                            profile=profile,
+                            cdp_http=cdp_http,
+                            port=port,
+                            pause_wait_timeout=pause_wait_timeout,
+                        )
                     delay = min(30.0, max(0.05, float(reconnect_backoff_seconds)) * (2 ** min(reconnect_attempts - 1, 4)))
                     await self._sleep_fn(delay)
                     pending_reconnected_notice = True
 
-            return (
-                {
-                    "modes": list(parsed_modes),
-                    "target_id": last_target_id,
-                    "events_emitted": total_emitted,
-                    "health_events_emitted": health_count,
-                    "reconnects": reconnects,
-                    "callbacks": callback_results,
-                },
-                last_vis,
-                last_own,
-                0.0,
-                None,
-            )
+            result_payload: dict[str, Any] = {
+                "modes": list(parsed_modes),
+                "target_id": last_target_id,
+                "events_emitted": total_emitted,
+                "health_events_emitted": health_count,
+                "reconnects": reconnects,
+                "pause_resumes": pause_resumes,
+                "callbacks": callback_results,
+            }
+            if wake_bridge is not None:
+                result_payload["wake_results"] = wake_results
+            return result_payload, last_vis, last_own, 0.0, None
 
-        return await self._run_command(command="watch", profile=profile, use_lock=False, fn=_op)
+        return await self._run_command(command="watch", profile=profile, use_lock=False, fn=_op, on_pause="fail")

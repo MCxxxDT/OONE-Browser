@@ -438,18 +438,42 @@ class ProfileDaemonServer:
             return reply
         except BaseException as exc:
             if fut is not None and not fut.done():
-                fut.set_exception(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                else:
+                    fut.set_exception(exc)
             raise
         finally:
             if req_id:
                 self._inflight_replies.pop(req_id, None)
 
     def _maybe_trigger_auto_exit(self, method: str, reply: dict[str, Any]) -> None:
-        if not self._auto_exit_on_stop or method != "stop":
-            return
-        resp_obj = reply.get("response") if isinstance(reply, dict) else None
-        if isinstance(resp_obj, dict) and resp_obj.get("ok"):
-            self._stop_event.set()
+        if self._auto_exit_on_stop and method == "stop":
+            resp_obj = reply.get("response") if isinstance(reply, dict) else None
+            if isinstance(resp_obj, dict) and resp_obj.get("ok"):
+                self._stop_event.set()
+
+    async def _await_rpc_with_disconnect(
+        self, reader: asyncio.StreamReader, method: str, params: dict[str, Any], req_id: str
+    ) -> dict[str, Any] | None:
+        rpc_task = asyncio.create_task(self._dispatch_service_rpc(method, params, req_id))
+        eof_task = asyncio.create_task(reader.read(1))
+        try:
+            done, _ = await asyncio.wait({rpc_task, eof_task}, return_when=asyncio.FIRST_COMPLETED)
+            if rpc_task in done:
+                return rpc_task.result()
+            cancellable = method in {"await_resume", "wait_change"} or self._service.is_waiting_for_resume(self._profile)
+            if cancellable:
+                rpc_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rpc_task
+                return None
+            return await rpc_task
+        finally:
+            if not eof_task.done():
+                eof_task.cancel()
+                with suppress(asyncio.CancelledError, OSError):
+                    await eof_task
 
     async def _handle_client(
         self,
@@ -508,12 +532,11 @@ class ProfileDaemonServer:
                 self._stop_event.set()
                 return
             elif method in self._DISPATCHABLE_METHODS:
-                reply = await self._dispatch_service_rpc(method, params, req_id)
+                reply = await self._await_rpc_with_disconnect(reader, method, params, req_id)
+                if reply is None:
+                    return
             else:
-                reply = {
-                    "ok": False,
-                    "error": {"code": ErrorCode.INVALID_ARGS.value, "message": f"Unknown RPC method: {method}"},
-                }
+                reply = {"ok": False, "error": {"code": ErrorCode.INVALID_ARGS.value, "message": f"Unknown RPC method: {method}"}}
 
             self._last_activity = time.monotonic()
             writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -641,11 +664,7 @@ def is_auto_daemon_for_active_port_enabled(override: bool | None = None) -> bool
 
 
 def _collect_active_port_candidates(
-    paths: BrowserPaths,
-    profile: str,
-    *,
-    method: str,
-    params: dict[str, Any],
+    paths: BrowserPaths, profile: str, *, method: str, params: dict[str, Any]
 ) -> list[tuple[str, int]]:
     from .session_manager import DEFAULT_USER_PROBE_PORTS, _normalize_cdp_http
     from .state_store import ProfileStateStore
@@ -665,14 +684,12 @@ def _collect_active_port_candidates(
     if explicit_http and explicit_port:
         _add(explicit_http, explicit_port)
         return candidates
-
     db_path = paths.state_db_path(profile)
     if db_path.is_file():
         with suppress(OSError, ValueError):
             state = ProfileStateStore(db_path, profile=profile).load_state()
             if state.cdp_http and state.cdp_port > 0 and state.ownership != "managed":
                 _add(state.cdp_http, state.cdp_port)
-
     if method == "start":
         for probe_port in DEFAULT_USER_PROBE_PORTS:
             _add(f"http://127.0.0.1:{probe_port}", probe_port)
@@ -680,11 +697,7 @@ def _collect_active_port_candidates(
 
 
 async def target_uses_devtools_active_port(
-    paths: BrowserPaths,
-    profile: str,
-    *,
-    method: str,
-    params: dict[str, Any],
+    paths: BrowserPaths, profile: str, *, method: str, params: dict[str, Any]
 ) -> bool:
     """Zero-WS check for Chrome 136+ `chrome://inspect/#remote-debugging` (`DevToolsActivePort`) endpoints."""
     if method not in _AUTO_DAEMON_CDP_METHODS or bool(params.get("managed_only")):
@@ -693,16 +706,12 @@ async def target_uses_devtools_active_port(
 
     from .core.cdp_http import discover_cdp_version, discover_devtools_active_port_ws_url
 
-    candidates = _collect_active_port_candidates(paths, profile, method=method, params=params)
-    for cand_http, cand_port in candidates:
+    for cand_http, cand_port in _collect_active_port_candidates(paths, profile, method=method, params=params):
         host = (urlsplit(cand_http).hostname or "127.0.0.1").lower()
-        if host not in {"127.0.0.1", "localhost", "::1"}:
-            continue
-        if not discover_devtools_active_port_ws_url(cand_port, host=host):
+        if host not in {"127.0.0.1", "localhost", "::1"} or not discover_devtools_active_port_ws_url(cand_port, host=host):
             continue
         with suppress(OoneBrowserError, OSError, TimeoutError):
-            ver = await discover_cdp_version(cand_http, timeout=0.8)
-            if ver.get("source") == "devtools_active_port":
+            if (await discover_cdp_version(cand_http, timeout=0.8)).get("source") == "devtools_active_port":
                 return True
     return False
 
@@ -720,23 +729,14 @@ def _profile_has_active_cdp_state(paths: BrowserPaths, profile: str) -> bool:
 
 
 async def maybe_ensure_daemon_for_profile(
-    paths: BrowserPaths,
-    profile: str,
-    *,
-    method: str,
-    params: dict[str, Any],
-    idle_timeout: float = 600.0,
+    paths: BrowserPaths, profile: str, *, method: str, params: dict[str, Any], idle_timeout: float = 600.0
 ) -> bool:
     """Auto-start per-profile warm daemon on `start` or active CDP sessions for ~10x faster CLI calls."""
     if not is_auto_daemon_for_active_port_enabled() or method not in _AUTO_DAEMON_CDP_METHODS:
         return False
-    should_warm = (
-        method == "start"
-        or bool(params.get("port"))
-        or bool(params.get("cdp_http"))
-        or _profile_has_active_cdp_state(paths, profile)
-    )
-    if not should_warm:
+    if not (
+        method == "start" or bool(params.get("port")) or bool(params.get("cdp_http")) or _profile_has_active_cdp_state(paths, profile)
+    ):
         return False
     try:
         await ensure_daemon_running(paths, profile, idle_timeout=idle_timeout, auto_exit_on_stop=True)
@@ -746,12 +746,7 @@ async def maybe_ensure_daemon_for_profile(
 
 
 async def maybe_ensure_daemon_for_active_port(
-    paths: BrowserPaths,
-    profile: str,
-    *,
-    method: str,
-    params: dict[str, Any],
-    idle_timeout: float = 1800.0,
+    paths: BrowserPaths, profile: str, *, method: str, params: dict[str, Any], idle_timeout: float = 1800.0
 ) -> bool:
     """Auto-start the per-profile warm daemon for Chrome 136+ one-click remote debugging so Allow is clicked once."""
     if not is_auto_daemon_for_active_port_enabled():
@@ -766,25 +761,18 @@ async def maybe_ensure_daemon_for_active_port(
 
 
 def _main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="oone-browser-daemon")
-    parser.add_argument("--profile", default="default")
-    parser.add_argument("--data-dir", default=None)
-    parser.add_argument("--idle-timeout", type=float, default=1800.0)
-    parser.add_argument("--auto-exit-on-stop", action="store_true")
-    args = parser.parse_args(argv)
-
+    p = argparse.ArgumentParser(prog="oone-browser-daemon")
+    p.add_argument("--profile", default="default")
+    p.add_argument("--data-dir", default=None)
+    p.add_argument("--idle-timeout", type=float, default=1800.0)
+    p.add_argument("--auto-exit-on-stop", action="store_true")
+    args = p.parse_args(argv)
     from .service import BrowserService
 
-    paths = BrowserPaths(data_dir=args.data_dir)
-    service = BrowserService(paths=paths, keep_warm_sessions=True)
-    server = ProfileDaemonServer(
-        service,
-        profile=args.profile,
-        idle_timeout=args.idle_timeout,
-        auto_exit_on_stop=bool(args.auto_exit_on_stop),
-    )
+    svc = BrowserService(paths=BrowserPaths(data_dir=args.data_dir), keep_warm_sessions=True)
+    srv = ProfileDaemonServer(svc, profile=args.profile, idle_timeout=args.idle_timeout, auto_exit_on_stop=bool(args.auto_exit_on_stop))
     with suppress(KeyboardInterrupt):
-        asyncio.run(server.serve_forever())
+        asyncio.run(srv.serve_forever())
     return 0
 
 

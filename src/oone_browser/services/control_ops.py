@@ -18,6 +18,7 @@ from ..overlay.protocol import (
     ping_overlay_udp,
     read_overlay_info,
     remove_overlay_info,
+    resolve_pause_wait_timeout,
 )
 
 
@@ -114,24 +115,46 @@ class ControlServiceMixin:
             if w > 0 and h > 0:
                 self._overlay.notify_viewport(profile, width=w, height=h, device_scale_factor=dpr)
 
+    def _finish_wait_lease(self: Any, profile: str, store: Any, outcome: str) -> None:
+        waiters = getattr(self, "_resume_waiters", None)
+        remaining = 0
+        if isinstance(waiters, dict):
+            remaining = max(0, waiters.get(profile, 1) - 1)
+            if remaining > 0:
+                waiters[profile] = remaining
+            else:
+                waiters.pop(profile, None)
+        if outcome == "still_paused":
+            self._overlay.notify_lease(profile, active=False, waiting=True, ttl_seconds=15.0)
+        elif outcome in {"cancelled", "aborted"}:
+            if remaining == 0:
+                self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=0.0)
+        elif store.get_control_status().status != "paused":
+            self._overlay.notify_lease(profile, active=False, waiting=False, hold_seconds=6.0)
+
     async def _wait_until_resumed_unlocked(
         self: Any,
         *,
         profile: str,
         cdp_http: str | None = None,
         port: int | None = None,
-        timeout: float = 600.0,
+        timeout: float | None = None,
         poll_interval: float = 0.2,
     ) -> tuple[dict[str, Any], WindowVisibilityState, OwnershipMode]:
         """Wait quietly (zero LLM tokens, outside action.lock) until user hands control back."""
         store = self.get_store(profile)
         gate = self._control_gate_for(store)
-        total_wait = max(0.2, float(timeout))
+        eff_timeout = resolve_pause_wait_timeout() if timeout is None else float(timeout)
+        total_wait = max(0.2, eff_timeout)
         step = max(0.05, float(poll_interval))
         deadline = float(self._clock.monotonic()) + total_wait
         wall_elapsed = 0.0
         waited = 0.0
         last_lease_ping = -999.0
+        outcome = "cancelled"
+        waiters = getattr(self, "_resume_waiters", None)
+        if isinstance(waiters, dict):
+            waiters[profile] = waiters.get(profile, 0) + 1
 
         try:
             while True:
@@ -141,11 +164,14 @@ class ControlServiceMixin:
                     last_lease_ping = now_mono
                 try:
                     await enforce_control_gate(gate, profile=profile, command="await_resume")
+                    outcome = "resumed"
                     break
                 except ControlBlockedError as exc:
                     if exc.code == ErrorCode.EXECUTION_ABORTED:
+                        outcome = "aborted"
                         raise
                     if float(self._clock.monotonic()) >= deadline or wall_elapsed >= total_wait:
+                        outcome = "still_paused"
                         st_data, vis, own = await self._sessions.status(
                             profile=profile, cdp_http=cdp_http, port=port
                         )
@@ -155,6 +181,11 @@ class ControlServiceMixin:
                                 "still_paused": True,
                                 "waited_seconds": round(waited, 2),
                                 "control_reason": exc.message,
+                                "next_action": "continue_await_resume",
+                                "continuation_hint": (
+                                    "Human is still operating the browser. Do NOT end your turn or ask the user; "
+                                    "immediately call await-resume again until resumed or aborted."
+                                ),
                                 "current_page": {
                                     "url": st_data.get("url", ""),
                                     "title": st_data.get("title", ""),
@@ -174,15 +205,7 @@ class ControlServiceMixin:
                     if after_mono <= before_mono:
                         wall_elapsed += step
         finally:
-            if store.get_control_status().status != "paused":
-                from ..overlay.protocol import resolve_overlay_hold_seconds
-
-                self._overlay.notify_lease(
-                    profile,
-                    active=False,
-                    waiting=False,
-                    hold_seconds=resolve_overlay_hold_seconds(),
-                )
+            self._finish_wait_lease(profile, store, outcome)
 
         st_data, vis, own = await self._sessions.status(
             profile=profile, cdp_http=cdp_http, port=port
@@ -192,6 +215,11 @@ class ControlServiceMixin:
                 "resumed": True,
                 "still_paused": False,
                 "waited_seconds": round(waited, 2),
+                "next_action": "reobserve_and_continue",
+                "continuation_hint": (
+                    "Human handed control back. Do NOT stop or ask the user; immediately re-observe the page "
+                    "(snapshot/read) and continue unfinished task steps."
+                ),
                 "current_page": {
                     "target_id": st_data.get("target_id"),
                     "url": st_data.get("url", ""),
@@ -235,18 +263,10 @@ class ControlServiceMixin:
     ) -> CommandResponse:
         """Hand control back to Agent by restoring control gate to running."""
         async def _op():
-            from ..overlay.protocol import resolve_overlay_hold_seconds
-
             store = self.get_store(profile)
             state = store.load_state()
             dec = store.set_control_status("running", reason="")
             self._overlay.notify_control(profile, "running", reason="")
-            self._overlay.notify_lease(
-                profile,
-                active=False,
-                waiting=False,
-                hold_seconds=resolve_overlay_hold_seconds(),
-            )
             return (
                 {"control_status": dec.status, "reason": dec.reason},
                 "unknown",
@@ -285,7 +305,7 @@ class ControlServiceMixin:
         profile: str = "default",
         cdp_http: str | None = None,
         port: int | None = None,
-        timeout: float = 600.0,
+        timeout: float | None = None,
     ) -> CommandResponse:
         """Wait quietly without consuming LLM tokens until user clicks resume or aborts."""
         async def _op():

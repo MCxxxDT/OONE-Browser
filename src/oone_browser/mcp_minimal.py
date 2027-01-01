@@ -11,6 +11,7 @@ from pydantic import Field
 
 from .compact_output import format_compact_response
 from .errors import ErrorCode, InvalidArgsError
+from .overlay.protocol import resolve_pause_wait_timeout
 
 if TYPE_CHECKING:
     from .service import BrowserService
@@ -92,11 +93,11 @@ async def _dispatch_session(svc: BrowserService, action: str, kw: dict[str, Any]
     if action == "navigate":
         if not kw["url"]:
             raise InvalidArgsError("navigate requires url.")
-        return await svc.navigate(kw["url"], profile=prof, port=port, target_id=tid, on_pause="wait")
+        return await svc.navigate(kw["url"], profile=prof, port=port, target_id=tid, on_pause="wait", pause_wait_timeout=resolve_pause_wait_timeout())
     if action == "back":
-        return await svc.back(profile=prof, port=port, target_id=tid, on_pause="wait")
+        return await svc.back(profile=prof, port=port, target_id=tid, on_pause="wait", pause_wait_timeout=resolve_pause_wait_timeout())
     if action == "forward":
-        return await svc.forward(profile=prof, port=port, target_id=tid, on_pause="wait")
+        return await svc.forward(profile=prof, port=port, target_id=tid, on_pause="wait", pause_wait_timeout=resolve_pause_wait_timeout())
     raise InvalidArgsError(f"Unsupported browser_session action: {action!r}")
 
 
@@ -106,6 +107,7 @@ async def _dispatch_act(svc: BrowserService, action: str, kw: dict[str, Any]) ->
         "port": kw["port"],
         "target_id": kw["target_id"],
         "on_pause": "wait",
+        "pause_wait_timeout": resolve_pause_wait_timeout(),
         "dialog_policy": kw["dialog_policy"],
     }
     eff_diff = bool(kw["with_diff"]) if kw["with_diff"] is not None else (action not in {"scroll", "hover", "wait"})
@@ -163,7 +165,7 @@ async def _dispatch_control(svc: BrowserService, action: str, kw: dict[str, Any]
     if action == "abort":
         return await svc.abort(profile=prof, reason=kw["reason"] or "user_aborted")
     if action == "await_resume":
-        return await svc.await_resume(profile=prof, port=port, timeout=float(kw["timeout"] or 600.0))
+        return await svc.await_resume(profile=prof, port=port, timeout=kw["timeout"])
     if action == "overlay_start":
         return await svc.overlay_start(profile=prof)
     if action == "overlay_status":
@@ -372,7 +374,7 @@ def register_minimal_mcp_tools(
     async def browser_control(
         action: Annotated[Literal["show", "pause", "resume", "abort", "await_resume", "overlay_start", "overlay_status", "overlay_stop"], Field(description="Control op")],
         reason: Annotated[str | None, Field(description="Pause/abort reason")] = None,
-        timeout: Annotated[float, Field(description="Wait timeout s")] = 600.0,
+        timeout: Annotated[float | None, Field(description="Wait timeout s (default 45; env OONE_BROWSER_PAUSE_WAIT_TIMEOUT)")] = None,
         port: Annotated[int | None, Field(description="Local CDP port")] = None,
         profile: Annotated[str, Field(description="Profile name")] = "default",
         compact: Annotated[bool, Field(description="Return compact text")] = True,

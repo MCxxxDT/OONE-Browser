@@ -67,13 +67,27 @@ def is_overlay_capture_excluded() -> bool:
     return False
 
 
-def resolve_overlay_hold_seconds(default: float = 60.0) -> float:
+def resolve_overlay_hold_seconds(default: float = 15.0) -> float:
     """Post-command overlay hold window (overridable via `OONE_BROWSER_OVERLAY_HOLD_SECONDS`)."""
     raw = os.getenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "").strip()
     if raw:
         with suppress(ValueError):
             return max(1.0, min(300.0, float(raw)))
     return max(1.0, min(300.0, float(default)))
+
+
+def resolve_pause_wait_timeout(default: float = 45.0) -> float:
+    """Default per-call pause-wait segment (overridable via `OONE_BROWSER_PAUSE_WAIT_TIMEOUT`).
+
+    Defaults to 45s so external Coding Agent hosts with 60-120s shell/tool timeouts do not
+    hard-kill an active wait; hosts with longer tool timeouts can pass `--pause-wait-timeout 600`
+    or set `OONE_BROWSER_PAUSE_WAIT_TIMEOUT=600`.
+    """
+    raw = os.getenv("OONE_BROWSER_PAUSE_WAIT_TIMEOUT", "").strip()
+    if raw:
+        with suppress(ValueError):
+            return max(1.0, min(3600.0, float(raw)))
+    return max(1.0, min(3600.0, float(default)))
 
 
 def resolve_cursor_hold_seconds(default: float = 6.0) -> float:
@@ -137,6 +151,8 @@ class OverlayVisibilityLease:
     def __init__(self, *, initial_hold_seconds: float = 4.0, now_mono: float = 0.0) -> None:
         self._active_until: float = 0.0
         self._waiting_until: float = 0.0
+        self._confirmed_waiting_until: float = 0.0
+        self._handoff_until: float = 0.0
         self._hold_until: float = now_mono + max(0.0, float(initial_hold_seconds)) if initial_hold_seconds > 0 else 0.0
         self._last_activity_mono: float = now_mono
 
@@ -148,24 +164,45 @@ class OverlayVisibilityLease:
         waiting: bool = False,
         ttl_seconds: float = 90.0,
         hold_seconds: float = 4.0,
+        confirmed: bool = True,
     ) -> None:
         self._last_activity_mono = now_mono
         if active:
             self._active_until = max(self._active_until, now_mono + max(1.0, float(ttl_seconds)))
             self._waiting_until = 0.0
+            self._confirmed_waiting_until = 0.0
+            self._handoff_until = 0.0
             self._hold_until = max(self._hold_until, now_mono + max(0.0, float(hold_seconds)))
         elif waiting:
             self._active_until = 0.0
-            self._waiting_until = max(self._waiting_until, now_mono + max(1.0, float(ttl_seconds)))
+            self._handoff_until = 0.0
+            until = now_mono + max(1.0, float(ttl_seconds))
+            self._waiting_until = max(self._waiting_until, until)
+            if confirmed:
+                self._confirmed_waiting_until = max(self._confirmed_waiting_until, until)
             self._hold_until = 0.0
         else:
             self._active_until = 0.0
             self._waiting_until = 0.0
+            self._confirmed_waiting_until = 0.0
+            self._handoff_until = 0.0
             self._hold_until = now_mono + max(0.0, float(hold_seconds)) if hold_seconds > 0 else 0.0
+
+    def on_handoff_resume(self, now_mono: float, *, grace_seconds: float = 6.0) -> bool:
+        """Transition from paused -> running honestly: short handoff grace ONLY if a live waiter was confirmed."""
+        had_waiter = self.has_confirmed_waiter(now_mono)
+        self._last_activity_mono = now_mono
+        self._active_until = 0.0
+        self._waiting_until = 0.0
+        self._confirmed_waiting_until = 0.0
+        self._hold_until = 0.0
+        self._handoff_until = (now_mono + max(1.0, float(grace_seconds))) if had_waiter else 0.0
+        return had_waiter
 
     def on_activity(self, now_mono: float, *, hold_seconds: float = 5.0) -> None:
         """Keep overlay visible briefly on cursor/action telemetry and auto-hide once quiet."""
         self._last_activity_mono = now_mono
+        self._handoff_until = 0.0
         self._hold_until = max(self._hold_until, now_mono + max(0.5, float(hold_seconds)))
 
     def is_active(self, now_mono: float) -> bool:
@@ -174,8 +211,18 @@ class OverlayVisibilityLease:
     def is_waiting(self, now_mono: float) -> bool:
         return now_mono < self._waiting_until
 
+    def has_confirmed_waiter(self, now_mono: float) -> bool:
+        return now_mono < self._confirmed_waiting_until
+
+    def is_handoff(self, now_mono: float) -> bool:
+        return now_mono < self._handoff_until
+
     def is_visible(self, now_mono: float) -> bool:
-        return self.is_active(now_mono) or self.is_waiting(now_mono)
+        return self.is_active(now_mono) or self.is_waiting(now_mono) or self.is_handoff(now_mono)
+
+    def is_paused_visible(self, now_mono: float) -> bool:
+        """Show paused takeover pill ONLY while a live Agent/grace heartbeat is active (no zombie frame)."""
+        return self.is_waiting(now_mono)
 
     def is_takeover_armed(self, now_mono: float) -> bool:
         """Only intercept user clicks / double-Esc while an Agent is actually controlling the browser."""

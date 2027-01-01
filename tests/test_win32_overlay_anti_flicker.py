@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 import pytest
 
@@ -161,10 +162,10 @@ def test_z_order_alignment_ignores_hidden_system_windows(
     assert u.set_window_pos_count == 2
 
 
-def test_paused_overlay_stays_visible_after_lease_expiry(
+def test_paused_overlay_tracks_waiting_heartbeat_and_hides_when_expired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """While control_status == 'paused', the takeover pill must never hide or auto-exit after TTL."""
+    """Paused overlay stays visible while live waiting heartbeat is active, and auto-hides once expired (no zombie)."""
     app, u = _make_app(tmp_path, monkeypatch)
     u.IsWindow = lambda _h: True  # type: ignore[attr-defined]
     u.IsIconic = lambda _h: False  # type: ignore[attr-defined]
@@ -174,16 +175,23 @@ def test_paused_overlay_stays_visible_after_lease_expiry(
     app._find_target_chrome_hwnd = lambda: 100  # type: ignore[method-assign]
     app._read_chrome_geometry = lambda _h: ((100, 50, 900, 700), (100, 50, 900, 700))  # type: ignore[method-assign]
 
+    now = time.monotonic()
     app._running = True
     app._control_status = "paused"
-    app._lease.on_lease(0.0, active=False, waiting=True, ttl_seconds=1.0)
-    app._lease._last_activity_mono = -9999.0  # Well past both visibility TTL and auto-exit TTL.
+    app._lease.on_lease(now, active=False, waiting=True, ttl_seconds=12.0, confirmed=True)
     app._on_tick()
 
     assert app._running is True
     assert app._overlay_shown is True
     assert ("PostQuitMessage", 0) not in u.calls
     assert ("ShowWindow", 300) not in u.calls
+
+    # Once waiting heartbeat expires (Agent stopped / died), zombie paused overlay auto-hides cleanly.
+    app._lease._waiting_until = now - 5.0
+    app._lease._confirmed_waiting_until = now - 5.0
+    app._on_tick()
+    assert app._overlay_shown is False
+    assert ("ShowWindow", 300) in u.calls
 
 
 def test_cursor_hold_preserves_visibility_then_fades_smoothly() -> None:

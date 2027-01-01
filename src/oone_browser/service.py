@@ -106,6 +106,7 @@ class BrowserService(
         self._auto_overlay = auto_overlay
         self._lock_timeout = float(lock_timeout)
         self._quiet_tail_seconds = float(quiet_tail_seconds)
+        self._resume_waiters: dict[str, int] = {}
         self._sessions = SessionManager(
             self._paths,
             clock=self._clock,
@@ -129,6 +130,10 @@ class BrowserService(
 
     def get_store(self, profile: str = "default") -> ProfileStateStore:
         return self._sessions.make_store(profile)
+
+    def is_waiting_for_resume(self, profile: str = "default") -> bool:
+        """Return True while at least one caller is actively awaiting human takeover handoff on `profile`."""
+        return self._resume_waiters.get(profile, 0) > 0
 
     def _control_gate_for(self, store: ProfileStateStore) -> ControlGate:
         return self._custom_control_gate or StateStoreControlGate(store)
@@ -227,6 +232,9 @@ class BrowserService(
             "page_tab_count": int(cur_page.get("page_tab_count") or 0),
             "window_count": int(cur_page.get("window_count") or 0),
             "current_page": cur_page,
+            "next_action": wait_data.get("next_action")
+            or ("reobserve_and_continue" if resumed else "continue_await_resume"),
+            "continuation_hint": wait_data.get("continuation_hint", ""),
         }
         if "completed_steps" in pause_exc.details:
             data["completed_steps"] = pause_exc.details["completed_steps"]

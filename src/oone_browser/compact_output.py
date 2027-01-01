@@ -42,13 +42,22 @@ def _compact_json(obj: Any) -> str:
 
 def _collect_meta_alerts(meta: dict[str, Any], data: dict[str, Any]) -> list[str]:
     alerts: list[str] = []
-    if data.get("paused_and_resumed"):
+    if data.get("still_paused"):
+        cur = data.get("current_page") if isinstance(data.get("current_page"), dict) else {}
+        reason = data.get("pause_reason") or data.get("control_reason") or "user_takeover"
+        url = cur.get("url") or ""
+        alerts.append(
+            f"[STILL_PAUSED] waited={data.get('waited_seconds', 0)}s reason={reason} url={url} "
+            "| DO NOT end turn or ask user; immediately run `oone-browser -c await-resume` (or browser_await_resume) to keep listening."
+        )
+    elif data.get("paused_and_resumed"):
         cur = data.get("current_page") if isinstance(data.get("current_page"), dict) else {}
         reason = data.get("pause_reason") or "user_takeover"
         url = cur.get("url") or ""
         alerts.append(
             f"[PAUSED_AND_RESUMED] action_skipped_for_recheck=true reason={reason} "
-            f"waited={data.get('waited_seconds', 0)}s url={url} (re-snapshot before retrying)"
+            f"waited={data.get('waited_seconds', 0)}s url={url} "
+            "(re-snapshot before retrying; immediately continue unfinished steps without stopping for user chat)"
         )
     dialogs = meta.get("dialogs_handled")
     if isinstance(dialogs, list) and dialogs:
@@ -436,6 +445,17 @@ def _fmt_decode(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) ->
     ]
 
 
+def _fmt_await_resume(data: dict[str, Any], _meta: dict[str, Any], elapsed_ms: int) -> list[str]:
+    cur = data.get("current_page") if isinstance(data.get("current_page"), dict) else {}
+    url = cur.get("url") or ""
+    if data.get("still_paused"):
+        return []
+    return [
+        f"[RESUMED] waited={data.get('waited_seconds', 0)}s url={url} {elapsed_ms}ms "
+        "| Control handed back: immediately re-snapshot/read and continue unfinished steps without stopping for user chat."
+    ]
+
+
 _COMMAND_FORMATTERS = {
     "start": _fmt_start,
     "status": _fmt_status,
@@ -454,6 +474,7 @@ _COMMAND_FORMATTERS = {
     "read": _fmt_read,
     "wait_change": _fmt_wait_change,
     "batch": _fmt_batch,
+    "await_resume": _fmt_await_resume,
 }
 
 
@@ -487,7 +508,7 @@ def format_compact_response(resp: dict[str, Any]) -> str:
 
     if not resp.get("ok"):
         return _format_error_response(cmd, resp, data, alerts)
-    if data.get("paused_and_resumed"):
+    if data.get("still_paused") or data.get("paused_and_resumed"):
         return "\n".join(alerts)
 
     lines = list(alerts)

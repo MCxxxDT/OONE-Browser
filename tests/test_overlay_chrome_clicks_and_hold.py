@@ -88,7 +88,7 @@ def test_page_client_click_still_pauses_immediately(tmp_path: Path, monkeypatch:
 
 def test_resolve_overlay_hold_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", raising=False)
-    assert resolve_overlay_hold_seconds() == 60.0
+    assert resolve_overlay_hold_seconds() == 15.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "25")
     assert resolve_overlay_hold_seconds() == 25.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "999")
@@ -96,7 +96,7 @@ def test_resolve_overlay_hold_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "0.1")
     assert resolve_overlay_hold_seconds() == 1.0
     monkeypatch.setenv("OONE_BROWSER_OVERLAY_HOLD_SECONDS", "not-a-number")
-    assert resolve_overlay_hold_seconds() == 60.0
+    assert resolve_overlay_hold_seconds() == 15.0
 
 
 async def test_watch_keeps_overlay_lease_alive_and_releases_with_hold(
@@ -162,7 +162,7 @@ async def test_watch_keeps_overlay_lease_alive_and_releases_with_hold(
                 done.set()
                 await t
             assert r.ok is True
-            assert any(c["waiting"] is True and c["active"] is False for c in lease_calls)
-            assert lease_calls[-1] == {"active": False, "waiting": False, "ttl": 90.0, "hold": 60.0}
+            # Passive 7x24 watch must NOT spam a fake glowing blue border while running unpaused.
+            assert lease_calls == []
         finally:
             await svc.close()
