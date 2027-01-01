@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .state_store import ProfileStateStore
 
 _REF_NUM_RE = re.compile(r"^@?e(\d+)$")
+_SELECTOR_REF_SCOPE_RE = re.compile(r"^@e([1-9]\d*)$", re.IGNORECASE)
 
 
 def _parse_ref_num(ref: str) -> int:
@@ -42,10 +43,46 @@ def can_compute_delta(
         for key in ("include_offscreen", "interactive_only"):
             if key in prev_opts and key in current_scan_options and bool(prev_opts[key]) != bool(current_scan_options[key]):
                 return False, "scan_options_changed"
-        for key in ("region", "selector"):
+        for key in ("region", "selector", "ref"):
             if prev_opts.get(key) != current_scan_options.get(key):
                 return False, "scan_options_changed"
     return True, None
+
+
+async def _resolve_ref_scope_bounds(
+    session: RawCdpSession,
+    store: ProfileStateStore | None,
+    ref: str,
+    *,
+    timeout: float = 1.5,
+) -> tuple[tuple[float, float, float, float], dict[str, Any]]:
+    """Resolve `@eN` scope into live CSS viewport bounds (zero Runtime.enable, stale-aware)."""
+    if store is None:
+        raise InvalidArgsError("Snapshot --ref scope requires an active profile state store.")
+    from .page_meta import read_page_fence
+    from .snapshot import probe_live_backend_node_bounds, resolve_ref_target
+
+    live_fence = await read_page_fence(session)
+    elem = resolve_ref_target(store, ref, active_target_id=session.tab_id, live_fence=live_fence)
+    box = elem.bounds
+    if elem.backend_node_id > 0:
+        fresh_box, detached = await probe_live_backend_node_bounds(session, elem.backend_node_id, timeout=timeout)
+        if detached or fresh_box is None or fresh_box.width <= 0.0 or fresh_box.height <= 0.0:
+            reason = "dom_detached" if detached else "zero_bounds"
+            raise TargetNotFoundError(
+                f"Element {elem.ref} is no longer visible/attached in live DOM for scoped snapshot; run `oone-browser snapshot` again.",
+                code=ErrorCode.STALE_TARGET,
+                details={"ref": elem.ref, "reason": reason, "stale_ref": True, "backend_node_id": elem.backend_node_id},
+            )
+        box = fresh_box
+    elif box.width <= 0.0 or box.height <= 0.0:
+        raise TargetNotFoundError(
+            f"Element {elem.ref} has zero visible bounds for scoped snapshot.",
+            code=ErrorCode.STALE_TARGET,
+            details={"ref": elem.ref, "reason": "zero_bounds", "stale_ref": True},
+        )
+    bounds = (float(box.x), float(box.y), float(box.width), float(box.height))
+    return bounds, {"type": "ref", "ref": elem.ref, "bounds": [round(v, 1) for v in bounds]}
 
 
 async def resolve_snapshot_scope_bounds(
@@ -53,12 +90,19 @@ async def resolve_snapshot_scope_bounds(
     *,
     region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
     selector: str | None = None,
+    ref: str | None = None,
+    store: ProfileStateStore | None = None,
     timeout: float = 1.5,
 ) -> tuple[tuple[float, float, float, float] | None, dict[str, Any] | None]:
-    """Resolve optional `--region` or CSS `--selector` scope into CSS viewport bounds (zero Runtime.enable)."""
+    """Resolve optional `--region`, CSS `--selector`, or `--ref @eN` scope into CSS viewport bounds (zero Runtime.enable)."""
     sel = str(selector or "").strip()
-    if region is not None and sel:
-        raise InvalidArgsError("Provide either --region or --selector, not both.")
+    clean_ref = str(ref or "").strip()
+    if int(region is not None) + int(bool(sel)) + int(bool(clean_ref)) > 1:
+        raise InvalidArgsError("Provide at most one of --region, --selector, or --ref.")
+    if clean_ref:
+        return await _resolve_ref_scope_bounds(session, store, clean_ref, timeout=timeout)
+    if sel and _SELECTOR_REF_SCOPE_RE.match(sel):
+        return await _resolve_ref_scope_bounds(session, store, sel, timeout=timeout)
     if region is not None:
         clip = parse_clip_spec(region)
         assert clip is not None

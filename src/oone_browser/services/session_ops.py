@@ -359,6 +359,7 @@ class SessionServiceMixin:
         since: str | None = None,
         region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
         selector: str | None = None,
+        ref: str | None = None,
         on_pause: PauseBehavior = "fail",
         pause_wait_timeout: float = 600.0,
         dialog_policy: DialogPolicy | None = None,
@@ -388,6 +389,8 @@ class SessionServiceMixin:
                     previous_snapshot=previous_snap,
                     region=region,
                     selector=selector,
+                    ref=ref,
+                    store=store,
                 )
                 store.save_snapshot(payload)
                 data = serialize_snapshot_output(

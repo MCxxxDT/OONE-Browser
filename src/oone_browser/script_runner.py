@@ -170,10 +170,10 @@ class PageHandle:
 
     async def snapshot(self, *, interactive_only: bool = True, include_offscreen: bool = False,
                        include_elements: bool = False, max_elements: int = 120, since: str | None = None,
-                       region: Any = None, selector: str | None = None) -> dict[str, Any]:
+                       region: Any = None, selector: str | None = None, ref: str | None = None) -> dict[str, Any]:
         return await self._invoke(
             "snapshot", interactive_only=interactive_only, include_offscreen=include_offscreen,
-            include_elements=include_elements, max_elements=max_elements, since=since, region=region, selector=selector,
+            include_elements=include_elements, max_elements=max_elements, since=since, region=region, selector=selector, ref=ref,
         )
 
     async def read(self, *, region: Any = None, full_page: bool = False, max_chars: int = 4000,

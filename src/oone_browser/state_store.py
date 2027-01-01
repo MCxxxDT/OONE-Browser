@@ -595,6 +595,49 @@ class ProfileStateStore:
                             return SnapshotPayload.model_validate_json(str(item["json"]))
         return None
 
+    def find_historical_ref_snapshot_id(
+        self,
+        ref: str,
+        *,
+        target_id: str | None = None,
+        exclude_snapshot_id: str | None = None,
+    ) -> str | None:
+        """Return the most recent historical snapshot_id that contained `ref` (for stale vs unknown distinction)."""
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            return None
+        self.initialize()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT snapshot_history_json FROM profile_state WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None or not row["snapshot_history_json"]:
+            return None
+        raw_hist: Any = None
+        with suppress(json.JSONDecodeError, ValueError, TypeError):
+            raw_hist = json.loads(str(row["snapshot_history_json"]))
+        if not isinstance(raw_hist, list):
+            return None
+        want_tab = str(target_id or "").strip()
+        excl = str(exclude_snapshot_id or "").strip()
+        for item in reversed(raw_hist):
+            if not isinstance(item, dict) or not item.get("json"):
+                continue
+            sid = str(item.get("id") or "")
+            if excl and sid == excl:
+                continue
+            item_tab = str(item.get("target_id") or "")
+            if want_tab and item_tab and item_tab != want_tab:
+                continue
+            with suppress(ValueError):
+                snap = SnapshotPayload.model_validate_json(str(item["json"]))
+                if any(el.ref == clean_ref for el in snap.elements):
+                    return snap.snapshot_id
+        return None
+
     def clear_snapshot(self) -> None:
         now_ts = self._now_ts()
         with self._write_tx() as conn:

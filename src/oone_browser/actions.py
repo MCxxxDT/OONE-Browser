@@ -39,7 +39,7 @@ from .hooks import (
 )
 from .models import OwnershipMode, PaceMode, PacingSnapshot, SnapshotElement, WindowVisibilityState
 from .session_manager import read_page_fence
-from .snapshot import resolve_live_backend_node_bounds, resolve_ref_target
+from .snapshot import probe_live_backend_node_bounds, resolve_ref_target
 from .state_store import ProfileStateStore
 
 
@@ -202,7 +202,13 @@ class ActionExecutor:
     ) -> SnapshotElement:
         """Refresh live viewport bounds on every `@eN` action so dynamic DOM reflows or small scrolls never drift."""
         if elem.backend_node_id > 0:
-            fresh_box = await resolve_live_backend_node_bounds(session, elem.backend_node_id)
+            fresh_box, detached = await probe_live_backend_node_bounds(session, elem.backend_node_id)
+            if detached:
+                raise TargetNotFoundError(
+                    f"Target {elem.ref} is no longer attached to the live DOM; run `oone-browser snapshot` to refresh.",
+                    code=ErrorCode.STALE_TARGET,
+                    details={"ref": elem.ref, "reason": "dom_detached", "stale_ref": True, "backend_node_id": elem.backend_node_id},
+                )
             if fresh_box is not None:
                 return elem.model_copy(update={"bounds": fresh_box})
         if not live_fence:

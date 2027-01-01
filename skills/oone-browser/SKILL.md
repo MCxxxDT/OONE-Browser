@@ -23,7 +23,7 @@ metadata:
 2. **多窗口 Spaces & 档案盘点**：多 Agent 共享登录态并行时，用 `space start work1` / `--space work1` 按独立窗口隔离标签、暂停门禁与按窗口吸附蓝框，完事 `space finish work1`；查本机档案与登录态用 `profiles`/`status`。
 3. **本地 0 视觉 Token 解码**：遇加密字体（`pua_spans`）、CSS 诱饵、Canvas/SVG，先用 `read --decode-pua` 或 `decode --selector "canvas" --digits`（支持 `--clip`/`--ref`/`--file`）；仅 `needs_vision: true` 时才拿 `pua_spans[*].bbox` 调 `screenshot --clip`。
 4. **精简 `-c`/`--compact` + 热守护 + `--with-diff` + 离屏自动滚**：单步 CLI 加 `-c`（或 `OONE_BROWSER_COMPACT=1`），`start` 自动热守护，动作加 `--with-diff` 顺带回传变化；离屏 `@eN` 自动拟人滚入视野。MCP 首选 5 工具预设 `mcp --toolsets minimal`。
-5. **最小范围感知**：同页复扫用 `snapshot --since last` / `--selector`；读正文用 `read --region`；等异步新消息用 `wait_change`（最长 660s 零轮询）。
+5. **最小范围感知**：同页复扫用 `snapshot --since last` / `--selector` / `--ref`；读正文用 `read --region`；等异步新消息用 `wait_change`（最长 660s 零轮询）。
 
 ## 单进程多步 `batch` 精准 Schema（严防猜错字段）
 

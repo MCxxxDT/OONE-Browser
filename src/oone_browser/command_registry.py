@@ -258,10 +258,11 @@ _CORE_COMMAND_SPECS: tuple[CommandSpec, ...] = (
                 help="Delta vs prior snapshot_id or 'last'",
             ),
             CliArgSpec(("--region",), param="region", default=None, has_default=True, help="CSS viewport region 'x,y,w,h'"),
-            CliArgSpec(("--selector",), param="selector", default=None, has_default=True, help="CSS selector scope"),
+            CliArgSpec(("--selector",), param="selector", default=None, has_default=True, help="CSS selector or @eN ref scope"),
+            CliArgSpec(("--ref",), param="ref", default=None, has_default=True, help="Element ref @eN scope from latest snapshot"),
             _TAB_ARG,
         ),
-        mcp_params=("profile", "port", "target_id", "interactive_only", "include_offscreen", "include_elements", "max_elements", "since", "region", "selector", "on_pause", "dialog_policy"),
+        mcp_params=("profile", "port", "target_id", "interactive_only", "include_offscreen", "include_elements", "max_elements", "since", "region", "selector", "ref", "on_pause", "dialog_policy"),
         mcp_default_overrides=(("on_pause", "wait"),),
     ),
     CommandSpec(

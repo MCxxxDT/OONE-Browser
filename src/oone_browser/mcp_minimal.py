@@ -298,7 +298,7 @@ def register_minimal_mcp_tools(
         """Zero-Runtime perceive: snapshot, read (decode_pua), screenshot, wait_change, local decode."""
         if action == "snapshot":
             resp = await svc.snapshot(
-                since=since, region=region, selector=selector, max_elements=max_elements,
+                since=since, region=region, selector=selector, ref=ref, max_elements=max_elements,
                 target_id=target_id, port=port, profile=profile, on_pause="wait",
             )
             return _format_mcp_reply(resp, compact=compact)

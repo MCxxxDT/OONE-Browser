@@ -156,6 +156,8 @@ async def _op_snapshot(ctx: _BatchRunContext, step: BatchStep, _idx: int) -> _St
         previous_snapshot=prev_snap,
         region=step.region if step.region is not None else step.clip,
         selector=step.selector,
+        ref=step.ref,
+        store=ctx.store,
     )
     ctx.store.save_snapshot(snap)
     data = serialize_snapshot_output(

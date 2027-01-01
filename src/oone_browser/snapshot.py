@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -135,6 +135,52 @@ def _quad_to_bounds(quad: Any) -> ElementBounds | None:
     )
 
 
+_DETACHED_NODE_TOKENS: tuple[str, ...] = (
+    "no node with given id",
+    "could not find node",
+    "does not belong to the document",
+)
+_REF_TOKEN_RE = re.compile(r"^@?e([1-9]\d*)$", re.IGNORECASE)
+
+
+def _is_detached_cdp_error(exc: BaseException) -> bool:
+    low = str(exc).lower()
+    return any(tok in low for tok in _DETACHED_NODE_TOKENS)
+
+
+async def probe_live_backend_node_bounds(
+    session: RawCdpSession,
+    backend_node_id: int,
+    *,
+    timeout: float = 1.5,
+) -> tuple[ElementBounds | None, bool]:
+    """Read live CSS box for `backendNodeId`, returning `(bounds, dom_detached)` (zero Runtime.enable)."""
+    if backend_node_id <= 0:
+        return None, False
+    for method, key_path in (
+        ("DOM.getBoxModel", ("model", ("border", "padding", "content", "margin"))),
+        ("DOM.getContentQuads", ("quads", ())),
+    ):
+        try:
+            res = await session.send(method, {"backendNodeId": int(backend_node_id)}, session_id=session.sid, timeout=timeout)
+        except (OoneBrowserError, OSError, TimeoutError) as exc:
+            if _is_detached_cdp_error(exc):
+                return None, True
+            continue
+        root = res.get(key_path[0])
+        if key_path[1] and isinstance(root, dict):
+            for k in key_path[1]:
+                bounds = _quad_to_bounds(root.get(k))
+                if bounds is not None:
+                    return bounds, False
+        elif isinstance(root, list):
+            for q in root:
+                bounds = _quad_to_bounds(q)
+                if bounds is not None:
+                    return bounds, False
+    return None, False
+
+
 async def resolve_live_backend_node_bounds(
     session: RawCdpSession,
     backend_node_id: int,
@@ -142,35 +188,8 @@ async def resolve_live_backend_node_bounds(
     timeout: float = 1.5,
 ) -> ElementBounds | None:
     """Read fresh CSS viewport box for a single `backendNodeId` via CDP DOM.getBoxModel / DOM.getContentQuads."""
-    if backend_node_id <= 0:
-        return None
-    with suppress(Exception):
-        res = await session.send(
-            "DOM.getBoxModel",
-            {"backendNodeId": int(backend_node_id)},
-            session_id=session.sid,
-            timeout=timeout,
-        )
-        model = res.get("model")
-        if isinstance(model, dict):
-            for key in ("border", "padding", "content", "margin"):
-                bounds = _quad_to_bounds(model.get(key))
-                if bounds is not None:
-                    return bounds
-    with suppress(Exception):
-        res = await session.send(
-            "DOM.getContentQuads",
-            {"backendNodeId": int(backend_node_id)},
-            session_id=session.sid,
-            timeout=timeout,
-        )
-        quads = res.get("quads")
-        if isinstance(quads, list):
-            for q in quads:
-                bounds = _quad_to_bounds(q)
-                if bounds is not None:
-                    return bounds
-    return None
+    bounds, _ = await probe_live_backend_node_bounds(session, backend_node_id, timeout=timeout)
+    return bounds
 
 
 async def _resolve_backend_node_bounds(
@@ -471,13 +490,15 @@ async def capture_ax_snapshot(
     previous_snapshot: SnapshotPayload | None = None,
     region: str | dict[str, Any] | list[Any] | tuple[Any, ...] | None = None,
     selector: str | None = None,
+    ref: str | None = None,
+    store: ProfileStateStore | None = None,
 ) -> SnapshotPayload:
     """Build a compact zero-Runtime.enable AX snapshot with exact CSS bounds for `@eN` actions."""
     if max_elements <= 0 or max_elements > 500:
         raise InvalidArgsError(f"max_elements must be between 1 and 500, got {max_elements}")
 
     scope_bounds, scope_meta = await resolve_snapshot_scope_bounds(
-        session, region=region, selector=selector, timeout=min(2.0, timeout)
+        session, region=region, selector=selector, ref=ref, store=store, timeout=min(2.0, timeout)
     )
     clk = clock or DEFAULT_CLOCK
     page_info, frame_ids, (dom_clickables, dom_cards, content_fp, dom_overlay_detected, visual_targets), main_ax_nodes = (
@@ -528,6 +549,7 @@ async def capture_ax_snapshot(
     if scope_meta is not None:
         scan_options["region"] = scope_meta["bounds"] if scope_meta.get("type") == "region" else None
         scan_options["selector"] = scope_meta.get("selector")
+        scan_options["ref"] = scope_meta.get("ref")
 
     delta_eligible, _ = can_compute_delta(
         target_id=target_id,
@@ -666,10 +688,14 @@ def serialize_snapshot_output(
 def normalize_ref_token(ref: str) -> str:
     clean = str(ref or "").strip()
     if not clean:
-        raise InvalidArgsError("Empty --ref value.")
-    if not clean.startswith("@"):
-        clean = f"@{clean}"
-    return clean
+        raise InvalidArgsError("Empty --ref value.", details={"ref": "", "reason": "invalid_ref_format", "stale_ref": False})
+    m = _REF_TOKEN_RE.match(clean)
+    if not m:
+        raise InvalidArgsError(
+            f"Invalid --ref value {clean!r} (expected @e1, @e2, ...).",
+            details={"ref": clean, "reason": "invalid_ref_format", "stale_ref": False},
+        )
+    return f"@e{m.group(1)}"
 
 
 def verify_snapshot_freshness(
@@ -686,12 +712,7 @@ def verify_snapshot_freshness(
         raise TargetNotFoundError(
             f"Cached snapshot ({snap.snapshot_id}) belongs to a different tab; run `oone-browser snapshot` again.",
             code=ErrorCode.STALE_TARGET,
-            details={
-                "ref": ref,
-                "reason": "tab_changed",
-                "snapshot_target_id": snap.target_id,
-                "active_target_id": active_target_id,
-            },
+            details={"ref": ref, "reason": "tab_changed", "stale_ref": bool(ref), "snapshot_target_id": snap.target_id, "active_target_id": active_target_id},
         )
     if not live_fence:
         return
@@ -702,12 +723,7 @@ def verify_snapshot_freshness(
         raise TargetNotFoundError(
             f"Page URL changed since snapshot {snap.snapshot_id}; run `oone-browser snapshot` before acting on {ref or 'cached ref'}.",
             code=ErrorCode.STALE_TARGET,
-            details={
-                "ref": ref,
-                "reason": "url_changed",
-                "snapshot_url": snap.url,
-                "live_url": str(live_fence.get("url") or ""),
-            },
+            details={"ref": ref, "reason": "url_changed", "stale_ref": bool(ref), "snapshot_url": snap.url, "live_url": str(live_fence.get("url") or "")},
         )
 
     live_vw = float(live_fence.get("viewport_w") or 0.0)
@@ -725,12 +741,7 @@ def verify_snapshot_freshness(
         raise TargetNotFoundError(
             f"Viewport resized since snapshot {snap.snapshot_id}; run `oone-browser snapshot` again.",
             code=ErrorCode.STALE_TARGET,
-            details={
-                "ref": ref,
-                "reason": "viewport_resized",
-                "snapshot_viewport": [snap.viewport.width, snap.viewport.height],
-                "live_viewport": [live_vw, live_vh],
-            },
+            details={"ref": ref, "reason": "viewport_resized", "stale_ref": bool(ref), "snapshot_viewport": [snap.viewport.width, snap.viewport.height], "live_viewport": [live_vw, live_vh]},
         )
 
     if live_vw > 0 and live_vh > 0:
@@ -740,12 +751,7 @@ def verify_snapshot_freshness(
             raise TargetNotFoundError(
                 f"Page scrolled since snapshot {snap.snapshot_id}; run `oone-browser snapshot` to refresh coordinates.",
                 code=ErrorCode.STALE_TARGET,
-                details={
-                    "ref": ref,
-                    "reason": "page_scrolled",
-                    "snapshot_scroll": [snap.scroll_x, snap.scroll_y],
-                    "live_scroll": [live_sx, live_sy],
-                },
+                details={"ref": ref, "reason": "page_scrolled", "stale_ref": bool(ref), "snapshot_scroll": [snap.scroll_x, snap.scroll_y], "live_scroll": [live_sx, live_sy]},
             )
 
 
@@ -756,25 +762,33 @@ def resolve_ref_target(
     active_target_id: str | None,
     live_fence: dict[str, Any] | None = None,
 ) -> SnapshotElement:
-    """Resolve `@eN` against the active tab's latest cached AX snapshot, guarding against stale pages."""
+    """Resolve `@eN` against the active tab's latest cached AX snapshot, distinguishing stale vs unknown refs."""
     norm_ref = normalize_ref_token(ref)
     snap = store.load_snapshot(target_id=active_target_id) or store.load_snapshot()
     if snap is None or not snap.elements:
+        prev_id = store.find_historical_ref_snapshot_id(norm_ref, target_id=active_target_id)
+        if prev_id:
+            raise TargetNotFoundError(
+                f"Reference {norm_ref} is stale (prior snapshot {prev_id} superseded). Run `oone-browser snapshot` to refresh.",
+                code=ErrorCode.STALE_TARGET,
+                details={"ref": norm_ref, "reason": "stale_ref", "stale_ref": True, "previous_snapshot_id": prev_id},
+            )
         raise InvalidArgsError(
             f"No cached snapshot available to resolve {norm_ref}. Run `oone-browser snapshot` first.",
-            details={"ref": norm_ref},
+            details={"ref": norm_ref, "reason": "no_snapshot", "stale_ref": False},
         )
-    verify_snapshot_freshness(
-        snap,
-        active_target_id=active_target_id,
-        live_fence=live_fence,
-        ref=norm_ref,
-    )
+    verify_snapshot_freshness(snap, active_target_id=active_target_id, live_fence=live_fence, ref=norm_ref)
     for elem in snap.elements:
         if elem.ref == norm_ref:
             return elem
+    prev_id = store.find_historical_ref_snapshot_id(norm_ref, target_id=active_target_id, exclude_snapshot_id=snap.snapshot_id)
+    if prev_id:
+        raise TargetNotFoundError(
+            f"Reference {norm_ref} is stale (existed in prior snapshot {prev_id}, missing from latest snapshot {snap.snapshot_id}). Run `oone-browser snapshot` to refresh.",
+            code=ErrorCode.STALE_TARGET,
+            details={"ref": norm_ref, "reason": "stale_ref", "stale_ref": True, "snapshot_id": snap.snapshot_id, "element_count": snap.element_count, "previous_snapshot_id": prev_id},
+        )
     raise InvalidArgsError(
-        f"Reference {norm_ref} not found in latest snapshot ({snap.snapshot_id}, {snap.element_count} elements). "
-        "Run `oone-browser snapshot` to refresh.",
-        details={"ref": norm_ref, "snapshot_id": snap.snapshot_id, "element_count": snap.element_count},
+        f"Reference {norm_ref} not found in latest snapshot ({snap.snapshot_id}, {snap.element_count} elements). Run `oone-browser snapshot` to refresh.",
+        details={"ref": norm_ref, "reason": "unknown_ref", "stale_ref": False, "snapshot_id": snap.snapshot_id, "element_count": snap.element_count},
     )
