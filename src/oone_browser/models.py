@@ -120,6 +120,7 @@ class CommandMeta(BaseModel):
     resumed_from_pause: bool = False
     main_world_fallback: bool = False
     dialogs_handled: list[dict[str, Any]] = Field(default_factory=list)
+    overlay: dict[str, Any] | None = None
 
 
 class ElementBounds(BaseModel):
@@ -229,6 +230,11 @@ class BatchStep(BaseModel):
     button: Literal["left", "right", "middle"] = "left"
     click_count: int = Field(default=1, validation_alias=AliasChoices("click_count", "count"))
     hold_ms: int = 0
+    hold_before_ms: int = 0
+    settle_ms: int = 0
+    to_pos: Literal["center", "left", "right", "top", "bottom"] = "center"
+    mode: Literal["auto", "mouse", "html5"] = "auto"
+    cancel_on_fail: bool = False
     duration_ms: int | None = None
     overshoot: bool = True
     jitter: bool = True

@@ -425,6 +425,8 @@ class HumanInput:
         button: str = "left",
         steps: int | None = None,
         duration_ms: int | None = None,
+        hold_before_ms: int = 0,
+        settle_ms: int = 0,
         jitter: bool = True,
         overshoot: bool = True,
         preserve_delta: bool = False,
@@ -435,6 +437,10 @@ class HumanInput:
             raise InvalidArgsError("duration_ms must be between 50 and 15000.")
         if steps is not None and (int(steps) < 2 or int(steps) > 120):
             raise InvalidArgsError("steps must be between 2 and 120.")
+        if int(hold_before_ms or 0) < 0 or int(hold_before_ms or 0) > 5000:
+            raise InvalidArgsError("hold_before_ms must be between 0 and 5000.")
+        if int(settle_ms or 0) < 0 or int(settle_ms or 0) > 5000:
+            raise InvalidArgsError("settle_ms must be between 0 and 5000.")
         sx, sy = (
             jitter_point_in_box(from_x, from_y, width=from_width, height=from_height, rng=self._rng)
             if jitter
@@ -452,6 +458,8 @@ class HumanInput:
         mask = mouse_button_mask(button)
         pts = bezier_drag_path((sx, sy), (ex, ey), steps=steps, overshoot=overshoot, rng=self._rng)
         duration_s = (float(duration_ms) / 1000.0) if duration_ms is not None else None
+        pre_hold_s = (float(hold_before_ms) / 1000.0) if int(hold_before_ms or 0) > 0 else gauss_delay(0.045, 0.095, rng=self._rng)
+        settle_s = (float(settle_ms) / 1000.0) if int(settle_ms or 0) > 0 else gauss_delay(0.045, 0.105, rng=self._rng)
         cur_x, cur_y = sx, sy
         pressed = False
 
@@ -466,7 +474,7 @@ class HumanInput:
                     _mouse_payload("mousePressed", sx, sy, button=button, buttons=mask, click_count=1, force=0.5),
                 )
                 pressed = True
-                await self._pause(gauss_delay(0.045, 0.095, rng=self._rng))
+                await self._pause(pre_hold_s)
                 cur_x, cur_y = await self._dispatch_mouse_path(
                     pts,
                     label="正在拖拽目标",
@@ -476,7 +484,15 @@ class HumanInput:
                     is_drag=True,
                     duration_s=duration_s,
                 )
-                await self._pause(gauss_delay(0.035, 0.085, rng=self._rng))
+                if int(settle_ms or 0) > 0:
+                    await self._pause(settle_s * 0.5)
+                    await self._dispatch_input(
+                        "Input.dispatchMouseEvent",
+                        _mouse_payload("mouseMoved", cur_x, cur_y, button=button, buttons=mask, force=0.5),
+                    )
+                    await self._pause(settle_s * 0.5)
+                else:
+                    await self._pause(settle_s)
                 await self._dispatch_input(
                     "Input.dispatchMouseEvent",
                     _mouse_payload("mouseReleased", cur_x, cur_y, button=button, buttons=0, click_count=1, force=0.0),

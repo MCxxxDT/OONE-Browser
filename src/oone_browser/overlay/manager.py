@@ -15,6 +15,7 @@ from .protocol import (
     ping_overlay_udp,
     probe_overlay_udp,
     read_overlay_info,
+    resolve_overlay_hold_seconds,
     send_overlay_udp,
     stop_overlay_udp,
 )
@@ -107,6 +108,8 @@ class OverlayManager:
             if existing is not None:
                 if target_pids or int(target_hwnd or 0) > 0:
                     self.notify_target(profile, target_pids, hwnd=int(target_hwnd or 0) or None)
+                self.notify_lease(profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds())
+                self.notify_action(profile, "start", label="Agent 已连接")
                 return {**existing, "started_new": False}
 
             launch_kwargs: dict[str, Any] = {

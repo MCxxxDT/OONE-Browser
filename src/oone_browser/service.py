@@ -170,6 +170,7 @@ class BrowserService(
     def _build_success_meta(
         self,
         *,
+        command: str,
         profile: str,
         data: Any,
         visibility: WindowVisibilityState,
@@ -204,6 +205,7 @@ class BrowserService(
             resumed_from_pause=resumed_from_pause,
             main_world_fallback=bool(data.pop("_main_world_fallback", False)) if is_dict else False,
             dialogs_handled=list(data.pop("_dialogs_handled", None) or ()) if is_dict else [],
+            overlay=self._build_overlay_meta(command=command, profile=profile, visibility=visibility),
         )
 
     async def _handle_pause_wait(
@@ -327,6 +329,7 @@ class BrowserService(
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
             meta = self._build_success_meta(
+                command=command,
                 profile=profile,
                 data=data,
                 visibility=visibility,

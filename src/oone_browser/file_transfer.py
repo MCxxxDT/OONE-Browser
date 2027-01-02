@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.clock import Clock, DEFAULT_CLOCK
+from .core.human_input import is_fast_mode
 from .core.redaction import redact_url
 from .core.transport import RawCdpSession
 from .errors import ActionTimeoutError, ErrorCode, InvalidArgsError, OoneBrowserError, TargetNotFoundError
@@ -34,6 +35,102 @@ def _validate_upload_files(files: list[str]) -> list[Path]:
             )
         resolved.append(p)
     return resolved
+
+
+_UPLOAD_PROBE_JS_TPL = """(() => {
+  const selStr = __SELECTOR_JSON__;
+  const el = selStr ? document.querySelector(selStr) : null;
+  let matched = false, hidden = false, disabled = false, filesLen = 0;
+  if (el) {
+    matched = true;
+    disabled = Boolean(el.disabled);
+    filesLen = (el.files && typeof el.files.length === 'number') ? el.files.length : 0;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    hidden = Boolean(
+      (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0))
+      || (r && r.width <= 1 && r.height <= 1)
+    );
+  }
+  const resCount = (window.performance && performance.getEntriesByType)
+    ? performance.getEntriesByType('resource').length : 0;
+  const txt = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
+  let h = 2166136261 >>> 0;
+  const lim = Math.min(txt.length, 24000);
+  for (let i = 0; i < lim; i += 1) {
+    h ^= txt.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return JSON.stringify({
+    kind: 'oone_upload_probe',
+    matched,
+    hidden,
+    disabled,
+    files_len: filesLen,
+    res_count: resCount,
+    text_sig: `${txt.length}:${h}`
+  });
+})()"""
+
+
+async def _probe_upload_state(session: RawCdpSession, *, selector: str | None) -> dict[str, Any]:
+    """Read lightweight isolated-world `<input type=file>` visibility & page activity probe."""
+    if not hasattr(session, "evaluate_isolated"):
+        return {}
+    js = _UPLOAD_PROBE_JS_TPL.replace("__SELECTOR_JSON__", json.dumps(selector or ""))
+    with suppress(OoneBrowserError, OSError, TimeoutError, ValueError, TypeError):
+        raw = await session.evaluate_isolated(js, await_promise=False, timeout=1.5)
+        if isinstance(raw, str) and raw.startswith("{"):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("kind") == "oone_upload_probe":
+                return parsed
+    return {}
+
+
+def _summarize_upload_verification(
+    pre: dict[str, Any],
+    post: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare pre/post upload probes and flag silent no-op hidden `<input type=file>` injections."""
+    input_hidden = bool(pre.get("hidden") or post.get("hidden"))
+    files_bound = int(post.get("files_len") or 0) if post.get("matched") else None
+    new_reqs = max(0, int(post.get("res_count") or 0) - int(pre.get("res_count") or 0))
+    text_changed = post.get("text_sig") != pre.get("text_sig")
+    summary: dict[str, Any] = {
+        "verification": {
+            "probed": True,
+            "input_hidden": input_hidden,
+            "files_bound": files_bound,
+            "observed_network_requests": new_reqs,
+            "page_text_changed": text_changed,
+        }
+    }
+    if files_bound == 0:
+        summary["verification_warning"] = "files_not_bound_to_input"
+        summary["verification_hint"] = (
+            "DOM.setFileInputFiles succeeded, but input.files.length is 0; check selector or site file-chooser handler."
+        )
+    elif input_hidden and new_reqs == 0 and not text_changed:
+        summary["verification_warning"] = "hidden_input_no_page_response"
+        summary["verification_hint"] = (
+            "File(s) attached to hidden <input type='file'>, but no network upload or visible page change occurred; "
+            "the site may require clicking its upload trigger/modal instead."
+        )
+    return summary
+
+
+async def _verify_upload_after_attach(
+    session: RawCdpSession,
+    *,
+    probe_selector: str | None,
+    pre_probe: dict[str, Any],
+) -> dict[str, Any]:
+    if not pre_probe:
+        return {}
+    if not is_fast_mode(None):
+        await asyncio.sleep(0.35)
+    post_probe = await _probe_upload_state(session, selector=probe_selector)
+    return _summarize_upload_verification(pre_probe, post_probe) if post_probe else {}
 
 
 async def upload_files_on_session(
@@ -123,6 +220,9 @@ async def upload_files_on_session(
     else:
         cdp_params["nodeId"] = target_node_id
 
+    probe_sel = used_selector if resolved_ref is None else None
+    pre_probe = await _probe_upload_state(session, selector=probe_sel)
+
     await session.send(
         "DOM.setFileInputFiles",
         cdp_params,
@@ -137,6 +237,7 @@ async def upload_files_on_session(
     }
     if resolved_ref is not None:
         out["ref"] = resolved_ref
+    out.update(await _verify_upload_after_attach(session, probe_selector=probe_sel, pre_probe=pre_probe))
     return out
 
 

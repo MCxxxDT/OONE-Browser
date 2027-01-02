@@ -73,6 +73,9 @@ def _collect_meta_alerts(meta: dict[str, Any], data: dict[str, Any]) -> list[str
         alerts.append("[NEW_TABS] " + ",".join(str(t) for t in new_tabs))
     if meta.get("main_world_fallback"):
         alerts.append("[WARN] main_world_fallback=true")
+    ov = meta.get("overlay")
+    if isinstance(ov, dict) and ov.get("warning"):
+        alerts.append(f"[OVERLAY_WARN] {ov['warning']}")
     return alerts
 
 
@@ -113,10 +116,13 @@ def _fmt_click(data: dict[str, Any], elapsed_ms: int) -> str:
 
 
 def _fmt_drag(data: dict[str, Any], elapsed_ms: int) -> str:
+    eng = f" [{data['drag_engine']}]" if data.get("drag_engine") and data.get("drag_engine") != "mouse" else ""
+    pos = f" to_pos={data['to_pos']}" if data.get("to_pos") and data.get("to_pos") != "center" else ""
+    warn = f" [WARN: {data['drag_warning']}]" if data.get("drag_warning") else ""
     return (
         f"OK drag ({_fmt_num(data.get('from_x'))},{_fmt_num(data.get('from_y'))})"
-        f"->({_fmt_num(data.get('to_x'))},{_fmt_num(data.get('to_y'))}) "
-        f"{_fmt_num(data.get('distance_px'))}px {data.get('frames', 0)}f {elapsed_ms}ms"
+        f"->({_fmt_num(data.get('to_x'))},{_fmt_num(data.get('to_y'))}){pos}{eng} "
+        f"{_fmt_num(data.get('distance_px'))}px {data.get('frames', 0)}f{warn} {elapsed_ms}ms"
     )
 
 
@@ -150,6 +156,13 @@ def _fmt_scroll(data: dict[str, Any], elapsed_ms: int) -> str:
     )
 
 
+def _fmt_upload(data: dict[str, Any], elapsed_ms: int) -> str:
+    cnt = data.get("file_count", 0)
+    warn = f" [WARN: {data['verification_warning']}]" if data.get("verification_warning") else ""
+    hint = f" ({data['verification_hint']})" if data.get("verification_hint") else ""
+    return f"OK upload {cnt}f{warn}{hint} {elapsed_ms}ms"
+
+
 _ACTION_FORMATTERS = {
     "click": _fmt_click,
     "drag": _fmt_drag,
@@ -157,6 +170,7 @@ _ACTION_FORMATTERS = {
     "type": _fmt_type,
     "key": _fmt_key,
     "scroll": _fmt_scroll,
+    "upload": _fmt_upload,
 }
 
 

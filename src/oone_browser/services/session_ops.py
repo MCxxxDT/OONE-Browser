@@ -32,6 +32,7 @@ class SessionServiceMixin:
         new_tab: bool = False,
         allow_url_new_tab: bool = False,
         overlay: bool | None = None,
+        persist_overlay_opt_out: bool = True,
     ) -> CommandResponse:
         async def _op():
             data, vis, own = await self._sessions.start(
@@ -50,8 +51,9 @@ class SessionServiceMixin:
             want_overlay = is_auto_overlay_enabled(overlay if overlay is not None else self._auto_overlay)
             opt_out_flag = self._paths.overlay_disabled_flag_path(profile)
             if overlay is False:
-                with suppress(OSError):
-                    opt_out_flag.touch()
+                if persist_overlay_opt_out:
+                    with suppress(OSError):
+                        opt_out_flag.touch()
             else:
                 with suppress(OSError):
                     opt_out_flag.unlink(missing_ok=True)
@@ -106,6 +108,13 @@ class SessionServiceMixin:
     ) -> CommandResponse:
         async def _op():
             data, vis, own = await self._sessions.show(profile=profile, cdp_http=cdp_http, port=port)
+            if vis in {"visible_foreground", "visible_unfocused"} and not self._paths.overlay_disabled_flag_path(profile).is_file():
+                from ..overlay.protocol import resolve_overlay_hold_seconds
+
+                await self._ensure_overlay_for_command(profile, cdp_http=cdp_http, port=port)
+                self._overlay.notify_lease(
+                    profile, active=False, waiting=False, hold_seconds=resolve_overlay_hold_seconds()
+                )
             await self._observer.emit(
                 ActionEvent(
                     event_type="visibility.changed",

@@ -247,15 +247,20 @@ class PageHandle:
 
     async def drag(self, ref: str | None = None, *, x: float | None = None, y: float | None = None,
                    width: float = 0.0, height: float = 0.0, to_ref: str | None = None,
+                   to_pos: Literal["center", "left", "right", "top", "bottom"] = "center",
                    to_x: float | None = None, to_y: float | None = None, dx: float | None = None,
                    dy: float | None = None, button: Literal["left", "right", "middle"] = "left",
-                   steps: int | None = None, duration_ms: int | None = None, jitter: bool = True,
+                   steps: int | None = None, duration_ms: int | None = None, hold_before_ms: int = 0,
+                   settle_ms: int = 0, mode: Literal["auto", "mouse", "html5"] = "auto",
+                   cancel_on_fail: bool = False, jitter: bool = True,
                    overshoot: bool = True, force: bool = False, pace: PaceMode = "auto",
                    fast: bool | None = None, with_diff: bool = False) -> dict[str, Any]:
         return await self._invoke(
-            "drag", ref=ref, x=x, y=y, width=width, height=height, to_ref=to_ref, to_x=to_x, to_y=to_y,
-            dx=dx, dy=dy, button=button, steps=steps, duration_ms=duration_ms, jitter=jitter,
-            overshoot=overshoot, force=force, pace=pace, fast=self.fast if fast is None else fast, with_diff=with_diff,
+            "drag", ref=ref, x=x, y=y, width=width, height=height, to_ref=to_ref, to_pos=to_pos,
+            to_x=to_x, to_y=to_y, dx=dx, dy=dy, button=button, steps=steps, duration_ms=duration_ms,
+            hold_before_ms=hold_before_ms, settle_ms=settle_ms, mode=mode, cancel_on_fail=cancel_on_fail,
+            jitter=jitter, overshoot=overshoot, force=force, pace=pace,
+            fast=self.fast if fast is None else fast, with_diff=with_diff,
         )
 
     async def key(self, key: str, *, modifiers: str | list[str] | None = None, pace: PaceMode = "auto",

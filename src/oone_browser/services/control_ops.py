@@ -37,6 +37,55 @@ class ControlServiceMixin:
                 pass
         return sorted(pids)
 
+    def _set_overlay_last_error(self: Any, profile: str, message: str | None) -> None:
+        errs = getattr(self, "_overlay_last_errors", None)
+        if not isinstance(errs, dict):
+            errs = {}
+            self._overlay_last_errors = errs
+        if message:
+            errs[profile] = str(message)[:160]
+        else:
+            errs.pop(profile, None)
+
+    def _build_overlay_meta(
+        self: Any,
+        *,
+        command: str,
+        profile: str,
+        visibility: WindowVisibilityState,
+    ) -> dict[str, Any] | None:
+        from ..command_registry import AGENT_CONTROL_COMMANDS
+
+        if command not in AGENT_CONTROL_COMMANDS and command not in {"start", "show"}:
+            return None
+        target_vis = visibility in {"visible_foreground", "visible_unfocused"}
+        if self._paths.overlay_disabled_flag_path(profile).is_file():
+            return {
+                "running": False,
+                "disabled": True,
+                "overlay_shown": False,
+                "target_visible": target_vis,
+                "warning": "overlay_disabled: profile has .overlay_disabled flag; run `oone-browser overlay start` to restore",
+            }
+        if not is_auto_overlay_enabled(self._auto_overlay):
+            return None
+        running = is_overlay_process_alive(self._paths, profile, cleanup_stale=False) is not None
+        last_err = str(getattr(self, "_overlay_last_errors", {}).get(profile) or "")
+        out: dict[str, Any] = {
+            "running": running,
+            "disabled": False,
+            "overlay_shown": bool(running and target_vis),
+            "target_visible": target_vis,
+        }
+        if last_err:
+            out["error"] = last_err
+            out["warning"] = f"overlay_start_failed: {last_err}"
+        elif running and visibility in {"minimized", "hidden"}:
+            out["warning"] = "window_minimized_overlay_hidden: run `oone-browser show` to restore window & overlay"
+        elif not running and visibility != "unknown":
+            out["warning"] = "overlay_not_running: run `oone-browser overlay start` to attach"
+        return out
+
     async def _ensure_overlay_for_command(
         self: Any,
         profile: str,
@@ -62,6 +111,7 @@ class ControlServiceMixin:
 
         live_info = is_overlay_process_alive(self._paths, profile, cleanup_stale=False)
         if live_info is not None:
+            self._set_overlay_last_error(profile, None)
             if int(live_info.get("cdp_port") or 0) != cdp_port_val:
                 target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
                 if target_pids:
@@ -78,18 +128,21 @@ class ControlServiceMixin:
             with acquire_overlay_start_lock(self._paths, profile, timeout=5.0):
                 rechecked = is_overlay_process_alive(self._paths, profile, cleanup_stale=False)
                 if rechecked is not None:
+                    self._set_overlay_last_error(profile, None)
                     _retarget_if_needed(rechecked)
                     return
                 stale = read_overlay_info(self._paths, profile)
                 if stale is not None:
                     live_udp = ping_overlay_udp(self._paths, profile, timeout=0.15)
                     if live_udp is not None:
+                        self._set_overlay_last_error(profile, None)
                         _retarget_if_needed(live_udp)
                         return
                     tok = str(stale.get("token") or "")
                     remove_overlay_info(self._paths, profile, expected_token=tok or None)
                 target_pids = self._resolve_overlay_target_pids(profile, cdp_port_val)
                 if not target_pids:
+                    self._set_overlay_last_error(profile, "no_target_pids_for_cdp_port")
                     return
                 from ..space_manager import get_space_pinned_hwnd
 
@@ -102,10 +155,16 @@ class ControlServiceMixin:
                 }
                 if pinned > 0:
                     start_kw["target_hwnd"] = pinned
-                self._overlay.start(**start_kw)
+                ov_res = self._overlay.start(**start_kw)
+                if isinstance(ov_res, dict) and not ov_res.get("running"):
+                    self._set_overlay_last_error(profile, str(ov_res.get("reason") or "overlay_start_failed"))
+                else:
+                    self._set_overlay_last_error(profile, None)
 
-        with suppress(OoneBrowserError, OSError, RuntimeError, ValueError, TypeError):
+        try:
             await asyncio.to_thread(_revive_under_lock)
+        except (OoneBrowserError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            self._set_overlay_last_error(profile, f"{type(exc).__name__}: {exc}")
 
     def _push_overlay_viewport(self: Any, profile: str, viewport: Any) -> None:
         if isinstance(viewport, dict):

@@ -178,6 +178,7 @@ async def _ensure_host_browser_ready(
         browser_exe=browser_exe,
         wait_timeout=wait_timeout,
         overlay=False,
+        persist_overlay_opt_out=False,
     )
     if not st_resp.ok or not isinstance(st_resp.data, dict):
         err = st_resp.error

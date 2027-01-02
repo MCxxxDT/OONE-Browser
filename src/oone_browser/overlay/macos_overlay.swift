@@ -79,6 +79,7 @@ final class OverlayRuntimeState {
     var targetWindowNumber: Int = 0
     var targetFrameTopLeft: CGRect = .zero // CG coordinates (top-left origin)
     var targetVisible: Bool = false
+    var overlayShown: Bool = false
     var targetPids: Set<Int32> = []
     var pulsePhase: CGFloat = 0
     var lastResumeMonotonic: TimeInterval = 0
@@ -582,7 +583,7 @@ final class MacOverlayCoordinator: NSObject {
             state.actionLabel = hadWaiter ? "唤醒中..." : ""
             invokeControlBridge(action: "resume")
             if !hadWaiter {
-                state.targetVisible = false
+                state.overlayShown = false
                 state.hideCursor()
                 glowWindow.orderOut(nil)
                 pillWindow.orderOut(nil)
@@ -716,6 +717,7 @@ final class MacOverlayCoordinator: NSObject {
                     "backend": "macos_appkit",
                     "control_status": state.controlStatus,
                     "target_visible": state.targetVisible,
+                    "overlay_shown": state.overlayShown,
                     "click_to_takeover": state.globalClickMonitorActive,
                     "capture_excluded": config.excludeFromCapture,
                     "double_esc_takeover": state.globalClickMonitorActive,
@@ -832,9 +834,11 @@ final class MacOverlayCoordinator: NSObject {
         state.pulsePhase += 0.14
         let now = ProcessInfo.processInfo.systemUptime
         state.updateCursorAlpha(now: now)
+        let foundWindow = findChromeWindow(pids: state.targetPids)
+        state.targetVisible = (foundWindow != nil)
         if !state.isLeaseVisible(now) {
-            if state.targetVisible {
-                state.targetVisible = false
+            if state.overlayShown {
+                state.overlayShown = false
                 state.hideCursor()
                 glowWindow.orderOut(nil)
                 pillWindow.orderOut(nil)
@@ -844,9 +848,9 @@ final class MacOverlayCoordinator: NSObject {
             }
             return
         }
-        if let found = findChromeWindow(pids: state.targetPids) {
+        if let found = foundWindow {
             missingTicks = 0
-            state.targetVisible = true
+            state.overlayShown = true
             state.targetWindowNumber = found.windowNumber
             state.targetFrameTopLeft = found.bounds
 
@@ -868,7 +872,7 @@ final class MacOverlayCoordinator: NSObject {
             glowView.needsDisplay = true
             pillView.needsDisplay = true
         } else {
-            state.targetVisible = false
+            state.overlayShown = false
             glowWindow.orderOut(nil)
             pillWindow.orderOut(nil)
             // Check whether any tracked browser PID is still alive

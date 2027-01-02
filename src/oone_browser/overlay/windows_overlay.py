@@ -635,10 +635,10 @@ class WindowsOverlayApp:
 
         prev_hwnd = self._target_hwnd
         chrome_hwnd = self._find_target_chrome_hwnd()
-        geom = None
-        if lease_visible and chrome_hwnd and self._api.user32.IsWindow(chrome_hwnd):
-            if self._api.user32.IsWindowVisible(chrome_hwnd) and not self._api.user32.IsIconic(chrome_hwnd):
-                geom = self._read_chrome_geometry(chrome_hwnd)
+        u = self._api.user32
+        target_vis = bool(chrome_hwnd and u.IsWindow(chrome_hwnd) and u.IsWindowVisible(chrome_hwnd) and not u.IsIconic(chrome_hwnd))
+        self._target_visible = target_vis
+        geom = self._read_chrome_geometry(chrome_hwnd) if (lease_visible and target_vis) else None
 
         if geom is not None:
             self._missing_ticks = 0
@@ -652,7 +652,6 @@ class WindowsOverlayApp:
                 or (not self._overlay_shown)
             )
             self._frame_rect, self._client_rect, self._render_viewport_rect = frame_rect, client_rect, render_vp
-            self._target_visible = True
             self._overlay_shown = True
             self._position_pill_for_frame(
                 chrome_hwnd=chrome_hwnd, update_glow=True, geom_changed=geom_changed, udp_dirty=udp_dirty
@@ -672,8 +671,8 @@ class WindowsOverlayApp:
                 self._missing_ticks = 0
 
     def _hide_overlay_windows(self) -> None:
-        if self._overlay_shown or self._target_visible:
-            self._target_visible = self._overlay_shown = self._cursor_visible = False
+        if self._overlay_shown or self._cursor_visible:
+            self._overlay_shown = self._cursor_visible = False
             self._api.user32.ShowWindow(self._glow_hwnd, _SW_HIDE)
             self._api.user32.ShowWindow(self._pill_hwnd, _SW_HIDE)
 
