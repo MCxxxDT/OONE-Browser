@@ -10,9 +10,10 @@ from urllib.parse import urlsplit
 
 from .core.cdp_http import clear_session_isolated_worlds
 from .core.clock import Clock, DEFAULT_CLOCK
+from .core.human_input import is_fast_mode
 from .core.redaction import redact_text, redact_url
 from .core.transport import RawCdpSession
-from .errors import OoneBrowserError
+from .errors import ActionTimeoutError, ErrorCode, OoneBrowserError
 from .models import ViewportMetrics
 
 _PAGE_META_JS = """
@@ -450,6 +451,94 @@ async def wait_tab_bounds_ready(session: RawCdpSession, *, max_wait: float = 0.2
         if raw in (1, True, "1", "true") or raw == "":
             return
         await asyncio.sleep(0.05)
+
+
+_TRANSIENT_NAV_ERRORS: frozenset[str] = frozenset(
+    {
+        "net::ERR_TIMED_OUT",
+        "net::ERR_CONNECTION_TIMED_OUT",
+        "net::ERR_CONNECTION_RESET",
+        "net::ERR_CONNECTION_CLOSED",
+        "net::ERR_EMPTY_RESPONSE",
+        "net::ERR_NETWORK_CHANGED",
+        "net::ERR_SOCKET_NOT_CONNECTED",
+        "net::ERR_SSL_PROTOCOL_ERROR",
+    }
+)
+
+
+async def _probe_after_nav_rpc_timeout(
+    session: RawCdpSession,
+    *,
+    previous_url: str,
+) -> tuple[str, bool, bool]:
+    """Return `(cur_url, is_error_page, already_progressed)` right after a `Page.navigate` RPC timeout."""
+    meta = await read_raw_page_meta(session, timeout=2.0)
+    cur_url = str(meta.get("url") or "").strip()
+    cur_norm = normalize_url_for_compare(cur_url)
+    is_err = cur_norm.startswith(("chrome-error://", "edge-error://"))
+    prev_norm = normalize_url_for_compare(previous_url)
+    progressed = bool(cur_url) and not is_blank_url(cur_url) and not is_err and (not prev_norm or cur_norm != prev_norm)
+    return cur_url, is_err, progressed
+
+
+async def navigate_with_recovery(
+    session: RawCdpSession,
+    *,
+    clean_url: str,
+    previous_url: str = "",
+    wait_timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Send `Page.navigate` with `wait_timeout`-aligned RPC deadline and single transient stall/error recovery."""
+    rpc_timeout = max(12.0, min(60.0, float(wait_timeout) + 4.0))
+    redacted_req = redact_url(clean_url)
+    for attempt in range(2):
+        retried = attempt > 0
+        try:
+            reply = await session.navigate(clean_url, timeout=rpc_timeout)
+        except ActionTimeoutError as exc:
+            cur_url, is_err, progressed = await _probe_after_nav_rpc_timeout(session, previous_url=previous_url)
+            if progressed:
+                return {"retried": retried, "recovered_from_rpc_timeout": True}
+            if attempt == 0:
+                clear_session_isolated_worlds(session)
+                if not is_fast_mode(None):
+                    await asyncio.sleep(0.35)
+                continue
+            raise ActionTimeoutError(
+                f"Navigation to {redacted_req} timed out on Page.navigate"
+                + (f" (landed on {redact_url(cur_url)})" if is_err else ""),
+                code=ErrorCode.ACTION_TIMEOUT,
+                details={
+                    "requested_url": redacted_req,
+                    "current_url": redact_url(cur_url),
+                    "error_page": is_err,
+                    "timed_out": True,
+                    "committed": False,
+                    "retried": True,
+                },
+            ) from exc
+
+        nav_err = str(reply.get("errorText") or "").strip() if isinstance(reply, dict) else ""
+        if not nav_err or nav_err == "net::ERR_ABORTED":
+            return {"retried": retried, "recovered_from_rpc_timeout": False}
+        if attempt == 0 and nav_err in _TRANSIENT_NAV_ERRORS:
+            clear_session_isolated_worlds(session)
+            if not is_fast_mode(None):
+                await asyncio.sleep(0.35)
+            continue
+        raise ActionTimeoutError(
+            f"Navigation to {redacted_req} failed: {nav_err}",
+            code=ErrorCode.ACTION_TIMEOUT,
+            details={
+                "requested_url": redacted_req,
+                "error_text": nav_err,
+                "error_page": True,
+                "timed_out": False,
+                "retried": retried,
+            },
+        )
+    return {"retried": True, "recovered_from_rpc_timeout": False}
 
 
 async def open_and_navigate_new_tab(

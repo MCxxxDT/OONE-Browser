@@ -249,12 +249,15 @@ def _format_batch_steps(results: list[Any], lines: list[str]) -> None:
 def _fmt_start(data: dict[str, Any], meta: dict[str, Any], elapsed_ms: int) -> list[str]:
     ov = data.get("overlay") if isinstance(data.get("overlay"), dict) else {}
     ov_s = f" overlay={ov.get('running')}" if ov else ""
+    res_s = " resumed=True" if data.get("resumed_last_url") else ""
     lines = [
         f"OK start {data.get('ownership', meta.get('ownership', ''))} port={data.get('cdp_port', '')} "
         f"tab={data.get('target_id', '')} vis={data.get('visibility', meta.get('visibility', ''))} "
-        f"tabs={data.get('page_tab_count', meta.get('page_tab_count', 0))}{ov_s} {elapsed_ms}ms",
+        f"tabs={data.get('page_tab_count', meta.get('page_tab_count', 0))}{ov_s}{res_s} {elapsed_ms}ms",
         f"  {data.get('title', '')} | {data.get('url', '')}",
     ]
+    if data.get("resume_hint"):
+        lines.append(f"[HINT] {data['resume_hint']}")
     if data.get("fingerprint_risk_hint"):
         lines.append(f"[HINT] {data['fingerprint_risk_hint']}")
     return lines

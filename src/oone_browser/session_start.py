@@ -12,6 +12,7 @@ from .errors import ActionTimeoutError, BrowserConnectionError, ErrorCode, Inval
 from .models import OwnershipMode, ProfileState, WindowVisibilityState
 from .page_meta import (
     is_blank_url,
+    navigate_with_recovery,
     open_and_navigate_new_tab,
     read_raw_page_meta,
     read_sanitized_page_info,
@@ -325,9 +326,10 @@ async def execute_session_start(
 
     store = mgr.make_store(profile)
     state = store.load_state()
+    saved_last_url = str(state.last_url or "").strip()
     resumed_from_last_url = False
-    if resume_last_url and not url and state.last_url:
-        url = validate_chrome_start_url(state.last_url)
+    if resume_last_url and not url and saved_last_url:
+        url = validate_chrome_start_url(saved_last_url)
         resumed_from_last_url = True
     if state.control_status == "aborted":
         store.set_control_status("running", reason="")
@@ -435,6 +437,7 @@ async def execute_session_start(
     }
     if unminimized:
         data["unminimized_in_background"] = True
+    _apply_start_resume_hint(data, resumed_from_last_url, navigated, saved_last_url, str(page_info.get("url") or ""))
     _apply_stealth_tier_hints(data, ownership=target.ownership, cdp_port=target.cdp_port)
     if nav_commit is not None:
         data["navigation_committed"] = bool(nav_commit["committed"])
@@ -443,6 +446,12 @@ async def execute_session_start(
         if nav_commit["error_page"]:
             data["navigation_error_page"] = True
     return data, visibility, target.ownership
+
+
+def _apply_start_resume_hint(data: dict[str, Any], resumed: bool, navigated: bool, saved: str, cur: str) -> None:
+    if not resumed and not navigated and saved and is_blank_url(cur):
+        data["saved_last_url"] = saved
+        data["resume_hint"] = f"Saved last page ({saved}); pass `start --resume` (or `navigate`) to reopen it."
 
 
 def _apply_stealth_tier_hints(data: dict[str, Any], *, ownership: OwnershipMode, cdp_port: int) -> None:
@@ -529,6 +538,7 @@ async def execute_session_navigate(
         lease = store.acquire_suppression_lease(reason="navigate", ttl_seconds=60.0)
         try:
             previous_url = ""
+            nav_meta: dict[str, Any] = {"retried": False, "recovered_from_rpc_timeout": False}
             if new_tab:
                 pages_before = await session.get_page_targets()
                 mgr._assert_url_new_tab_allowed(
@@ -538,19 +548,12 @@ async def execute_session_navigate(
                 store.update_session(active_target_id=new_tid)
             else:
                 previous_url = str((await read_raw_page_meta(session, timeout=1.5)).get("url") or "")
-                nav_reply = await session.navigate(clean_url)
-                nav_err = str(nav_reply.get("errorText") or "").strip() if isinstance(nav_reply, dict) else ""
-                if nav_err and nav_err != "net::ERR_ABORTED":
-                    raise ActionTimeoutError(
-                        f"Navigation to {redact_url(clean_url)} failed: {nav_err}",
-                        code=ErrorCode.ACTION_TIMEOUT,
-                        details={
-                            "requested_url": redact_url(clean_url),
-                            "error_text": nav_err,
-                            "error_page": True,
-                            "timed_out": False,
-                        },
-                    )
+                nav_meta = await navigate_with_recovery(
+                    session,
+                    clean_url=clean_url,
+                    previous_url=previous_url,
+                    wait_timeout=wait_timeout,
+                )
             store.invalidate_active_snapshot(target_id=session.tab_id)
             commit_info = await wait_for_navigation_commit(
                 session,
@@ -588,6 +591,10 @@ async def execute_session_navigate(
             }
             if unminimized:
                 payload_out["unminimized_in_background"] = True
+            if nav_meta.get("retried"):
+                payload_out["navigation_retried"] = True
+            if nav_meta.get("recovered_from_rpc_timeout"):
+                payload_out["recovered_from_rpc_timeout"] = True
             if commit_info.get("rendered_evidence"):
                 payload_out["rendered_evidence"] = commit_info["rendered_evidence"]
             if dialogs_handled:

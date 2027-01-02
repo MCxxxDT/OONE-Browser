@@ -464,5 +464,86 @@ async def test_item6_and_item7_history_back_forward_and_stopped_last_url_resume(
             assert resumed.ok is True and resumed.data is not None
             assert resumed.data["resumed_last_url"] is True
             assert resumed.data["url"] == "https://example.invalid/edit-resume"
+
+            # Re-starting WITHOUT --resume on about:blank preserves last_url and surfaces saved_last_url + resume_hint.
+            await svc.stop()
+            fake_browser.set_tab_state(url="about:blank", title="")
+            bare_start = await svc.start(attach_only=True, port=fake_browser.port)
+            assert bare_start.ok is True and bare_start.data is not None
+            assert bare_start.data["resumed_last_url"] is False
+            assert bare_start.data["url"] == "about:blank"
+            assert bare_start.data["saved_last_url"] == "https://example.invalid/edit-resume"
+            assert "--resume" in bare_start.data["resume_hint"]
+            assert "[HINT] Saved last page" in format_compact_response(bare_start.model_dump())
         finally:
             await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_navigate_with_recovery_aligns_timeout_and_recovers_transient_rpc_timeout_or_error() -> None:
+    from oone_browser.errors import ActionTimeoutError
+    from oone_browser.page_meta import navigate_with_recovery
+
+    # 1. Transient Page.navigate RPC timeout landing on chrome-error:// -> retries once and succeeds; passes aligned timeout.
+    class _RetryNavSession:
+        is_connected = True
+        sid = "SID_N"
+        tab_id = "TAB_N"
+
+        def __init__(self) -> None:
+            self.timeouts: list[float | None] = []
+            self.calls = 0
+
+        def clear_isolated_worlds(self) -> None:
+            pass
+
+        async def navigate(self, _url: str, *, timeout: float | None = None) -> dict[str, Any]:
+            self.timeouts.append(timeout)
+            self.calls += 1
+            if self.calls == 1:
+                raise ActionTimeoutError("CDP command timed out: Page.navigate")
+            return {"frameId": "F1"}
+
+        async def evaluate_isolated(self, _expr: str, **_kw: Any) -> str:
+            return '{"url":"chrome-error://chromewebdata/","title":"err","is_top":true,"ready_state":"complete"}'
+
+        async def get_target_info(self, **_kw: Any) -> dict[str, Any]:
+            return {"url": "chrome-error://chromewebdata/"}
+
+    s1 = _RetryNavSession()
+    meta1 = await navigate_with_recovery(s1, clean_url="https://www.zhipin.com/web/geek/resume", previous_url="about:blank", wait_timeout=20.0)  # type: ignore[arg-type]
+    assert meta1 == {"retried": True, "recovered_from_rpc_timeout": False}
+    assert s1.timeouts == [24.0, 24.0]
+
+    # 2. RPC timeout after page ALREADY progressed to target URL -> recovers immediately without redundant second navigate.
+    class _ProgressedSession(_RetryNavSession):
+        async def evaluate_isolated(self, _expr: str, **_kw: Any) -> str:
+            return '{"url":"https://www.zhipin.com/web/geek/resume","title":"BOSS","is_top":true,"ready_state":"interactive"}'
+
+    s2 = _ProgressedSession()
+    meta2 = await navigate_with_recovery(s2, clean_url="https://www.zhipin.com/web/geek/resume", previous_url="about:blank", wait_timeout=8.0)  # type: ignore[arg-type]
+    assert meta2 == {"retried": False, "recovered_from_rpc_timeout": True}
+    assert s2.calls == 1 and s2.timeouts == [12.0]
+
+    # 3. Transient net::ERR_CONNECTION_RESET -> retries once and succeeds.
+    class _TransientErrSession(_RetryNavSession):
+        async def navigate(self, _url: str, *, timeout: float | None = None) -> dict[str, Any]:
+            self.calls += 1
+            return {"errorText": "net::ERR_CONNECTION_RESET"} if self.calls == 1 else {"frameId": "F1"}
+
+    s3 = _TransientErrSession()
+    meta3 = await navigate_with_recovery(s3, clean_url="https://www.zhipin.com/web/geek/resume", previous_url="about:blank")  # type: ignore[arg-type]
+    assert meta3["retried"] is True and s3.calls == 2
+
+    # 4. Persistent timeout on both attempts raises rich ACTION_TIMEOUT with error_page=True & retried=True.
+    class _AlwaysTimeoutSession(_RetryNavSession):
+        async def navigate(self, _url: str, *, timeout: float | None = None) -> dict[str, Any]:
+            self.calls += 1
+            raise ActionTimeoutError("CDP command timed out: Page.navigate")
+
+    s4 = _AlwaysTimeoutSession()
+    with pytest.raises(ActionTimeoutError) as exc_info:
+        await navigate_with_recovery(s4, clean_url="https://www.zhipin.com/web/geek/resume", previous_url="about:blank")  # type: ignore[arg-type]
+    assert s4.calls == 2
+    assert exc_info.value.details["error_page"] is True
+    assert exc_info.value.details["retried"] is True

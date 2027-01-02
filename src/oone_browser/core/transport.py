@@ -652,9 +652,9 @@ class RawCdpSession:
             return None
         return await self.send("Target.activateTarget", {"targetId": self.tab_id})
 
-    async def navigate(self, url: str) -> dict[str, Any]:
+    async def navigate(self, url: str, *, timeout: float | None = None) -> dict[str, Any]:
         self.clear_isolated_worlds()
-        return await self.send("Page.navigate", {"url": url}, session_id=self.sid)
+        return await self.send("Page.navigate", {"url": url}, session_id=self.sid, timeout=timeout)
 
     async def get_target_info(
         self,
