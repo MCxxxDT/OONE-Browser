@@ -155,9 +155,20 @@ async def test_item2_deep_scroll_scoped_all_snapshot_not_starved_by_offscreen_no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dpr", "css_w", "css_h"),
+    [
+        (1.0, 1280, 800),
+        (1.5, 1250, 766),
+        (2.0, 1280, 800),
+    ],
+)
 async def test_item3_hidpi_screenshot_defaults_to_css_1to1_and_reports_coord_scale(
     isolated_paths,
     fake_clock: FakeClock,
+    dpr: float,
+    css_w: int,
+    css_h: int,
 ) -> None:
     captured_params: list[dict[str, Any]] = []
 
@@ -169,38 +180,102 @@ async def test_item3_hidpi_screenshot_defaults_to_css_1to1_and_reports_coord_sca
         async def send(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
             if method == "Page.getLayoutMetrics":
                 return {
-                    "cssLayoutViewport": {"clientWidth": 1250, "clientHeight": 766, "pageX": 0, "pageY": 320},
-                    "cssContentSize": {"width": 1250, "height": 2800},
+                    "layoutViewport": {"clientWidth": int(round(css_w * dpr)), "clientHeight": int(round(css_h * dpr)), "pageX": 0, "pageY": 320},
+                    "cssLayoutViewport": {"clientWidth": css_w, "clientHeight": css_h, "pageX": 0, "pageY": 320},
+                    "cssContentSize": {"width": css_w, "height": 2800},
                     "cssVisualViewport": {"scale": 1.0, "pageX": 0, "pageY": 320},
                 }
             if method == "Page.captureScreenshot":
                 captured_params.append(dict(params or {}))
                 clip = (params or {}).get("clip") or {}
-                sc = float(clip.get("scale", 1.5))
-                w = int(round(float(clip.get("width", 1250)) * sc))
-                h = int(round(float(clip.get("height", 766)) * sc))
+                # Faithful Chromium CDP behavior: output_px = css_size * DPR * clip.scale.
+                clip_scale = float(clip.get("scale", 1.0))
+                base_w = float(clip.get("width", css_w))
+                base_h = float(clip.get("height", css_h))
+                w = int(round(base_w * dpr * clip_scale))
+                h = int(round(base_h * dpr * clip_scale))
                 return {"data": base64.b64encode(make_png_bytes(w, h)).decode("ascii")}
             return {}
 
         async def evaluate_isolated(self, _expr: str, **_kw: Any) -> Any:
-            return 1.5
+            return f'{{"dpr": {dpr}}}'
 
     shots_dir = isolated_paths.screenshots_dir("default")
-    # Default scale=1.0 passes CSS viewport clip so output is exact 1250x766 (1:1 CSS coords) even at 1.5x DPR.
-    out_1x = await capture_screenshot(_HiDpiSession(), shots_dir, clock=fake_clock)  # type: ignore[arg-type]
-    assert captured_params[0]["clip"] == {"x": 0.0, "y": 320.0, "width": 1250.0, "height": 766.0, "scale": 1.0}
+    sess = _HiDpiSession()
+
+    # 1. Default viewport (scale=1.0) normalizes CDP clip.scale by DPR -> exact 1:1 CSS pixels at any DSF.
+    out_1x = await capture_screenshot(sess, shots_dir, clock=fake_clock)  # type: ignore[arg-type]
+    assert captured_params[-1]["clip"]["x"] == 0.0
+    assert captured_params[-1]["clip"]["y"] == 320.0
+    assert captured_params[-1]["clip"]["width"] == float(css_w)
+    assert captured_params[-1]["clip"]["height"] == float(css_h)
+    assert captured_params[-1]["clip"]["scale"] == pytest.approx(1.0 / dpr)
     assert out_1x["clip"] is None
-    assert out_1x["image_width"] == 1250 and out_1x["image_height"] == 766
-    assert out_1x["css_width"] == 1250.0 and out_1x["css_height"] == 766.0
+    assert out_1x["image_width"] == css_w and out_1x["image_height"] == css_h
+    assert out_1x["css_width"] == float(css_w) and out_1x["css_height"] == float(css_h)
     assert out_1x["coord_scale"] == 1.0 and out_1x["coord_space"] == "css_1to1"
     compact_1x = format_compact_response({"ok": True, "command": "screenshot", "data": out_1x, "meta": {"elapsed_ms": 40}})
-    assert "(css=1250x766 1:1)" in compact_1x
+    assert f"(css={css_w}x{css_h} 1:1)" in compact_1x
 
-    # Explicit scale=1.5 reports exact conversion formula in compact output.
-    out_15x = await capture_screenshot(_HiDpiSession(), shots_dir, scale=1.5, clock=fake_clock)  # type: ignore[arg-type]
-    assert out_15x["image_width"] == 1875 and out_15x["coord_scale"] == 1.5 and out_15x["coord_space"] == "scaled_pixels"
+    # 2. Clipped region (default scale=1.0) also normalizes by DPR and keeps logical CSS scale in metadata.
+    out_clip = await capture_screenshot(sess, shots_dir, clip="100,80,400,250", clock=fake_clock)  # type: ignore[arg-type]
+    assert captured_params[-1]["clip"]["scale"] == pytest.approx(1.0 / dpr)
+    assert out_clip["clip"] == {"x": 100.0, "y": 400.0, "width": 400.0, "height": 250.0, "scale": 1.0}
+    assert out_clip["image_width"] == 400 and out_clip["image_height"] == 250
+    assert out_clip["coord_scale"] == 1.0 and out_clip["coord_space"] == "css_1to1"
+
+    # 3. Full-page screenshot (default scale=1.0) also normalizes by DPR.
+    out_full = await capture_screenshot(sess, shots_dir, full_page=True, clock=fake_clock)  # type: ignore[arg-type]
+    assert captured_params[-1]["captureBeyondViewport"] is True
+    assert captured_params[-1]["clip"]["scale"] == pytest.approx(1.0 / dpr)
+    assert out_full["image_width"] == css_w and out_full["image_height"] == 2800
+    assert out_full["coord_scale"] == 1.0 and out_full["coord_space"] == "css_1to1"
+
+    # 4. Explicit scale=1.5 outputs 1.5x CSS pixels regardless of screen DPR and reports conversion formula.
+    out_15x = await capture_screenshot(sess, shots_dir, scale=1.5, clock=fake_clock)  # type: ignore[arg-type]
+    assert captured_params[-1]["clip"]["scale"] == pytest.approx(1.5 / dpr)
+    assert out_15x["image_width"] == int(round(css_w * 1.5))
+    assert out_15x["coord_scale"] == 1.5 and out_15x["coord_space"] == "scaled_pixels"
     compact_15x = format_compact_response({"ok": True, "command": "screenshot", "data": out_15x, "meta": {"elapsed_ms": 50}})
     assert "scale=1.5" in compact_15x and "css_xy=img_xy/1.5" in compact_15x
+
+
+@pytest.mark.asyncio
+async def test_hidpi_screenshot_falls_back_to_layout_metrics_dpr_when_js_unavailable(
+    isolated_paths,
+    fake_clock: FakeClock,
+) -> None:
+    captured_clips: list[dict[str, Any]] = []
+
+    class _NoJsHiDpiSession:
+        is_connected = True
+        sid = "SID_NOJS"
+        tab_id = "TAB_NOJS"
+
+        async def send(self, method: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if method == "Page.getLayoutMetrics":
+                return {
+                    "layoutViewport": {"clientWidth": 2560, "clientHeight": 1600, "pageX": 0, "pageY": 0},
+                    "cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800, "pageX": 0, "pageY": 0},
+                    "cssContentSize": {"width": 1280, "height": 1600},
+                    "cssVisualViewport": {"scale": 1.0, "pageX": 0, "pageY": 0},
+                }
+            if method == "Page.captureScreenshot":
+                clip = dict((params or {}).get("clip") or {})
+                captured_clips.append(clip)
+                w = int(round(float(clip.get("width", 1280)) * 2.0 * float(clip.get("scale", 1.0))))
+                h = int(round(float(clip.get("height", 800)) * 2.0 * float(clip.get("scale", 1.0))))
+                return {"data": base64.b64encode(make_png_bytes(w, h)).decode("ascii")}
+            return {}
+
+        async def evaluate_isolated(self, _expr: str, **_kw: Any) -> Any:
+            raise TimeoutError("restricted page")
+
+    out = await capture_screenshot(_NoJsHiDpiSession(), isolated_paths.screenshots_dir("default"), clock=fake_clock)  # type: ignore[arg-type]
+    assert captured_clips[0]["scale"] == pytest.approx(0.5)
+    assert out["viewport"]["device_scale_factor"] == pytest.approx(2.0)
+    assert out["image_width"] == 1280 and out["image_height"] == 800
+    assert out["coord_scale"] == 1.0 and out["coord_space"] == "css_1to1"
 
 
 def test_item4_type_verification_warns_on_rich_text_length_mismatch_without_echoing_text() -> None:

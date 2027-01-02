@@ -324,8 +324,12 @@ class FakeCdpBrowser:
 
         if method == "Page.captureScreenshot":
             clip = params.get("clip") if isinstance(params.get("clip"), dict) else None
-            w = int(clip["width"]) if clip else self.viewport_width
-            h = int(clip["height"]) if clip else self.viewport_height
+            dpr = max(0.25, float(self.device_pixel_ratio or 1.0))
+            clip_scale = float(clip.get("scale", 1.0)) if clip else 1.0
+            base_w = float(clip["width"]) if clip else float(self.viewport_width)
+            base_h = float(clip["height"]) if clip else float(self.viewport_height)
+            w = max(1, int(round(base_w * dpr * clip_scale)))
+            h = max(1, int(round(base_h * dpr * clip_scale)))
             raw = make_png_bytes(w, h)
             return {"id": msg_id, "result": {"data": base64.b64encode(raw).decode("ascii")}}
 

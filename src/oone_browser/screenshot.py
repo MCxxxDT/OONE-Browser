@@ -165,15 +165,16 @@ async def _read_viewport_and_scroll(
         res = await session.send("Page.getLayoutMetrics", session_id=session.sid, timeout=timeout)
     except (OoneBrowserError, OSError, TimeoutError):
         return ViewportMetrics(), 0.0, 0.0
+    from .page_meta import _DPR_JS, infer_dpr_from_layout_metrics
+
     layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
     content = res.get("cssContentSize") or res.get("contentSize") or {}
     visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
     sx = float(layout.get("pageX") if layout.get("pageX") is not None else visual.get("pageX") or 0.0)
     sy = float(layout.get("pageY") if layout.get("pageY") is not None else visual.get("pageY") or 0.0)
-    dpr = float(visual.get("scale") or 1.0)
+    dpr = infer_dpr_from_layout_metrics(res)
     with suppress(Exception):
         import json as _json
-        from .page_meta import _DPR_JS
 
         raw_dpr = await session.evaluate_isolated(_DPR_JS, await_promise=False, timeout=min(2.0, timeout))
         if isinstance(raw_dpr, str) and raw_dpr.startswith("{"):
@@ -208,6 +209,11 @@ def _build_capture_params(
     if image_format == "jpeg":
         params["quality"] = int(quality if quality is not None else 85)
 
+    raw_dpr = float(getattr(viewport, "device_scale_factor", 1.0) or 1.0)
+    dpr = raw_dpr if raw_dpr > 0.0 else 1.0
+    # Chromium CDP multiplies `clip.scale` by devicePixelRatio, so divide requested CSS scale by DPR.
+    cdp_scale = float(scale) / dpr
+
     effective_clip: dict[str, float] | None = None
     if parsed_clip is not None:
         effective_clip = {
@@ -217,12 +223,12 @@ def _build_capture_params(
             "height": parsed_clip["height"],
             "scale": float(scale),
         }
-        params["clip"] = effective_clip
+        params["clip"] = {**effective_clip, "scale": cdp_scale}
     elif full_page:
         content_w = max(1.0, viewport.content_width or viewport.width or 1280.0)
         content_h = min(float(max_full_page_height), max(1.0, viewport.content_height or viewport.height or 860.0))
         effective_clip = {"x": 0.0, "y": 0.0, "width": content_w, "height": content_h, "scale": float(scale)}
-        params["clip"] = effective_clip
+        params["clip"] = {**effective_clip, "scale": cdp_scale}
         params["captureBeyondViewport"] = True
     elif float(viewport.width or 0.0) > 0.0 and float(viewport.height or 0.0) > 0.0:
         # Render viewport at CSS 1:1 pixels (scale=1.0 default) even on 1.5x/2x HiDPI screens so image coords == click/hover CSS coords.
@@ -231,7 +237,7 @@ def _build_capture_params(
             "y": round(scroll_y, 2),
             "width": float(viewport.width),
             "height": float(viewport.height),
-            "scale": float(scale),
+            "scale": cdp_scale,
         }
     return params, effective_clip
 

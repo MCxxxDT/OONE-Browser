@@ -357,6 +357,21 @@ async def wait_for_navigation_commit(
     )
 
 
+def infer_dpr_from_layout_metrics(res: dict[str, Any]) -> float:
+    """Infer device scale factor from Page.getLayoutMetrics (fallback when isolated JS is unavailable)."""
+    css_layout = res.get("cssLayoutViewport") or {}
+    raw_layout = res.get("layoutViewport") or {}
+    css_w = float(css_layout.get("clientWidth") or 0.0)
+    raw_w = float(raw_layout.get("clientWidth") or 0.0)
+    if css_w > 0.0 and raw_w > 0.0:
+        ratio = raw_w / css_w
+        if 0.25 <= ratio <= 8.0:
+            return round(ratio, 4)
+    visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
+    vis_scale = float(visual.get("scale") or 1.0)
+    return vis_scale if vis_scale > 0.0 else 1.0
+
+
 async def read_viewport_metrics(
     session: RawCdpSession,
     *,
@@ -373,8 +388,7 @@ async def read_viewport_metrics(
 
     layout = res.get("cssLayoutViewport") or res.get("layoutViewport") or {}
     content = res.get("cssContentSize") or res.get("contentSize") or {}
-    visual = res.get("cssVisualViewport") or res.get("visualViewport") or {}
-    dpr = float(visual.get("scale") or 1.0)
+    dpr = infer_dpr_from_layout_metrics(res)
     if include_dpr:
         with suppress(Exception):
             raw_dpr = await session.evaluate_isolated(_DPR_JS, await_promise=False, timeout=min(2.0, timeout))
